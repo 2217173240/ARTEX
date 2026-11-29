@@ -32,14 +32,34 @@ export function SortableHead<Field extends string>({
 }) {
   const { t: uiText } = useI18n();
   const active = activeField === field;
-  let ariaSort: React.AriaAttributes["aria-sort"] = "none";
-  if (active) ariaSort = direction === "asc" ? "ascending" : "descending";
+  const ariaSort: React.AriaAttributes["aria-sort"] = active
+    ? direction === "asc"
+      ? "ascending"
+      : "descending"
+    : undefined;
 
-  let actionLabel = `按${label}倒序排序`;
-  if (active) actionLabel = `${label}当前${direction === "asc" ? uiText("正序") : uiText("倒序")}，点击切换排序方向`;
+  const localizedLabel = uiText(label);
+  const actionLabel = active
+    ? uiText("{v0}（当前{v1}，点击切换排序方向）", {
+        v0: localizedLabel,
+        v1: direction === "asc" ? uiText("正序") : uiText("倒序"),
+      })
+    : uiText("按 {v0} 倒序排序", { v0: localizedLabel });
 
-  let icon = <ArrowUpDownIcon className="size-3.5 opacity-40 transition-opacity group-hover/sort:opacity-100" />;
-  if (active) icon = direction === "asc" ? <ArrowUpIcon className="size-3.5" /> : <ArrowDownIcon className="size-3.5" />;
+  let icon = (
+    <ArrowUpDownIcon
+      aria-hidden="true"
+      className="size-3.5 opacity-40 transition-opacity group-hover/sort:opacity-100"
+    />
+  );
+  if (active) {
+    icon =
+      direction === "asc" ? (
+        <ArrowUpIcon aria-hidden="true" className="size-3.5" />
+      ) : (
+        <ArrowDownIcon aria-hidden="true" className="size-3.5" />
+      );
+  }
 
   return (
     <TableHead className={className} aria-sort={ariaSort}>
@@ -52,7 +72,7 @@ export function SortableHead<Field extends string>({
         aria-label={actionLabel}
         onClick={() => onSort(field)}
       >
-        <span>{label}</span>
+        <span>{localizedLabel}</span>
         {icon}
       </button>
     </TableHead>

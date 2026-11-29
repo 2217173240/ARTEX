@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"strings"
 	"testing"
@@ -72,5 +73,97 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 	}
 	if got.Version != 4 || got.Background == nil || got.Background.Source != intercept.BackgroundUserMessage || got.Background.Text != "清理本次测试文件" || got.WorkingDir != "/tmp/review-fixture" || string(got.Arguments) != string(args) || strings.Contains(body, "worker speculation") || strings.Contains(body, "GLOBAL_OVERVIEW_SENTINEL") {
 		t.Fatalf("wrong model input: %s", body)
+	}
+}
+
+type scriptedReviewProvider struct {
+	requests []llm.CompletionRequest
+	onCall   func(call int, req llm.CompletionRequest) (string, error)
+}
+
+func (p *scriptedReviewProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.requests = append(p.requests, req)
+	call := len(p.requests)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		text, err := p.onCall(call, req)
+		if err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: text}, nil)
+	}
+}
+
+func (p *scriptedReviewProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return accumulateStreamForTest(ctx, p.Stream, req)
+}
+
+func TestStreamCollectTextDefaultsAndBetweenToolsRetry(t *testing.T) {
+	t.Run("defaults_omit_temperature_and_raise_max_tokens", func(t *testing.T) {
+		p := &scriptedReviewProvider{
+			onCall: func(_ int, _ llm.CompletionRequest) (string, error) {
+				return `{"decision":"allow"}`, nil
+			},
+		}
+		got, err := streamCollectText(t.Context(), p, "sys", "usr")
+		if err != nil || got != `{"decision":"allow"}` {
+			t.Fatalf("got=(%q, %v)", got, err)
+		}
+		if len(p.requests) != 1 {
+			t.Fatalf("calls = %d, want 1", len(p.requests))
+		}
+		req := p.requests[0]
+		if req.Temperature != nil {
+			t.Fatalf("Temperature = %v, want nil", *req.Temperature)
+		}
+		if req.Thinking != "" {
+			t.Fatalf("Thinking = %q, want empty", req.Thinking)
+		}
+		if req.MaxTokens < 4096 {
+			t.Fatalf("MaxTokens = %d, want >= 4096", req.MaxTokens)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		errText   string
+		wantRetry bool
+	}{
+		{"between_tools_error_retries", "anthropic 400: thinking cannot use disabled, please set between_tools", true},
+		{"cannot_be_disabled_error_retries", "anthropic 400: thinking cannot be disabled for this model", true},
+		{"unrelated_error_does_not_retry", "anthropic 500: upstream overloaded", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &scriptedReviewProvider{
+				onCall: func(call int, _ llm.CompletionRequest) (string, error) {
+					if call == 1 {
+						return "", errors.New(tc.errText)
+					}
+					return `{"decision":"ask"}`, nil
+				},
+			}
+			got, err := streamCollectText(t.Context(), p, "sys", "usr")
+			if tc.wantRetry {
+				if err != nil || got != `{"decision":"ask"}` {
+					t.Fatalf("retried got=(%q, %v), want success", got, err)
+				}
+				if len(p.requests) != 2 {
+					t.Fatalf("calls = %d, want 2", len(p.requests))
+				}
+				if p.requests[0].Thinking != "" || p.requests[1].Thinking != "between_tools" {
+					t.Fatalf("thinking sequence = (%q, %q), want (\"\", \"between_tools\")", p.requests[0].Thinking, p.requests[1].Thinking)
+				}
+				if p.requests[1].Temperature != nil || p.requests[1].MaxTokens < 4096 {
+					t.Fatalf("retry request invalid: temp=%v maxTokens=%d", p.requests[1].Temperature, p.requests[1].MaxTokens)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("expected error without retry")
+				}
+				if len(p.requests) != 1 {
+					t.Fatalf("calls = %d, want 1", len(p.requests))
+				}
+			}
+		})
 	}
 }

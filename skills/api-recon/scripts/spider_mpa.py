@@ -86,8 +86,10 @@ def main():
         if args.delay: time.sleep(args.delay)
         if not html: continue
         p = Page()
-        try: p.feed(html)
-        except Exception: pass
+        try:
+            p.feed(html)
+        except Exception as exc:
+            print(f"[!] parse error on {url}: {exc}", file=sys.stderr)
         links.add(url.replace(origin, "") or "/")
         for f in p.forms:
             act = urllib.parse.urljoin(url, f["action"] or url)

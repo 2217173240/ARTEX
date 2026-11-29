@@ -53,13 +53,19 @@ export function setChatSendMode(mode: ChatSendMode) {
   for (const listener of listeners) listener();
 }
 
+// isImeComposing 判断当前键盘事件是否处于中文/日文等输入法组字状态。
+// 同时检查 isComposing 与 Safari WebKit 的 keyCode === 229，避免回车选词误触发提交。
+export function isImeComposing(e: React.KeyboardEvent): boolean {
+  return Boolean(e.nativeEvent?.isComposing || e.nativeEvent?.keyCode === 229);
+}
+
 // shouldSubmitOnKey 判断一次按键是否应当发送。
 // isComposing / keyCode 229 是中文等输入法正在选字，必须放行，否则回车选词会误发送。
 // enter 模式只排除 Shift，与 0.3.2 的行为逐字保持一致——不改设置的用户手感不变。
 // ctrl-enter 模式同时接受 Ctrl 与 Cmd（macOS）。
 export function shouldSubmitOnKey(e: React.KeyboardEvent, mode: ChatSendMode): boolean {
   if (e.key !== "Enter") return false;
-  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return false;
+  if (isImeComposing(e)) return false;
   if (mode === "ctrl-enter") return e.ctrlKey || e.metaKey;
   return !e.shiftKey;
 }

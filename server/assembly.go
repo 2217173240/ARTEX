@@ -300,7 +300,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				out = append(out, t)
 				continue
 			}
-			if !row.Enabled || !contains(row.Agents, agentKey) {
+			// add_task_scope is seeded under mainagent/planner for UI binding, while
+			// goals relies on it by default unless globally disabled (enabled=false).
+			if !row.Enabled || (!contains(row.Agents, agentKey) && !(agentKey == "goals" && row.Key == "add_task_scope")) {
 				continue // disabled globally or not bound to this agent → drop
 			}
 			out = append(out, resolve(t, row))

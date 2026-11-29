@@ -182,7 +182,7 @@ async function request(path: string, init?: RequestInit): Promise<Response> {
 }
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) {
+  if (process.env.NEXT_PUBLIC_MOCK === "1") {
     const { mockHandle } = await import("@/lib/mock/handler");
     return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   }

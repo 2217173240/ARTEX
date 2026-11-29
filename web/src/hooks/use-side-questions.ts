@@ -6,6 +6,7 @@ import { toast } from "sonner";
 
 import { sseUrl } from "@/lib/api";
 import { isBtwCommand, type SideExchange, type SideHistory, sideAPI } from "@/lib/side-questions";
+import { nextSideStreamLive, type SideQuestionStreamEvent } from "@/lib/side-questions-poll";
 import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 // crypto.randomUUID 仅在安全上下文可用(https/localhost);经 IP+http 访问时降级。
@@ -43,8 +44,7 @@ export function useSideQuestions(parent: string | null) {
   const accepted = useRef<{ id: string; question: string } | null>(null);
   const running = current ? items.find((item) => item.status === "running") : undefined;
   const runningID = running?.id;
-  const runningIDRef = useRef<string | undefined>(runningID);
-  runningIDRef.current = runningID;
+  const streamLiveRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
 
@@ -125,25 +125,35 @@ export function useSideQuestions(parent: string | null) {
   useEffect(() => {
     if (!open || !parent) return;
     return startVisibilityPoll(() => load(), 2000, {
-      isPaused: () => Boolean(runningIDRef.current),
+      isPaused: () => streamLiveRef.current,
     });
   }, [open, parent, load]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reconnect after a clear attempt invalidates older callbacks.
   useEffect(() => {
-    if (!runningID) return;
+    if (!runningID) {
+      streamLiveRef.current = false;
+      return;
+    }
     const version = epoch.current;
-    runningIDRef.current = runningID;
+    const setStreamLive = (event: SideQuestionStreamEvent) => {
+      streamLiveRef.current = nextSideStreamLive(streamLiveRef.current, event);
+    };
+    setStreamLive({ type: "cleanup" });
     const stream = new EventSource(sseUrl(`/api/side-questions/${runningID}/events`), { withCredentials: true });
+    stream.addEventListener("open", () => {
+      if (version !== epoch.current) return;
+      setStreamLive({ type: "open" });
+    });
     stream.addEventListener("snapshot", (event) => {
       if (version !== epoch.current) return;
       try {
         const item = JSON.parse((event as MessageEvent).data) as SideExchange;
         if (item.id !== runningID) return;
+        setStreamLive({ type: "snapshot", status: item.status });
         setItems((old) => merge(old, [item]));
         restoreFailedDraft([item]);
         if (item.status !== "running") {
-          runningIDRef.current = undefined;
           stream.close();
         }
       } catch {
@@ -151,18 +161,28 @@ export function useSideQuestions(parent: string | null) {
       }
     });
     stream.addEventListener("cleared", () => {
-      runningIDRef.current = undefined;
       stream.close();
-      if (version === epoch.current) setItems([]);
+      if (version !== epoch.current) return;
+      setStreamLive({ type: "cleared" });
+      setItems([]);
     });
     stream.addEventListener("error", () => {
+      if (version !== epoch.current) {
+        stream.close();
+        return;
+      }
+      setStreamLive({ type: "error" });
       if (stream.readyState === EventSource.CLOSED) {
-        runningIDRef.current = undefined;
-        if (openRef.current && version === epoch.current) void load();
+        stream.close();
+        if (openRef.current) void load();
       }
     });
     return () => {
-      runningIDRef.current = undefined;
+      if (version === epoch.current) {
+        setStreamLive({ type: "cleanup" });
+      } else {
+        streamLiveRef.current = false;
+      }
       stream.close();
     };
   }, [runningID, streamEpoch, restoreFailedDraft, load]);

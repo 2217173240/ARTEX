@@ -41,6 +41,33 @@ func (r AssetInterceptRule) Reason() string {
 	return s
 }
 
+// normalizeDomainForMatch extracts a lowercased hostname without scheme, path,
+// port, or trailing dots so domain rules match consistently across host:port,
+// URLs, and trailing-dot FQDNs.
+func normalizeDomainForMatch(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			s = u.Hostname()
+		} else {
+			_, rest, _ := strings.Cut(s, "://")
+			if i := strings.IndexByte(rest, '/'); i >= 0 {
+				rest = rest[:i]
+			}
+			s = rest
+		}
+	} else if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = stripHostPort(s)
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimRight(s, ".")
+	return s
+}
+
 // matchOne 判断单条启用规则是否命中给定的域名/IP/URL 候选串，返回命中的具体值。
 func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
 	p := strings.TrimSpace(r.Pattern)
@@ -49,8 +76,12 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
+		lp := strings.TrimRight(strings.ToLower(p), ".")
+		if lp == "" {
+			return "", false
+		}
 		for _, d := range domains {
-			if strings.EqualFold(strings.TrimSpace(d), p) {
+			if nd := normalizeDomainForMatch(d); nd != "" && nd == lp {
 				return d, true
 			}
 		}
@@ -67,10 +98,13 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_domain":
-		lp := strings.ToLower(strings.TrimSpace(p))
+		lp := strings.TrimRight(strings.ToLower(p), ".")
+		if lp == "" {
+			return "", false
+		}
 		isDotRule := strings.HasPrefix(lp, ".")
 		for _, d := range domains {
-			ld := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+			ld := normalizeDomainForMatch(d)
 			if ld == "" {
 				continue
 			}

@@ -60,6 +60,7 @@
 /* Default theme styles (used when no data-theme-preset is set or when 'default' is selected).
 These serve as the fallback; there is no separate default.css file. */
 :root {
+  color-scheme: light;
   --severity-critical: #e11d48;
   --severity-high: #dc2626;
   --severity-medium: #d97706;
@@ -103,6 +104,7 @@ These serve as the fallback; there is no separate default.css file. */
 }
 
 .dark {
+  color-scheme: dark;
   --severity-critical: #fb7185;
   --severity-high: #f87171;
   --severity-medium: #fbbf24;
@@ -251,47 +253,13 @@ html {
   transition: none !important;
 }
 
-[data-print-root] {
-  display: none;
+.http-line-row::before {
+  content: attr(data-line);
+  content: attr(data-line) / "";
 }
 
-@media print {
-  @page {
-    size: Letter;
-    margin: 0;
-  }
-
-  html,
-  body {
-    width: 8.5in !important;
-    height: 11in !important;
-    margin: 0 !important;
-    overflow: hidden !important;
-  }
-
-  body > *:not([data-print-root]) {
-    display: none !important;
-  }
-
-  [data-print-root] {
-    display: block !important;
-    width: 8.5in !important;
-    height: 11in !important;
-    margin: 0 !important;
-    overflow: hidden !important;
-    background: white !important;
-  }
-
-  [data-print-root] [data-print-paper] {
-    width: 8.5in !important;
-    height: 11in !important;
-    margin: 0 !important;
-    box-shadow: none !important;
-  }
-
-  [data-print-root] [data-print-paper],
-  [data-print-root] [data-print-paper] * {
-    print-color-adjust: exact;
-    -webkit-print-color-adjust: exact;
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin {
+    animation-duration: 6s;
   }
 }

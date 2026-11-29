@@ -660,7 +660,14 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
               {loading ? uiText("加载中…") : uiText("暂无范围内资产（先锚定任务范围）")}
             </span>
           )}
-          <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title={uiText("刷新")}>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-6"
+            onClick={fetchGraph}
+            aria-label={uiText("刷新")}
+            title={uiText("刷新")}
+          >
             <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
           </Button>
         </div>

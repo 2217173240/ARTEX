@@ -1400,6 +1400,8 @@ export interface InterceptPending {
   reason: string; // 规则 message 或模型判定理由(模型判定带 [模型] 前缀)
   decided_at?: string;
   created_at: string;
+  timeout_enabled?: boolean;
+  timeout_seconds?: number;
 }
 
 // JudgeConfig: 模型兜底审批(仅当没有任何拦截规则命中时由模型判断)的全局配置。

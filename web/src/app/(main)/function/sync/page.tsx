@@ -14,6 +14,7 @@ import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { isImeComposing } from "@/lib/chat-send-mode";
 import { useI18n } from "@/lib/i18n";
 import { syncOutcome } from "@/lib/sync-outcome";
 import type { SSProject, SSTask } from "@/lib/types";
@@ -312,6 +313,14 @@ function SyncWorkbench() {
     }
   };
 
+  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLTableRowElement>, onActivate: () => void) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button,a,input,select,textarea,[role='checkbox'],[role='switch']")) return;
+    e.preventDefault();
+    onActivate();
+  };
+
   const renderRows = () => {
     if (loading) {
       return (
@@ -333,7 +342,13 @@ function SyncWorkbench() {
     }
     if (dimension === "project") {
       return projects.map((p) => (
-        <TableRow key={p.id} className="cursor-pointer" onClick={() => toggle(p.id)}>
+        <TableRow
+          key={p.id}
+          tabIndex={0}
+          className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onClick={() => toggle(p.id)}
+          onKeyDown={(e) => handleRowKeyDown(e, () => toggle(p.id))}
+        >
           <TableCell onClick={(e) => e.stopPropagation()}>
             <Checkbox checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
           </TableCell>
@@ -344,7 +359,13 @@ function SyncWorkbench() {
       ));
     }
     return tasks.map((t) => (
-      <TableRow key={t.id} className="cursor-pointer" onClick={() => toggle(t.name)}>
+      <TableRow
+        key={t.id}
+        tabIndex={0}
+        className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        onClick={() => toggle(t.name)}
+        onKeyDown={(e) => handleRowKeyDown(e, () => toggle(t.name))}
+      >
         <TableCell onClick={(e) => e.stopPropagation()}>
           <Checkbox checked={selected.has(t.name)} onCheckedChange={() => toggle(t.name)} />
         </TableCell>
@@ -410,6 +431,7 @@ function SyncWorkbench() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === "Enter") {
                   setPage(1);
                   load();
@@ -417,7 +439,7 @@ function SyncWorkbench() {
               }}
             />
           </div>
-          <Button variant="outline" size="sm" onClick={load} disabled={loading}>
+          <Button variant="outline" size="sm" onClick={load} disabled={loading} aria-label={uiText("刷新")}>
             <RefreshCwIcon className={loading ? "size-4 animate-spin" : "size-4"} />
           </Button>
           <div className="flex-1" />

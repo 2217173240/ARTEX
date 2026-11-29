@@ -159,6 +159,16 @@ func TestMatchAssetInterceptRulesFuzzyDomainLabelBoundary(t *testing.T) {
 		// Non-dot substring rules keep backward-compatible substring matching
 		{"non-dot substring matches subdomain", "example.com", "api.example.com", true},
 		{"non-dot substring matches infix", "example.com", "myexample.com", true},
+
+		// Port, URL, trailing-dot, and allow-control cases
+		{"governance.example.com allowed under .gov", ".gov", "governance.example.com", false},
+		{"education.example.org allowed under .edu", ".edu", "education.example.org", false},
+		{"whitehouse.gov:22 blocked under .gov", ".gov", "whitehouse.gov:22", true},
+		{"mit.edu:8443 blocked under .edu", ".edu", "mit.edu:8443", true},
+		{"https://whitehouse.gov/admin blocked under .gov", ".gov", "https://whitehouse.gov/admin", true},
+		{"whitehouse.gov. blocked under .gov", ".gov", "whitehouse.gov.", true},
+		{"trailing-dot rule .gov. blocks whitehouse.gov", ".gov.", "whitehouse.gov", true},
+		{"bare dot rule . does not match", ".", "whitehouse.gov", false},
 	}
 
 	for _, c := range cases {
@@ -170,4 +180,30 @@ func TestMatchAssetInterceptRulesFuzzyDomainLabelBoundary(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("bound_domains host:port blocked under .gov", func(t *testing.T) {
+		a := &Asset{
+			Type:         "domain",
+			Domain:       "app.example.com",
+			BoundDomains: []string{"whitehouse.gov:443"},
+		}
+		domains, ips, urls := a.interceptCandidates()
+		_, val, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_domain", ".gov", true)}, domains, ips, urls)
+		if !ok || val != "whitehouse.gov:443" {
+			t.Fatalf("expected bound_domains host:port to match .gov, got ok=%v val=%q", ok, val)
+		}
+	})
+
+	t.Run("exact_domain normalizes host:port and trailing dots", func(t *testing.T) {
+		rules := []AssetInterceptRule{rule("exact_domain", "WhiteHouse.gov.", true)}
+		if _, _, ok := MatchAssetInterceptRules(rules, []string{"whitehouse.gov:443"}, nil, nil); !ok {
+			t.Fatal("exact_domain should match host:port")
+		}
+		if _, _, ok := MatchAssetInterceptRules(rules, []string{"https://whitehouse.gov/admin"}, nil, nil); !ok {
+			t.Fatal("exact_domain should match URL domain")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("exact_domain", ".", true)}, []string{"whitehouse.gov"}, nil, nil); ok {
+			t.Fatal("bare dot exact_domain rule must not match")
+		}
+	})
 }

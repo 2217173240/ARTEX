@@ -162,8 +162,11 @@ def main():
         rounds += 1
         new_urls = set()
         for lp in frontier:
-            try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-            except: continue
+            try:
+                with open(lp, encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
             for cu in chunk_urls(base, txt):
                 if cu not in seen_urls: new_urls.add(cu)
         seen_urls |= new_urls
@@ -177,8 +180,11 @@ def main():
     # retry-once any manifest chunk that 404'd (transient failures are real)
     all_manifest = set()
     for lp in list(have.values()):
-        try: all_manifest |= chunk_urls(base, open(lp, encoding="utf-8", errors="ignore").read())
-        except: pass
+        try:
+            with open(lp, encoding="utf-8", errors="ignore") as fh:
+                all_manifest |= chunk_urls(base, fh.read())
+        except OSError:
+            pass
     missing = [u for u in all_manifest if u not in have]
     if missing:
         with ThreadPoolExecutor(max_workers=24) as ex:
@@ -192,8 +198,11 @@ def main():
     # extract from everything
     api, other, routes, qparams = set(), set(), set(), set()
     for lp in have.values():
-        try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-        except: continue
+        try:
+            with open(lp, encoding="utf-8", errors="ignore") as fh:
+                txt = fh.read()
+        except OSError:
+            continue
         a, o, q = extract_endpoints(txt); api |= a; other |= o; qparams |= q
         routes |= extract_routes(txt)
 

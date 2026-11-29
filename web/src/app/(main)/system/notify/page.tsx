@@ -378,10 +378,25 @@ export default function NotifyPage() {
             </button>
 
             {channels.map((ch) => (
+              // biome-ignore lint/a11y/useSemanticElements: 卡片内含开关与删除按钮，不能使用原生 <button>
               <Card
                 key={ch.id}
+                role="button"
+                tabIndex={0}
                 onClick={() => openEdit(ch)}
-                className="hover:border-primary/60 min-w-0 cursor-pointer gap-3 transition hover:shadow-sm"
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  if (
+                    e.target !== e.currentTarget &&
+                    e.target instanceof Element &&
+                    e.target.closest("button,a,input,select,textarea,[role='switch']")
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  openEdit(ch);
+                }}
+                className="hover:border-primary/60 min-w-0 cursor-pointer gap-3 transition hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <CardHeader className="min-w-0">
                   <div className="flex min-w-0 items-center gap-2">

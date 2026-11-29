@@ -36,6 +36,7 @@ import {
   isRowDeciding,
   removeDecidingId,
 } from "@/lib/approval-queue";
+import { isImeComposing } from "@/lib/chat-send-mode";
 import { useI18n } from "@/lib/i18n";
 import type {
   InterceptApprovalFilter,
@@ -45,7 +46,7 @@ import type {
   InterceptPending,
   InterceptReviewInput,
 } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 
 function fmtTime(value?: string) {
   if (!value) return "—";
@@ -158,10 +159,10 @@ function MatchCell({
 function CodeBlock({ label, text, truncated = false }: { label: string; text: string; truncated?: boolean }) {
   const { t: uiText } = useI18n();
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyText(text);
+    if (ok) {
       toast.success(uiText("已复制"));
-    } catch {
+    } else {
       toast.error(uiText("复制失败，请手动选择内容复制"));
     }
   }
@@ -1033,16 +1034,16 @@ export function ApprovalRecords({ taskId, readOnly = false }: { taskId?: string;
       ...historyById.get(row.id),
       ...row,
     }));
-  const hasPending = pending.length > 0;
+  const hasCountdownPending = pending.some((row) => approvalRemainingSeconds(row, Date.now()) !== null);
   React.useEffect(() => {
-    if (!hasPending) return;
+    if (!hasCountdownPending) return;
     setNowMs(Date.now());
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       setNowMs(Date.now());
     }, 1000);
     return () => clearInterval(timer);
-  }, [hasPending]);
+  }, [hasCountdownPending]);
   const title = taskId ? uiText("拦截审批") : uiText("审批记录");
   return (
     <div className="flex min-w-0 flex-col gap-5">
@@ -1081,7 +1082,7 @@ export function ApprovalRecords({ taskId, readOnly = false }: { taskId?: string;
                 placeholder={uiText("#编号、标题、URL、命令或审计内容")}
                 onChange={(event) => changeSearch(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  if (event.key === "Enter" && !isImeComposing(event)) {
                     event.preventDefault();
                     submitSearch();
                   }

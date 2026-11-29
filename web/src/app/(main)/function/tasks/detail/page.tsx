@@ -406,7 +406,7 @@ function TaskDetailInner() {
         <div className="flex items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href="/function/tasks">
+            <Link href="/function/tasks" aria-label={uiText("返回任务列表")}>
               <ArrowLeftIcon />
             </Link>
           </Button>

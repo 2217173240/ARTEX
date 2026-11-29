@@ -57,7 +57,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	// only when thinking is actively "enabled"; any other mode (incl. "disabled")
 	// strips them so Anthropic does not reject the request.
 	thinkingType := p.cfg.ThinkingType
-	thinkingEnabled := thinkingType != ""
+	thinkingEnabled := thinkingType != "" && thinkingType != "disabled"
 	if req.Thinking != "" {
 		thinkingType = req.Thinking
 		thinkingEnabled = req.Thinking == "enabled"

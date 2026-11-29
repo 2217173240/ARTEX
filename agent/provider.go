@@ -140,10 +140,12 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	return &compaction.Config{
 		ContextWindow: windowTokens,
 		ExtraCompactableTools: []string{
-			"traffic_list", "traffic_detail", "traffic_search", "traffic_blob",
-			"list_worker_traces", "worker_trace_detail",
+			"traffic_get", "traffic_search", "traffic_blob",
+			"list_worker_traces", "get_worker_trace", "get_worker_output",
+			"get_task_worker_trace", "get_task_graph", "get_task_node_detail",
+			"get_finding_traffic",
 			"list_assets", "list_untested_assets", "list_facts", "list_observations",
-			"node_detail", "expand_digest", "SearchExtraTools", "list_tasks", "task_detail",
+			"node_detail", "expand_digest", "SearchExtraTools", "list_tasks", "web_search",
 		},
 		CompactablePrefixes: []string{"mcp__"},
 	}

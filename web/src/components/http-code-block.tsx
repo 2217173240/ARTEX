@@ -114,16 +114,51 @@ function HighlightedBody({ body, format }: { body: string; format: BodyFormat })
   return body;
 }
 
+const MAX_HIGHLIGHT_LINE_CHARS = 4000;
+const MAX_HIGHLIGHT_BODY_CHARS = 128 * 1024;
+
 export function HttpCodeBlock({ raw }: { raw: string }) {
   const { t: uiText } = useI18n();
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
   const value = raw || uiText("（空）");
-  const sourceLines = packetLines(value);
-  const lines = sourceLines.map((line) => line.text);
-  const separator = lines.indexOf("");
-  const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
-  const bodyFormat = detectBodyFormat(body);
+
+  const renderedRows = React.useMemo(() => {
+    const sourceLines = packetLines(value);
+    const separator = sourceLines.findIndex((item) => item.text === "");
+    let bodyChars = 0;
+    if (separator >= 0) {
+      for (let i = separator + 1; i < sourceLines.length; i++) {
+        bodyChars += sourceLines[i].text.length + 1;
+        if (bodyChars > MAX_HIGHLIGHT_BODY_CHARS) break;
+      }
+    }
+    const largeBody = bodyChars > MAX_HIGHLIGHT_BODY_CHARS;
+    const bodyFormat =
+      separator >= 0 && !largeBody
+        ? detectBodyFormat(sourceLines.slice(separator + 1).map((item) => item.text).join("\n"))
+        : "plain";
+
+    return sourceLines.map((item, index) => {
+      let content: React.ReactNode;
+      if (index === 0) {
+        content = item.text.length > MAX_HIGHLIGHT_LINE_CHARS ? item.text : <StartLine line={item.text} />;
+      } else if (separator < 0 || index < separator) {
+        content = item.text.length > MAX_HIGHLIGHT_LINE_CHARS ? item.text : <HeaderLine line={item.text} />;
+      } else if (index === separator) {
+        content = null;
+      } else if (largeBody || item.text.length > MAX_HIGHLIGHT_LINE_CHARS) {
+        content = item.text;
+      } else {
+        content = <HighlightedBody body={item.text} format={bodyFormat} />;
+      }
+      return {
+        start: item.start,
+        lineNumber: index + 1,
+        content,
+      };
+    });
+  }, [value]);
 
   React.useEffect(() => {
     if (!copied) return;
@@ -140,16 +175,9 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
     toast.error(uiText("复制失败，请使用 Ctrl/Cmd+A 后复制"));
   };
 
-  const renderLine = (line: string, index: number) => {
-    if (index === 0) return <StartLine line={line} />;
-    if (separator < 0 || index < separator) return <HeaderLine line={line} />;
-    if (index === separator) return null;
-    return <HighlightedBody body={line} format={bodyFormat} />;
-  };
-
   return (
     <div className="relative mx-3 my-4 overflow-hidden rounded-md border bg-background shadow-xs">
-      <div className="absolute top-2 right-2 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
+      <div className="absolute top-2 right-2 z-10 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -206,20 +234,20 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
           selection.addRange(range);
         }}
       >
-        {lines.map((line, index) => (
+        {renderedRows.map((row) => (
           <div
-            key={`${index}-${line}`}
-            data-line={index + 1}
-            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+            key={row.start}
+            data-line={row.lineNumber}
+            className="http-line-row grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed [content-visibility:auto] [contain-intrinsic-size:auto_1.25rem] before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60"
           >
             <code
-              data-packet-start={sourceLines[index].start}
+              data-packet-start={row.start}
               className={cn(
                 "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
                 wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
               )}
             >
-              {renderLine(line, index)}
+              {row.content}
             </code>
           </div>
         ))}

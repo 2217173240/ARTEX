@@ -754,7 +754,13 @@ export default function InterceptPage() {
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center justify-end gap-0.5">
-                            <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(rule)}>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              aria-label={uiText("编辑")}
+                              className="h-7 w-7"
+                              onClick={() => openEdit(rule)}
+                            >
                               <PencilIcon className="h-3.5 w-3.5" />
                             </Button>
                             <DeleteConfirmation name={rule.name} description={uiText("后续请求和响应匹配将不再应用此拦截规则。")} onConfirm={() => handleDelete(rule.id)}>

@@ -130,6 +130,9 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// would inject the description twice. System prompt stays pure static instructions.
 	sys := renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
+	if as != nil && taskID > 0 {
+		tools = append(tools, tsx.addTaskScope())
+	}
 	if ToolResolve != nil {
 		var err error
 		tools, err = ToolResolve(ctx, "goals", tools)
@@ -137,23 +140,32 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 			return nil
 		}
 	}
-	// Wire add_task_scope only when we have a real asset store + task to write to.
-	// Note: add_task_scope is seeded under mainagent/planner in BuiltinToolSeeds, so
-	// keep it wired here unless ToolResolve("goals") already injected/bound it.
+	// Wire add_task_scope only when we have a real asset store + task to write to
+	// and ToolResolve did not drop it (e.g. globally disabled). When ToolResolve
+	// returns a task-less domainReg copy (explicitly bound to goals), rebind it to
+	// tsx so taskID > 0 is preserved alongside any DB description/schema override.
 	// The scope-extraction tail is appended in lockstep so the prompt never asks for
 	// a tool that isn't present.
 	if as != nil && taskID > 0 {
 		hasScopeTool := false
-		for _, t := range tools {
+		for i, t := range tools {
 			if t.Name() == "add_task_scope" {
+				tools[i] = DecorateTool(tsx.addTaskScope(), t.Description(), t.InputSchema())
 				hasScopeTool = true
 				break
 			}
 		}
-		if !hasScopeTool {
-			tools = append(tools, tsx.addTaskScope())
+		if hasScopeTool {
+			sys += goalsScopeTail
 		}
-		sys += goalsScopeTail
+	} else {
+		filtered := tools[:0]
+		for _, t := range tools {
+			if t.Name() != "add_task_scope" {
+				filtered = append(filtered, t)
+			}
+		}
+		tools = filtered
 	}
 	for i, t := range tools {
 		tools[i] = guardPanic(t)

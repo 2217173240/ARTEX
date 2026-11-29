@@ -58,7 +58,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { ApiError, api, conversationTailRetryDelay } from "@/lib/api";
 import { auth } from "@/lib/auth";
-import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { isImeComposing, shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
@@ -208,6 +208,7 @@ function Composer({
                   type="button"
                   className="ml-0.5 text-muted-foreground hover:text-foreground"
                   onClick={() => onRemoveAttachment(a.path)}
+                  aria-label={uiText("移除")}
                   title={uiText("移除")}
                 >
                   <XIcon className="size-3" />
@@ -267,6 +268,7 @@ function Composer({
             variant="destructive"
             onClick={onStop}
             disabled={stopDisabled}
+            aria-label={uiText("停止本次运行")}
             title={uiText("停止本次运行")}
           >
             <Square className="size-3.5 fill-current" />
@@ -1002,6 +1004,7 @@ const ConversationItem = React.memo(function ConversationItem({
             if (!cancelRenameRef.current) onCommitRename(conv.id, renameText);
           }}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             if (e.key === "Enter") onCommitRename(conv.id, renameText);
             if (e.key === "Escape") {
               e.preventDefault();

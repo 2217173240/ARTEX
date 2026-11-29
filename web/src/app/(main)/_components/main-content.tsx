@@ -9,15 +9,24 @@ import { usePathname } from "next/navigation";
 import { LanguageToggle } from "@/components/language-toggle";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
 import { UpdateBadge } from "./update-badge";
+
+const titleRoutes = sidebarItems
+  .flatMap((group) =>
+    group.items.flatMap((item) => (item.subItems ? item.subItems : [item])),
+  )
+  .map((item) => ({ title: item.title, url: item.url }))
+  .sort((a, b) => b.url.length - a.url.length);
 
 // 任务详情页保持原样：它自带头部/Tabs 与内边距，这里不再叠加全局头部和 padding。
 function isFullBleed(pathname: string) {
@@ -46,6 +55,18 @@ export function MainContent({ children }: { children: ReactNode }) {
       .then((h) => setVersion((h.version ?? "").replace(/^v(?=\d)/, "")))
       .catch(() => setVersion(""));
   }, []);
+
+  useEffect(() => {
+    let decoded = pathname;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      // keep raw pathname
+    }
+    const normalized = decoded.replace(/\/+$/, "") || "/";
+    const matched = titleRoutes.find((item) => normalized === item.url || normalized.startsWith(`${item.url}/`));
+    document.title = matched ? `${uiText(matched.title)} — ${APP_CONFIG.name}` : APP_CONFIG.name;
+  }, [pathname, uiText]);
 
   if (isFullBleed(pathname)) {
     return <>{children}</>;

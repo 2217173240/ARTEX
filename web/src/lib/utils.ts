@@ -57,8 +57,10 @@ export async function copyText(text: string): Promise<boolean> {
       // 继续走降级方案
     }
   }
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let textarea: HTMLTextAreaElement | null = null;
   try {
-    const textarea = document.createElement("textarea");
+    textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.style.position = "fixed";
     textarea.style.left = "-9999px";
@@ -66,11 +68,12 @@ export async function copyText(text: string): Promise<boolean> {
     document.body.appendChild(textarea);
     textarea.focus();
     textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    textarea?.remove();
+    previousFocus?.focus({ preventScroll: true });
   }
 }
 

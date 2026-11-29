@@ -523,11 +523,23 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                       })}
                     </span>
                   )}
-                  <Button variant="ghost" size="icon-sm" className="size-6 shrink-0" onClick={() => setViewVer(ver)}>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-6 shrink-0"
+                    aria-label={uiText("查看版本")}
+                    onClick={() => setViewVer(ver)}
+                  >
                     <EyeIcon className="size-3" />
                   </Button>
                   {i > 0 && versions[0] && (
-                    <Button variant="ghost" size="icon-sm" className="size-6 shrink-0" onClick={() => setDiffVer(ver)}>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="size-6 shrink-0"
+                      aria-label={uiText("与当前版本对比")}
+                      onClick={() => setDiffVer(ver)}
+                    >
                       <GitCompareIcon className="size-3" />
                     </Button>
                   )}

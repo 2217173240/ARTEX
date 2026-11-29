@@ -94,3 +94,68 @@ func TestMicroCompactExtraToolsAndPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func makeExtraToolExchange(idx int, inputJSON, resultText string) []llm.Message {
+	id := fmt.Sprintf("extra_%d", idx)
+	return []llm.Message{
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{{
+				Type:  llm.BlockToolUse,
+				ID:    id,
+				Name:  "ExecuteExtraTool",
+				Input: json.RawMessage(inputJSON),
+			}},
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{{
+				Type:      llm.BlockToolResult,
+				ToolUseID: id,
+				Content:   []llm.ContentBlock{llm.TextBlock(resultText)},
+			}},
+		},
+	}
+}
+
+func TestMicroCompactExecuteExtraToolDeferredCalls(t *testing.T) {
+	payload := strings.Repeat("z", 400)
+	inputs := []string{
+		`{"tool_name":"mcp__demo__scan","params":{}}`,
+		`{"name":"mcp__demo__fetch"}`,
+		`{"tool_name":"add_intent","params":{}}`, // non-compactable: must stay untouched
+		`{"tool_name":"mcp__demo__a"}`,
+		`{"tool_name":"mcp__demo__b"}`,
+		`{"tool_name":"mcp__demo__c"}`,
+		`{"tool_name":"mcp__demo__d"}`,
+		`{"tool_name":"mcp__demo__e"}`,
+	}
+	var msgs []llm.Message
+	for i, in := range inputs {
+		msgs = append(msgs, makeExtraToolExchange(i, in, fmt.Sprintf("res-%d-%s", i, payload))...)
+	}
+
+	c := New(Config{
+		ContextWindow:       1000,
+		MaxOutputTokens:     100,
+		CompactablePrefixes: []string{"mcp__"},
+	}, nil)
+
+	out := c.Pre(context.Background(), msgs, 0)
+
+	// 7 compactable ExecuteExtraTool calls (0,1,3,4,5,6,7); microKeepRecent=5 clears 0 and 1,
+	// keeps 2 (non-compactable add_intent) and 3..7.
+	for i := range inputs {
+		got := toolResultText(out[i*2+1])
+		switch i {
+		case 0, 1:
+			if got != microClearedMessage {
+				t.Fatalf("extra tool %d (%s) = %q, want cleared", i, inputs[i], got)
+			}
+		default:
+			if got == microClearedMessage {
+				t.Fatalf("extra tool %d (%s) was unexpectedly cleared", i, inputs[i])
+			}
+		}
+	}
+}

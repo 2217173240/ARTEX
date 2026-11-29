@@ -30,6 +30,7 @@ export function ChangePasswordDialog({
   const [oldPassword, setOldPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
   const [confirmPassword, setConfirmPassword] = React.useState("");
+  const [error, setError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
   // reset fields whenever the dialog closes
@@ -38,19 +39,25 @@ export function ChangePasswordDialog({
       setOldPassword("");
       setNewPassword("");
       setConfirmPassword("");
+      setError("");
     }
   }, [open]);
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!oldPassword || !newPassword) {
-      toast.error(uiText("请填写当前密码和新密码"));
+      setError(uiText("请填写当前密码和新密码"));
+      return;
+    }
+    if ([...newPassword].length < 8) {
+      setError(uiText("密码长度至少 8 位"));
       return;
     }
     if (newPassword !== confirmPassword) {
-      toast.error(uiText("两次输入的新密码不一致"));
+      setError(uiText("两次输入的新密码不一致"));
       return;
     }
+    setError("");
     setSaving(true);
     api
       .changePassword(oldPassword, newPassword)
@@ -58,7 +65,7 @@ export function ChangePasswordDialog({
         toast.success(uiText("密码已修改"));
         onOpenChange(false);
       })
-      .catch((err) => toast.error(uiText("修改失败：{v0}", { v0: (err as Error).message })))
+      .catch((err) => setError(uiText("修改失败：{v0}", { v0: (err as Error).message })))
       .finally(() => setSaving(false));
   }
 
@@ -82,7 +89,10 @@ export function ChangePasswordDialog({
                 autoComplete="current-password"
                 value={oldPassword}
                 disabled={saving}
-                onChange={(e) => setOldPassword(e.target.value)}
+                onChange={(e) => {
+                  setOldPassword(e.target.value);
+                  if (error) setError("");
+                }}
               />
             </div>
             <div className="flex flex-col gap-1.5">
@@ -91,9 +101,13 @@ export function ChangePasswordDialog({
                 id="cp-new"
                 type="password"
                 autoComplete="new-password"
+                minLength={8}
                 value={newPassword}
                 disabled={saving}
-                onChange={(e) => setNewPassword(e.target.value)}
+                onChange={(e) => {
+                  setNewPassword(e.target.value);
+                  if (error) setError("");
+                }}
               />
             </div>
             <div className="flex flex-col gap-1.5">
@@ -102,11 +116,20 @@ export function ChangePasswordDialog({
                 id="cp-confirm"
                 type="password"
                 autoComplete="new-password"
+                minLength={8}
                 value={confirmPassword}
                 disabled={saving}
-                onChange={(e) => setConfirmPassword(e.target.value)}
+                onChange={(e) => {
+                  setConfirmPassword(e.target.value);
+                  if (error) setError("");
+                }}
               />
             </div>
+            {error ? (
+              <p role="alert" className="text-destructive text-sm">
+                {error}
+              </p>
+            ) : null}
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>

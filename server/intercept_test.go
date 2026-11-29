@@ -47,10 +47,10 @@ func TestStreamCollectTextLeavesThinkingUnset(t *testing.T) {
 	if prov.got.Thinking != "" {
 		t.Fatalf("CompletionRequest.Thinking = %q, want empty (unset)", prov.got.Thinking)
 	}
-	if prov.got.MaxTokens != 1024 {
-		t.Fatalf("CompletionRequest.MaxTokens = %d, want 1024", prov.got.MaxTokens)
+	if prov.got.MaxTokens != 4096 {
+		t.Fatalf("CompletionRequest.MaxTokens = %d, want 4096", prov.got.MaxTokens)
 	}
-	if prov.got.Temperature == nil || *prov.got.Temperature != 0 {
-		t.Fatalf("CompletionRequest.Temperature = %v, want 0", prov.got.Temperature)
+	if prov.got.Temperature != nil {
+		t.Fatalf("CompletionRequest.Temperature = %v, want nil", prov.got.Temperature)
 	}
 }

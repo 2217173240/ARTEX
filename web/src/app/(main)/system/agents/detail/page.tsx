@@ -9,11 +9,13 @@ import { ArrowLeftIcon } from "lucide-react";
 
 import { AgentEditor } from "@/components/agent-editor";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 
 // Deep-link editor page for one agent. The primary flow is the drawer on
 // /system/agents; this page reuses the same AgentEditor component full-width so a
 // direct URL (or an external link) still opens the editor.
 function AgentDetailInner() {
+  const { t: uiText } = useI18n();
   const searchParams = useSearchParams();
   const key = searchParams.get("key") ?? "";
 
@@ -21,7 +23,7 @@ function AgentDetailInner() {
     <div className="flex flex-1 flex-col gap-4">
       <div className="flex items-center gap-2">
         <Button asChild variant="ghost" size="icon-sm">
-          <Link href="/system/agents">
+          <Link href="/system/agents" aria-label={uiText("返回")}>
             <ArrowLeftIcon className="size-4" />
           </Link>
         </Button>

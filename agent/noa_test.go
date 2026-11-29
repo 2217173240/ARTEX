@@ -53,11 +53,11 @@ func TestCompactionConfigClearsStaleARTEXTools(t *testing.T) {
 
 	payload := strings.Repeat("y", 400)
 	toolNames := []string{
-		"traffic_detail",
+		"traffic_get",
 		"mcp__demo__scan",
 		"expand_digest",
 		"SearchExtraTools",
-		"worker_trace_detail",
+		"get_worker_trace",
 		"node_detail",
 		"list_assets",
 	}

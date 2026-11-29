@@ -549,6 +549,7 @@ function ProfileSheet({
                     className="shrink-0"
                     disabled={loadingModels}
                     onClick={loadModels}
+                    aria-label={uiText("从 API 加载可用模型")}
                     title={uiText("从 API 加载可用模型")}
                   >
                     {loadingModels ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}

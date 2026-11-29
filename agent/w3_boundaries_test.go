@@ -317,9 +317,11 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 			var out []actool.CoreTool
 			for _, tool := range tools {
 				seenToolNames = append(seenToolNames, tool.Name())
-				// Simulate DB dropping set_constraints while keeping set_goals.
+				// Simulate default DB: drop set_constraints (unbound), keep set_goals and enabled add_task_scope.
 				if tool.Name() == "set_goals" {
 					out = append(out, DecorateTool(tool, "db-overridden-set-goals", nil))
+				} else if tool.Name() == "add_task_scope" {
+					out = append(out, tool)
 				}
 			}
 			return out, nil
@@ -346,7 +348,7 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 		if sawAgentKey != "goals" {
 			t.Fatalf("ToolResolve agentKey = %q, want goals", sawAgentKey)
 		}
-		if len(seenToolNames) != 2 || seenToolNames[0] != "set_goals" || seenToolNames[1] != "set_constraints" {
+		if len(seenToolNames) != 3 || seenToolNames[0] != "set_goals" || seenToolNames[1] != "set_constraints" || seenToolNames[2] != "add_task_scope" {
 			t.Fatalf("unexpected tools passed to ToolResolve(goals): %v", seenToolNames)
 		}
 		if len(advertisedTools) != 2 || advertisedTools[0] != "set_goals" || advertisedTools[1] != "add_task_scope" {
@@ -354,6 +356,109 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 		}
 		if !strings.Contains(seenSystem, "add_task_scope") {
 			t.Fatalf("system prompt missing goalsScopeTail")
+		}
+	})
+
+	t.Run("replaces_injected_domain_add_task_scope_with_task_scoped_tool", func(t *testing.T) {
+		mock := &w3MockDB{}
+		d := mock.open(t)
+		// Simulate server/assembly.go injecting a task-less domainReg add_task_scope (taskID == 0)
+		// with an operator-customized description when add_task_scope is explicitly bound to goals.
+		domainTS := NewToolSet(nil, "")
+		domainTS.SetAssetStore(d.Assets(), d.Companies())
+		ToolResolve = func(_ context.Context, agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, error) {
+			if agentKey != "goals" {
+				t.Fatalf("agentKey = %q, want goals", agentKey)
+			}
+			var out []actool.CoreTool
+			for _, tool := range tools {
+				if tool.Name() == "set_goals" {
+					out = append(out, tool)
+				}
+			}
+			out = append(out, DecorateTool(domainTS.addTaskScope(), "custom-scope-desc", nil))
+			return out, nil
+		}
+
+		var toolResultText string
+		var seenDesc string
+		prov := &captureSystemProvider{
+			onReq: func(turn int, req llm.CompletionRequest) []llm.StreamEvent {
+				if turn == 1 {
+					for _, td := range req.Tools {
+						if td.Name == "add_task_scope" {
+							seenDesc = td.Description
+						}
+					}
+					return []llm.StreamEvent{
+						{Type: llm.SEToolUseStart, ToolID: "call-scope-1", ToolName: "add_task_scope"},
+						{Type: llm.SEToolInputJSON, Text: `{"kind":"subdomain","value":"app.example.test","reason":"explicit goal target"}`},
+						{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+					}
+				}
+				// Capture the tool_result returned to the model on turn 2.
+				for _, m := range req.Messages {
+					for _, b := range m.Content {
+						if b.Type == llm.BlockToolResult && b.ToolUseID == "call-scope-1" && len(b.Content) > 0 {
+							toolResultText = b.Content[0].Text
+						}
+					}
+				}
+				return []llm.StreamEvent{
+					{Type: llm.SETextDelta, Text: "done"},
+					{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+				}
+			},
+		}
+
+		DecomposeGoalsWithProvider(t.Context(), prov, t.TempDir(), "test https://app.example.test", "", d.Assets(), nil, 7, false, 0, nil)
+		if seenDesc != "custom-scope-desc" {
+			t.Fatalf("add_task_scope description = %q, want custom-scope-desc", seenDesc)
+		}
+		if strings.Contains(toolResultText, "当前无 task") {
+			t.Fatalf("add_task_scope still executed task-less domainReg instance: %s", toolResultText)
+		}
+	})
+
+	t.Run("respects_global_disable_on_add_task_scope", func(t *testing.T) {
+		ToolResolve = func(_ context.Context, agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, error) {
+			if agentKey != "goals" {
+				t.Fatalf("agentKey = %q, want goals", agentKey)
+			}
+			var out []actool.CoreTool
+			for _, tool := range tools {
+				if tool.Name() != "add_task_scope" {
+					out = append(out, tool)
+				}
+			}
+			return out, nil
+		}
+
+		mock := &w3MockDB{}
+		d := mock.open(t)
+		var advertisedTools []string
+		var seenSystem string
+		prov := &captureSystemProvider{
+			onReq: func(_ int, req llm.CompletionRequest) []llm.StreamEvent {
+				seenSystem = strings.Join(req.System, "\n\n")
+				for _, td := range req.Tools {
+					advertisedTools = append(advertisedTools, td.Name)
+				}
+				return []llm.StreamEvent{
+					{Type: llm.SETextDelta, Text: "done"},
+					{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+				}
+			},
+		}
+
+		DecomposeGoalsWithProvider(t.Context(), prov, t.TempDir(), "test https://app.example.test", "", d.Assets(), nil, 7, false, 0, nil)
+		for _, name := range advertisedTools {
+			if name == "add_task_scope" {
+				t.Fatalf("globally disabled add_task_scope was advertised: %v", advertisedTools)
+			}
+		}
+		if strings.Contains(seenSystem, "add_task_scope") {
+			t.Fatalf("goalsScopeTail appended despite disabled add_task_scope:\n%s", seenSystem)
 		}
 	})
 }

@@ -34,5 +34,5 @@ test-go:
 		./scripts/test-pg-local.sh ./...; \
 	else \
 		echo "[test-go] NOTICE: ARTEX_PG_DSN and ARTEX_TEST_PG_ADMIN_DSN are not set; running non-PG Go tests only (PostgreSQL tests will skip). Set one or run ./scripts/test-pg-local.sh to run PG tests."; \
-		go test -race -count=1 -skip '^TestLiveContextReview$$' ./...; \
+		ARTEX_CONFIG=/dev/null go test -race -count=1 -skip '^TestLiveContextReview$$' ./...; \
 	fi

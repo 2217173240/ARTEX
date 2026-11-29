@@ -40,6 +40,8 @@ type InterceptPending struct {
 	Status         string          `json:"status"`
 	DecisionSource string          `json:"decision_source"`
 	Reason         string          `json:"reason"` // 规则 message 或模型判定理由(前缀 [模型])
+	TimeoutEnabled bool            `json:"timeout_enabled"`
+	TimeoutSeconds int             `json:"timeout_seconds"`
 	DecidedAt      *time.Time      `json:"decided_at"`
 	CreatedAt      time.Time       `json:"created_at"`
 }
@@ -173,16 +175,22 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
 	return id, err
 }
 
-const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source`
+const interceptTimeoutCols = `CASE WHEN ip.rule_id IS NOT NULL THEN COALESCE(ir.timeout_enabled, FALSE) ELSE TRUE END AS timeout_enabled,
+       CASE WHEN ip.rule_id IS NOT NULL THEN COALESCE(ir.timeout_seconds, 0)
+            ELSE COALESCE((SELECT CASE WHEN btrim(value) ~ '^[0-9]{1,9}$' AND btrim(value)::int > 0 THEN btrim(value)::int ELSE 60 END FROM settings WHERE key='llm_judge_ask_timeout_seconds'), 60)
+       END AS timeout_seconds`
+
+const interceptPendingCols = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, ip.agent_name, ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ip.decision_source, ` + interceptTimeoutCols
 
 func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending) error {
 	return s.Scan(&p.ID, &p.RuleID, &p.ConversationID, &p.TaskID, &p.AgentName,
-		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource)
+		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource,
+		&p.TimeoutEnabled, &p.TimeoutSeconds)
 }
 
 // ListPendingIntercepts returns all unresolved approval requests, newest first.
 func (d *DB) ListPendingIntercepts() ([]InterceptPending, error) {
-	rows, err := d.Query(`SELECT ` + interceptPendingCols + ` FROM intercept_pending WHERE status='pending' ORDER BY created_at DESC`)
+	rows, err := d.Query(`SELECT ` + interceptPendingCols + ` FROM intercept_pending ip LEFT JOIN intercept_rules ir ON ir.id = ip.rule_id WHERE ip.status='pending' ORDER BY ip.created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +210,7 @@ func (d *DB) ListPendingIntercepts() ([]InterceptPending, error) {
 func (d *DB) GetInterceptPending(id int64) (*InterceptPending, error) {
 	var p InterceptPending
 	err := scanInterceptPending(
-		d.QueryRow(`SELECT `+interceptPendingCols+` FROM intercept_pending WHERE id=$1`, id),
+		d.QueryRow(`SELECT `+interceptPendingCols+` FROM intercept_pending ip LEFT JOIN intercept_rules ir ON ir.id = ip.rule_id WHERE ip.id=$1`, id),
 		&p,
 	)
 	if err == sql.ErrNoRows {
@@ -224,6 +232,7 @@ func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *Intercept
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
 		&r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
+		&r.TimeoutEnabled, &r.TimeoutSeconds,
 	)
 }
 
@@ -240,7 +249,8 @@ const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, i
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
        COALESCE(c.title,'') AS conv_title,
        COALESCE(c.agent_key,'') AS conv_agent_key,
-       COALESCE(ir.name,'') AS rule_name`
+       COALESCE(ir.name,'') AS rule_name,
+       ` + interceptTimeoutCols
 
 const approvalRowJoins = `
 FROM intercept_pending ip
