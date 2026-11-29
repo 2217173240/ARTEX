@@ -35,7 +35,9 @@ import {
   Target,
 } from "lucide-react";
 
-import { cn } from "@/lib/utils";
+import { toast } from "sonner";
+
+import { cn, copyText } from "@/lib/utils";
 import { EvidenceNodeDetails } from "@/components/evidence-node-details";
 import { Badge } from "@/components/ui/badge";
 import { StatusBadge } from "@/components/status-badge";
@@ -384,7 +386,7 @@ function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
           </span>
           {isLive && (
             <span className="relative flex size-2 shrink-0">
-              <span className="absolute inline-flex size-full animate-ping rounded-full bg-blue-400 opacity-70" />
+              <span className="absolute inline-flex size-full motion-safe:animate-ping rounded-full bg-blue-400 opacity-70" />
               <span className="relative inline-flex size-2 rounded-full bg-blue-500" />
             </span>
           )}
@@ -462,6 +464,7 @@ function NodeDetailSheet({
 }) {
   const { t: uiText } = useI18n();
   const [copied, setCopied] = React.useState(false);
+  const copyTimerRef = React.useRef<number | null>(null);
   const meta = node ? (typeMeta[viewKind(node)] ?? typeMeta.intent) : null;
   const Icon = meta?.icon;
   const raw = node ? JSON.stringify(node, null, 2) : "";
@@ -475,11 +478,29 @@ function NodeDetailSheet({
     : [];
   const members = memberIds.map((id) => nodesById.get(id)).filter((m): m is TaskNode => !!m);
 
-  const copy = () => {
-    void navigator.clipboard?.writeText(raw).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    });
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const copy = async () => {
+    const ok = await copyText(raw);
+    if (!ok) {
+      toast.error(uiText("复制失败，请手动选择内容复制"));
+      return;
+    }
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1500);
   };
 
   return (
@@ -603,7 +624,7 @@ function NodeDetailSheet({
                     <h4 className="text-muted-foreground text-xs font-medium">{uiText("原始数据")}</h4>
                     <button
                       type="button"
-                      onClick={copy}
+                      onClick={() => void copy()}
                       className="text-muted-foreground hover:text-foreground text-xs transition-colors"
                     >
                       {copied ? uiText("已复制") : uiText("复制")}

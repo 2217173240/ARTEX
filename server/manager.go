@@ -821,6 +821,13 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 }
 
 func (m *Manager) Close() error {
+	m.mu.RLock()
+	enrichEng := m.enrich
+	m.mu.RUnlock()
+	if enrichEng != nil {
+		enrichEng.Close()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {

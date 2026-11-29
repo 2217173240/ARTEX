@@ -178,6 +178,7 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		writeMCPError(w, err)
 		return
 	}
+	defaultMCPPool.evict(pg, id)
 	m.ID = id
 	writeJSON(w, 200, mcpState(m))
 }

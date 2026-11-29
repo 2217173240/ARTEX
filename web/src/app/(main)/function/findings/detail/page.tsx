@@ -172,7 +172,7 @@ function FindingDetailInner() {
         <div className="flex flex-wrap items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href={backHref}>
+            <Link href={backHref} aria-label={uiText("返回漏洞列表")}>
               <ArrowLeftIcon />
             </Link>
           </Button>

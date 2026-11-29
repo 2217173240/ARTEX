@@ -181,6 +181,7 @@ export default function CommandsPage() {
             variant="outline"
             size="icon"
             className="size-8"
+            aria-label={uiText("上一页")}
             disabled={page <= 0}
             onClick={() => setPage((p) => Math.max(0, p - 1))}
           >
@@ -193,6 +194,7 @@ export default function CommandsPage() {
             variant="outline"
             size="icon"
             className="size-8"
+            aria-label={uiText("下一页")}
             disabled={page + 1 >= totalPages}
             onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
           >
@@ -233,8 +235,24 @@ export default function CommandsPage() {
                   commands.map((cmd) => (
                     <TableRow
                       key={cmd.id}
-                      className={cn("cursor-pointer", selected?.id === cmd.id && "bg-accent hover:bg-accent")}
+                      tabIndex={0}
+                      className={cn(
+                        "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                        selected?.id === cmd.id && "bg-accent hover:bg-accent",
+                      )}
                       onClick={() => setSelected(cmd)}
+                      onKeyDown={(ev) => {
+                        if (ev.key !== "Enter" && ev.key !== " ") return;
+                        if (
+                          ev.target !== ev.currentTarget &&
+                          ev.target instanceof Element &&
+                          ev.target.closest("button,a,input,select,textarea,[role='switch'],[role='checkbox']")
+                        ) {
+                          return;
+                        }
+                        ev.preventDefault();
+                        setSelected(cmd);
+                      }}
                     >
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
                         {fmtTime(cmd.created_at)}

@@ -30,6 +30,7 @@ function loadTS(filename, context = {}, cache = new Map()) {
   return module.exports;
 }
 const helpers = loadTS(path.join(lib, "approval-history.ts"));
+const approvalQueue = loadTS(path.join(lib, "approval-queue.ts"));
 const { approvalFilterError, approvalDecisionSource } = helpers;
 const ids = (response) => Array.from(response.items, (row) => row.id);
 
@@ -227,8 +228,15 @@ function pageHarness(initialTask) {
         "react/jsx-runtime": { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
         "@/lib/api": { api },
         "@/lib/approval-history": helpers,
+        "@/lib/approval-queue": approvalQueue,
+        "@/lib/chat-send-mode": {
+          isImeComposing: (e) => Boolean(e?.nativeEvent?.isComposing || e?.nativeEvent?.keyCode === 229),
+        },
         "@/lib/i18n": { useI18n: () => ({ t: translateUI }) },
-        "@/lib/utils": { cn: (...values) => values.filter(Boolean).join(" ") },
+        "@/lib/utils": {
+          cn: (...values) => values.filter(Boolean).join(" "),
+          copyText: async () => true,
+        },
         sonner: { toast: { success: () => undefined, error: () => undefined } },
       })[name] ?? components,
     setTimeout: schedule,

@@ -16,6 +16,16 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -25,6 +35,7 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/com
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
+import { isImeComposing } from "@/lib/chat-send-mode";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 
 function fmtSize(n: number): string {
@@ -58,6 +69,8 @@ export default function WorkspacePage() {
   const [edit, setEdit] = React.useState<EditState | null>(null);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [mkdirName, setMkdirName] = React.useState("");
+  const [pendingDelete, setPendingDelete] = React.useState<WorkspaceEntry | null>(null);
+  const [deleting, setDeleting] = React.useState(false);
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
   const load = React.useCallback(
@@ -113,16 +126,18 @@ export default function WorkspacePage() {
       });
   };
 
-  const del = (e: WorkspaceEntry) => {
-    if (!window.confirm(`确认删除 ${e.dir ? "目录" : "文件"} “${e.name}”？${e.dir ? "（含其下所有内容）" : ""}`))
-      return;
+  const confirmDelete = () => {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
     api
-      .workspaceDelete(e.path)
+      .workspaceDelete(pendingDelete.path)
       .then(() => {
         toast.success(uiText("已删除"));
+        setPendingDelete(null);
         load(path);
       })
-      .catch((err) => toast.error(uiText("删除失败：{v0}", { v0: (err as Error).message })));
+      .catch((err) => toast.error(uiText("删除失败：{v0}", { v0: (err as Error).message })))
+      .finally(() => setDeleting(false));
   };
 
   const doUpload = (files: FileList | null) => {
@@ -236,6 +251,7 @@ export default function WorkspacePage() {
                           variant="ghost"
                           size="icon"
                           className="size-7"
+                          aria-label={uiText("下载")}
                           title={uiText("下载")}
                           onClick={() =>
                             api
@@ -250,8 +266,9 @@ export default function WorkspacePage() {
                         variant="ghost"
                         size="icon"
                         className="text-destructive size-7"
+                        aria-label={uiText("删除")}
                         title={uiText("删除")}
-                        onClick={() => del(e)}
+                        onClick={() => setPendingDelete(e)}
                       >
                         <Trash2Icon className="size-3.5" />
                       </Button>
@@ -330,7 +347,10 @@ export default function WorkspacePage() {
             autoFocus
             value={mkdirName}
             onChange={(e) => setMkdirName(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && doMkdir()}
+            onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
+              if (e.key === "Enter") doMkdir();
+            }}
             placeholder={uiText("文件夹名称")}
           />
           <DialogFooter>
@@ -343,6 +363,42 @@ export default function WorkspacePage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 删除确认 */}
+      <AlertDialog
+        open={!!pendingDelete}
+        onOpenChange={(o) => {
+          if (!o && !deleting) setPendingDelete(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {pendingDelete?.dir
+                ? uiText("删除文件夹「{v0}」？", { v0: pendingDelete.name })
+                : uiText("删除文件「{v0}」？", { v0: pendingDelete?.name ?? "" })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingDelete?.dir
+                ? uiText("将一并删除该文件夹下的所有文件。此操作不可撤销。")
+                : uiText("此操作不可撤销。")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>{uiText("取消")}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={deleting}
+              onClick={(e) => {
+                e.preventDefault();
+                confirmDelete();
+              }}
+            >
+              {deleting ? uiText("删除中…") : uiText("删除")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

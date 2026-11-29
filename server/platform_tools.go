@@ -327,6 +327,7 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 			if _, err := s.m.pg.SaveMCPContext(ctx, m); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			defaultMCPPool.evict(s.m.pg, a.ID)
 			message := fmt.Sprintf("mcp updated: id=%d", a.ID)
 			message += fmt.Sprintf("; revision=%d approved=%t enabled=%t; administrator approval required for changed configuration", m.Revision, m.Approved, m.Enabled)
 			return actool.Text(message), nil

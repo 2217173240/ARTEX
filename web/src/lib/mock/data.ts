@@ -3428,7 +3428,9 @@ export const interceptPending: InterceptPending[] = [
     tool_input: { command: "mysqldump -h 203.0.113.10 -uroot acme_prod > /tmp/dump.sql" },
     status: "pending",
     reason: "数据外泄门控：整库导出需人工审批",
-    created_at: T("2026-07-26T03:58:00Z"),
+    created_at: new Date().toISOString(),
+    timeout_enabled: true,
+    timeout_seconds: 60,
   },
 ];
 
@@ -3485,7 +3487,9 @@ export const interceptHistory: InterceptApprovalRow[] = [
     tool_input: { command: 'mysql -e "DROP TABLE users_bak_0921"' },
     status: "pending",
     reason: "[模型] 疑似备份表,无法确定是否生产数据",
-    created_at: T("2026-07-25T15:14:00Z"),
+    created_at: new Date().toISOString(),
+    timeout_enabled: true,
+    timeout_seconds: 60,
     conv_title: "",
     conv_agent_key: "",
     rule_name: "",

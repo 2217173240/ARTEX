@@ -22,6 +22,7 @@ package compaction
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -266,6 +267,28 @@ func (c *Compactor) isCompactableTool(name string) bool {
 	return false
 }
 
+func (c *Compactor) isCompactableBlock(b llm.ContentBlock) bool {
+	if c.isCompactableTool(b.Name) {
+		return true
+	}
+	if b.Name == "ExecuteExtraTool" && len(b.Input) > 0 {
+		var inner struct {
+			ToolName string `json:"tool_name"`
+			Name     string `json:"name"`
+		}
+		if json.Unmarshal(b.Input, &inner) == nil {
+			target := inner.ToolName
+			if target == "" {
+				target = inner.Name
+			}
+			if target != "" {
+				return c.isCompactableTool(target)
+			}
+		}
+	}
+	return false
+}
+
 // microCompact clears the bodies of all COMPACTABLE tool results except the most
 // recent microKeepRecent, returning the (possibly new) message slice and whether
 // anything changed. It is non-destructive: a cleared result can be re-read.
@@ -274,7 +297,7 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 	var ids []string
 	for _, m := range msgs {
 		for _, b := range m.Content {
-			if b.Type == llm.BlockToolUse && c.isCompactableTool(b.Name) {
+			if b.Type == llm.BlockToolUse && c.isCompactableBlock(b) {
 				ids = append(ids, b.ID)
 			}
 		}

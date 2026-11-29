@@ -90,6 +90,7 @@ export function AssetInterceptRulesEditor({
               type="button"
               size="icon"
               variant="ghost"
+              aria-label={uiText("删除")}
               className="text-destructive hover:text-destructive size-8 shrink-0"
               onClick={() => remove(i)}
             >

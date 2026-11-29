@@ -27,6 +27,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Skeleton } from "@/components/ui/skeleton";
 import { useIsMobile } from "@/hooks/use-mobile";
 import type { SideQuestions } from "@/hooks/use-side-questions";
+import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { cn } from "@/lib/utils";
 
 type ComposerLayout = "inline" | "stacked";
@@ -60,6 +61,7 @@ function SidePanel({
   composerLayout: ComposerLayout;
 }) {
   const { t: uiText } = useI18n();
+  const sendMode = useChatSendMode();
   const inlineComposer = composerLayout === "inline";
   const [confirm, setConfirm] = useState(false);
   const viewport = useRef<HTMLDivElement>(null);
@@ -153,7 +155,7 @@ function SidePanel({
               {item.answer && <Markdown text={item.answer} />}
               {!item.answer && item.status === "running" && (
                 <p role="status" className="text-muted-foreground text-sm">
-                  {preparationLabels[item.context?.phase ?? "answering"]}
+                  {uiText(preparationLabels[item.context?.phase ?? "answering"])}
                 </p>
               )}
               {item.error && (
@@ -182,10 +184,10 @@ function SidePanel({
             disabled={side.busy}
             onChange={(event) => side.setDraft(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                void side.ask(side.draft);
-              }
+              if (!shouldSubmitOnKey(event, sendMode)) return;
+              event.preventDefault();
+              if (!side.snapshot?.available) return;
+              void side.ask(side.draft);
             }}
           />
           <InputGroupAddon align={inlineComposer ? "inline-end" : "block-end"}>

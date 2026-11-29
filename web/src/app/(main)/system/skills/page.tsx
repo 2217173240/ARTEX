@@ -39,6 +39,7 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
+import { isImeComposing } from "@/lib/chat-send-mode";
 import type { Agent, SkillItem, MCPServer, SkillCall, MissingSkill } from "@/lib/types";
 
 function fmtTime(ts?: string) {
@@ -343,6 +344,7 @@ export default function SkillsPage() {
   // delete confirmation
   const [pendingDelete, setPendingDelete] = React.useState<PendingDelete>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [pendingOverwrite, setPendingOverwrite] = React.useState<{ file: File; message: string } | null>(null);
 
   // 调用统计：列表页的次数/最近调用随 api.skills() 一起回来；选中某个 skill 时再拉它的
   // 最近调用明细。missing = 被点名但不存在的 skill（想用但没有）。
@@ -393,10 +395,8 @@ export default function SkillsPage() {
       const msg = (e as Error).message;
       // offer overwrite when the skill already exists
       if (!overwrite && msg.includes("已存在")) {
-        if (window.confirm(`${msg}\n\n是否覆盖同名 Skill？`)) {
-          await uploadZip(file, true);
-          return;
-        }
+        setPendingOverwrite({ file, message: msg });
+        return;
       } else {
         toast.error(uiText("上传失败：") + msg);
       }
@@ -665,6 +665,7 @@ export default function SkillsPage() {
           value={newEntryName}
           onChange={(e) => setNewEntryName(e.target.value)}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             if (e.key === "Enter") {
               cancelRef.current = false;
               void commitCreate();
@@ -690,10 +691,26 @@ export default function SkillsPage() {
         const open = expanded.has(key);
         return (
           <div key={node.path}>
+            {/* biome-ignore lint/a11y/useSemanticElements: 行内含操作按钮，不能使用原生 <button> */}
             <div
-              className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted"
+              role="button"
+              tabIndex={0}
+              aria-expanded={open}
+              className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               style={{ paddingLeft: baseIndent }}
               onClick={() => toggleExpanded(key)}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                if (
+                  e.target !== e.currentTarget &&
+                  e.target instanceof Element &&
+                  e.target.closest("button,a,input,select,textarea")
+                ) {
+                  return;
+                }
+                e.preventDefault();
+                toggleExpanded(key);
+              }}
             >
               <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
               {open ? (
@@ -705,11 +722,12 @@ export default function SkillsPage() {
                 {node.name}
               </span>
               {/* Absolute so a long name can never push the actions out of view */}
-              <span className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded bg-muted pl-1 group-hover:flex">
+              <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 rounded bg-muted pl-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100">
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="size-5"
+                  className="size-6"
+                  aria-label={uiText("新建文件")}
                   title={uiText("新建文件")}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -721,7 +739,8 @@ export default function SkillsPage() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="size-5"
+                  className="size-6"
+                  aria-label={uiText("新建文件夹")}
                   title={uiText("新建文件夹")}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -733,7 +752,8 @@ export default function SkillsPage() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="size-5"
+                  className="size-6"
+                  aria-label={uiText("删除文件夹")}
                   title={uiText("删除文件夹")}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -757,14 +777,29 @@ export default function SkillsPage() {
       // file node
       const isSelected = selected?.skill === skill && selected.path === node.path;
       return (
+        // biome-ignore lint/a11y/useSemanticElements: 行内含操作按钮，不能使用原生 <button>
         <div
           key={node.path}
+          role="button"
+          tabIndex={0}
           className={cn(
-            "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm",
+            "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
           style={{ paddingLeft: baseIndent + 16 }}
           onClick={() => setSelected({ skill, path: node.path })}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" && e.key !== " ") return;
+            if (
+              e.target !== e.currentTarget &&
+              e.target instanceof Element &&
+              e.target.closest("button,a,input,select,textarea")
+            ) {
+              return;
+            }
+            e.preventDefault();
+            setSelected({ skill, path: node.path });
+          }}
         >
           <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
@@ -772,14 +807,15 @@ export default function SkillsPage() {
           </span>
           <span
             className={cn(
-              "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-hover:flex",
+              "absolute inset-y-0 right-1 flex items-center rounded pl-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100",
               isSelected ? "bg-accent" : "bg-muted",
             )}
           >
             <Button
               size="icon"
               variant="ghost"
-              className="size-5"
+              className="size-6"
+              aria-label={uiText("删除文件")}
               title={uiText("删除文件")}
               onClick={(e) => {
                 e.stopPropagation();
@@ -872,12 +908,29 @@ export default function SkillsPage() {
                 return (
                   <div key={s.name}>
                     {/* skill 根节点 */}
+                    {/* biome-ignore lint/a11y/useSemanticElements: 行内含操作按钮，不能使用原生 <button> */}
                     <div
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={isOpen}
                       className={cn(
-                        "group relative flex cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm",
+                        "group relative flex cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                       )}
                       onClick={() => {
+                        toggleExpanded(s.name);
+                        setSelected({ skill: s.name, path: null });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter" && e.key !== " ") return;
+                        if (
+                          e.target !== e.currentTarget &&
+                          e.target instanceof Element &&
+                          e.target.closest("button,a,input,select,textarea")
+                        ) {
+                          return;
+                        }
+                        e.preventDefault();
                         toggleExpanded(s.name);
                         setSelected({ skill: s.name, path: null });
                       }}
@@ -903,14 +956,15 @@ export default function SkillsPage() {
                       )}
                       <span
                         className={cn(
-                          "absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex",
+                          "absolute inset-y-0 right-1 flex items-center gap-0.5 rounded pl-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100",
                           isSkillSelected ? "bg-accent" : "bg-muted",
                         )}
                       >
                         <Button
                           size="icon"
                           variant="ghost"
-                          className="size-5"
+                          className="size-6"
+                          aria-label={uiText("新建文件")}
                           title={uiText("新建文件")}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -922,7 +976,8 @@ export default function SkillsPage() {
                         <Button
                           size="icon"
                           variant="ghost"
-                          className="size-5"
+                          className="size-6"
+                          aria-label={uiText("新建文件夹")}
                           title={uiText("新建文件夹")}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -934,7 +989,8 @@ export default function SkillsPage() {
                         <Button
                           size="icon"
                           variant="ghost"
-                          className="size-5"
+                          className="size-6"
+                          aria-label={uiText("删除 Skill")}
                           title={uiText("删除 Skill")}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1134,6 +1190,36 @@ export default function SkillsPage() {
           )}
         </div>
       </div>
+
+      {/* ── 覆盖同名 Skill 二次确认 ── */}
+      <AlertDialog
+        open={!!pendingOverwrite}
+        onOpenChange={(o) => {
+          if (!o && !uploading) setPendingOverwrite(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{uiText("覆盖同名 Skill？")}</AlertDialogTitle>
+            <AlertDialogDescription>{pendingOverwrite?.message}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={uploading}>{uiText("取消")}</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={uploading}
+              onClick={(e) => {
+                e.preventDefault();
+                const item = pendingOverwrite;
+                if (!item) return;
+                setPendingOverwrite(null);
+                void uploadZip(item.file, true);
+              }}
+            >
+              {uiText("确认覆盖")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* ── 删除二次确认 ── */}
       <AlertDialog

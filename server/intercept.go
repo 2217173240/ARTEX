@@ -70,17 +70,24 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 	return streamCollectText(ctx, prov, prompt, string(user))
 }
 
-// streamCollectText runs a single non-streaming-style completion (low temperature,
-// bounded output) and returns the concatenated text. The budget includes the
-// explanation and complete closing JSON delimiters.
+// streamCollectText runs a single completion (bounded output, inheriting the
+// profile's temperature/thinking settings) and returns the concatenated text.
+// Retries once with Thinking="between_tools" when the provider rejects disabled thinking.
 func streamCollectText(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
-	temp := 0.0
 	req := llm.CompletionRequest{
-		System:      []string{system},
-		Messages:    []llm.Message{llm.UserText(user)},
-		MaxTokens:   1024,
-		Temperature: &temp,
+		System:    []string{system},
+		Messages:  []llm.Message{llm.UserText(user)},
+		MaxTokens: 4096,
 	}
+	text, err := collectStreamText(ctx, prov, req)
+	if err != nil && isThinkingBetweenToolsError(err) {
+		req.Thinking = "between_tools"
+		text, err = collectStreamText(ctx, prov, req)
+	}
+	return text, err
+}
+
+func collectStreamText(ctx context.Context, prov llm.Provider, req llm.CompletionRequest) (string, error) {
 	var sb strings.Builder
 	for ev, err := range prov.Stream(ctx, req) {
 		if err != nil {
@@ -91,6 +98,14 @@ func streamCollectText(ctx context.Context, prov llm.Provider, system, user stri
 		}
 	}
 	return sb.String(), nil
+}
+
+func isThinkingBetweenToolsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "thinking") && (strings.Contains(msg, "between_tools") || strings.Contains(msg, "cannot be disabled"))
 }
 
 // --- intercept rule CRUD ---

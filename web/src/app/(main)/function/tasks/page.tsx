@@ -120,6 +120,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { isImeComposing } from "@/lib/chat-send-mode";
 import { isArchiveRestoreMissingError } from "@/lib/archive-restore";
 import { useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
@@ -1500,6 +1501,7 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
           onChange={(event) => setName(event.target.value)}
           onBlur={() => void finishEditing()}
           onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
             if (event.key === "Enter") {
               event.preventDefault();
               event.currentTarget.blur();
@@ -2726,6 +2728,7 @@ function CategoryPicker({
           id="task-category"
           placeholder={selectedIDs.length ? "" : t("搜索分类，或输入新名称后回车创建")}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             // 完全无匹配时回车 = 创建；有匹配项时保留 base-ui 的「回车选中高亮项」。
             if (e.key === "Enter" && matchCount === 0 && trimmed) {
               e.preventDefault();
@@ -3168,6 +3171,7 @@ function CategoryManagementSheet({
                         placeholder={t("例如：外网评估")}
                         maxLength={80}
                         onKeyDown={(event) => {
+                          if (isImeComposing(event)) return;
                           if (event.key === "Enter") void saveCategory();
                         }}
                       />

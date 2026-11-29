@@ -31,6 +31,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { isImeComposing } from "@/lib/chat-send-mode";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -465,6 +466,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={goalText}
               onChange={(e) => setGoalText(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === "Enter") void addGoal();
               }}
               disabled={goalBusy}
@@ -475,6 +477,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={goalVuln}
               onChange={(e) => setGoalVuln(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === "Enter") void addGoal();
               }}
               disabled={goalBusy}
@@ -495,6 +498,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       value={editText}
                       onChange={(e) => setEditText(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
                         if (e.key === "Enter") void saveEditGoal(g);
                         if (e.key === "Escape") cancelEditGoal();
                       }}
@@ -507,6 +511,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       value={editVuln}
                       onChange={(e) => setEditVuln(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
                         if (e.key === "Enter") void saveEditGoal(g);
                         if (e.key === "Escape") cancelEditGoal();
                       }}
@@ -599,6 +604,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={conText}
               onChange={(e) => setConText(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === "Enter") void addConstraint();
               }}
               disabled={conBusy}
@@ -632,6 +638,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       value={editConText}
                       onChange={(e) => setEditConText(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
                         if (e.key === "Enter") void saveEditConstraint(c);
                         if (e.key === "Escape") cancelEditConstraint();
                       }}
@@ -853,6 +860,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={scopeValueInput}
               onChange={(e) => setScopeValueInput(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === "Enter") void addScope();
               }}
               disabled={scopeBusy}
@@ -1209,6 +1217,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             value={newPattern}
             onChange={(e) => setNewPattern(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
               if (e.key === "Enter") void add();
             }}
             disabled={busy}
@@ -1255,6 +1264,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     value={editPattern}
                     onChange={(e) => setEditPattern(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
                       if (e.key === "Enter") void saveEdit(r);
                       if (e.key === "Escape") setEditId(null);
                     }}

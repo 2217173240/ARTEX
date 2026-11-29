@@ -13,7 +13,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/test-pg-local.sh [--dsn <postgres-dsn>] [go test args...]
 
-Exports all 7 CI PostgreSQL DSN environment variables:
+Exports ARTEX_CONFIG=/dev/null and all 9 CI PostgreSQL DSN environment variables:
   ARTEX_PG_DSN
   ARTEX_INTERCEPT_TEST_DSN
   ARTEX_AUTH_TEST_DSN
@@ -21,6 +21,8 @@ Exports all 7 CI PostgreSQL DSN environment variables:
   ARTEX_LEDGER_TEST_DSN
   ARTEX_COMPANY_TEST_DSN
   ARTEX_CALENDAR_TEST_ADMIN_DSN
+  ARTEX_NOTES_TEST_ADMIN_DSN
+  ARTEX_SSE_TEST_ADMIN_DSN
 
 and runs:
   go test -race -count=1 -skip '^TestLiveContextReview$' [go test args...] (default: ./...)
@@ -126,6 +128,7 @@ else
   exit 2
 fi
 
+export ARTEX_CONFIG=/dev/null
 export ARTEX_PG_DSN="$target_dsn"
 export ARTEX_INTERCEPT_TEST_DSN="$target_dsn"
 export ARTEX_AUTH_TEST_DSN="$target_dsn"
@@ -133,5 +136,7 @@ export ARTEX_RATE_TEST_PG_DSN="$target_dsn"
 export ARTEX_LEDGER_TEST_DSN="$target_dsn"
 export ARTEX_COMPANY_TEST_DSN="$target_dsn"
 export ARTEX_CALENDAR_TEST_ADMIN_DSN="$admin_dsn"
+export ARTEX_NOTES_TEST_ADMIN_DSN="$admin_dsn"
+export ARTEX_SSE_TEST_ADMIN_DSN="$admin_dsn"
 
-go test -race -count=1 -skip '^TestLiveContextReview$' "${go_args[@]}"
+go test -race -count=1 -p 1 -skip '^TestLiveContextReview$' "${go_args[@]}"

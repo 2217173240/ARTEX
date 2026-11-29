@@ -425,10 +425,25 @@ export default function MCPPage() {
         </button>
 
         {servers.map((s) => (
+          // biome-ignore lint/a11y/useSemanticElements: 卡片内含开关、删除按钮与复选框，不能使用原生 <button>
           <Card
             key={s.id}
+            role="button"
+            tabIndex={0}
             onClick={() => openEdit(s)}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              if (
+                e.target !== e.currentTarget &&
+                e.target instanceof Element &&
+                e.target.closest("button,a,input,select,textarea,[role='switch'],[role='checkbox']")
+              ) {
+                return;
+              }
+              e.preventDefault();
+              openEdit(s);
+            }}
+            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <CardHeader>
               <div className="flex items-center gap-2">

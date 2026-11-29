@@ -532,6 +532,7 @@ export default function TrafficPage() {
             variant="outline"
             size="icon"
             className="size-8"
+            aria-label={uiText("上一页")}
             disabled={page <= 0}
             onClick={() => setPage((p) => Math.max(0, p - 1))}
           >
@@ -544,6 +545,7 @@ export default function TrafficPage() {
             variant="outline"
             size="icon"
             className="size-8"
+            aria-label={uiText("下一页")}
             disabled={page + 1 >= pageCount}
             onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
           >
@@ -684,8 +686,24 @@ export default function TrafficPage() {
                 {exchanges.map((e) => (
                   <TableRow
                     key={e.id}
-                    className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
+                    tabIndex={0}
+                    className={cn(
+                      "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                      selected?.id === e.id && "bg-accent hover:bg-accent",
+                    )}
                     onClick={() => setSelected(e)}
+                    onKeyDown={(ev) => {
+                      if (ev.key !== "Enter" && ev.key !== " ") return;
+                      if (
+                        ev.target !== ev.currentTarget &&
+                        ev.target instanceof Element &&
+                        ev.target.closest("button,a,input,select,textarea,[role='switch'],[role='checkbox']")
+                      ) {
+                        return;
+                      }
+                      ev.preventDefault();
+                      setSelected(e);
+                    }}
                   >
                     <TableCell>
                       <Checkbox

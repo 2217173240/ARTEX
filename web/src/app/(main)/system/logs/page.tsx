@@ -82,10 +82,12 @@ export default function LogsPage() {
   const [paused, setPaused] = React.useState(false);
   const [loadingHistory, setLoadingHistory] = React.useState(false);
   const [hasMore, setHasMore] = React.useState(false);
-  const bottom = React.useRef<HTMLDivElement>(null);
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
+  const pendingLogsRef = React.useRef<LogLine[]>([]);
+  const rafRef = React.useRef<number | null>(null);
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -103,17 +105,37 @@ export default function LogsPage() {
       setLines(MOCK_LOGS);
       return;
     }
+    const flushPending = () => {
+      rafRef.current = null;
+      const batch = pendingLogsRef.current.splice(0);
+      if (!batch.length) return;
+      setLines((prev) => {
+        const seen = new Set(prev.map((x) => x.seq));
+        const fresh = batch.filter((x) => !seen.has(x.seq) && (seen.add(x.seq), true));
+        return fresh.length ? [...prev, ...fresh].slice(-3000) : prev;
+      });
+    };
     const es = new EventSource(sseUrl("/api/logs/stream?since=0"), { withCredentials: true });
     es.onmessage = (e) => {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        pendingLogsRef.current.push(l);
+        if (rafRef.current === null) {
+          rafRef.current = requestAnimationFrame(flushPending);
+        }
       } catch {
         /* ignore malformed frame */
       }
     };
-    return () => es.close();
+    return () => {
+      es.close();
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      pendingLogsRef.current = [];
+    };
   }, []);
 
   // Mark "has more" once we have any db_id in view.
@@ -165,7 +187,9 @@ export default function LogsPage() {
   }, [lines, q, level]);
 
   React.useEffect(() => {
-    if (stick.current && !paused) bottom.current?.scrollIntoView();
+    if (stick.current && !paused && scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+    }
   }, [filtered, paused]);
 
   const counts = React.useMemo(() => {
@@ -229,6 +253,7 @@ export default function LogsPage() {
         </div>
 
         <div
+          ref={scrollContainerRef}
           onScroll={(e) => {
             const el = e.currentTarget;
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
@@ -255,9 +280,24 @@ export default function LogsPage() {
               const body =
                 l.tag && l.text.startsWith("[" + l.tag + "]") ? l.text.slice(l.tag.length + 2).trimStart() : l.text;
               return (
-                <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
+                <div
+                  key={l.seq}
+                  className="flex items-start gap-2 px-1 py-0.5 [content-visibility:auto] [contain-intrinsic-size:auto_1.5rem] hover:bg-muted/40"
+                >
                   <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
                   <span className="shrink-0 tabular-nums text-muted-foreground">{fmtTime(l.ts)}</span>
+                  {l.level !== "info" && (
+                    <span
+                      className={cn(
+                        "shrink-0 rounded px-1 text-[10px] font-semibold uppercase",
+                        l.level === "warn"
+                          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          : "bg-red-500/15 text-red-700 dark:text-red-300",
+                      )}
+                    >
+                      {l.level === "warn" ? "WARN" : "ERR"}
+                    </span>
+                  )}
                   {l.tag && (
                     <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-foreground/70">{l.tag}</span>
                   )}
@@ -266,7 +306,6 @@ export default function LogsPage() {
               );
             })
           )}
-          <div ref={bottom} />
         </div>
       </div>
     </div>

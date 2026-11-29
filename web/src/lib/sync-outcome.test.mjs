@@ -184,6 +184,7 @@ test("the actual API client preserves partial and failed outcome metadata from J
         },
         Headers,
         FormData,
+        process: { env: {} },
         fetch: async (url, options) => {
           requests.push({ url, options });
           return new Response(JSON.stringify(response), { status: 200 });

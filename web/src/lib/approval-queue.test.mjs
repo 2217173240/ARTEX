@@ -238,8 +238,14 @@ function queueHarness(options = {}) {
         "@/lib/api": { api },
         "@/lib/approval-history": approvalHistory,
         "@/lib/approval-queue": approvalQueue,
+        "@/lib/chat-send-mode": {
+          isImeComposing: (e) => Boolean(e?.nativeEvent?.isComposing || e?.nativeEvent?.keyCode === 229),
+        },
         "@/lib/i18n": { useI18n: () => ({ t: translateUI }) },
-        "@/lib/utils": { cn: (...values) => values.filter(Boolean).join(" ") },
+        "@/lib/utils": {
+          cn: (...values) => values.filter(Boolean).join(" "),
+          copyText: async () => true,
+        },
         sonner: {
           toast: {
             success: (msg) => toastMessages.success.push(msg),
@@ -484,5 +490,22 @@ test("background polling skips ticks while document.hidden and refreshes once on
   await h.tickTimers(5000);
   assert.equal(h.loadCalls.pending, initialPendingLoads + 2);
 
+  h.cleanup();
+});
+
+test("pending rows without active timeout do not schedule 1Hz countdown re-render timer", async () => {
+  const rowNoTimeout = {
+    id: 31,
+    agent_name: "worker-3",
+    tool_name: "bash",
+    tool_input: { command: "whoami" },
+    status: "pending",
+    reason: "manual review",
+    created_at: new Date().toISOString(),
+  };
+  const h = queueHarness({ initialPending: [rowNoTimeout] });
+  await h.flush();
+
+  assert.equal([...h.timers.values()].filter((t) => t.delay === 1000).length, 0);
   h.cleanup();
 });

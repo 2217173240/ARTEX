@@ -236,7 +236,7 @@ export function UpdateCard() {
             <a
               href={info.html_url}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:underline"
             >
               {uiText("更新日志")} <ExternalLinkIcon className="size-3" />
@@ -326,7 +326,7 @@ export function UpdateCard() {
           {managed ? (
             info?.release_url && (
               <Button size="sm" asChild>
-                <a href={info.release_url} target="_blank" rel="noreferrer">
+                <a href={info.release_url} target="_blank" rel="noopener noreferrer">
                   <ExternalLinkIcon className="size-4" />
                   {uiText("获取安装包")}
                 </a>

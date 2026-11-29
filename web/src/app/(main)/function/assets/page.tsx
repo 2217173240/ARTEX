@@ -109,6 +109,15 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
   { key: "endpoint", label: "接口", icon: LinkIcon },
 ];
 
+function safeHttpUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function AssetsPage() {
   const { t: uiText } = useI18n();
   const [rows, setRows] = React.useState<Asset[]>([]);
@@ -610,19 +619,20 @@ export default function AssetsPage() {
               const isHttp = a.service_type === "http";
               const svc = a.service_name || (isHttp ? "http" : "") || a.service_type || "";
               let domainCell: React.ReactNode = "—";
-              if (isHttp && a.url) {
+              const safeUrl = isHttp && a.url ? safeHttpUrl(a.url) : null;
+              if (safeUrl) {
                 domainCell = (
                   <a
-                    href={a.url}
+                    href={safeUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-blue-600 hover:underline dark:text-blue-400"
                   >
                     {a.domain || a.url}
                   </a>
                 );
-              } else if (a.domain) {
-                domainCell = a.domain;
+              } else if (a.domain || a.url) {
+                domainCell = a.domain || a.url;
               }
               return (
                 <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
@@ -915,6 +925,7 @@ function AssetCard({
                 size="icon"
                 className="size-7"
                 disabled={page <= 0}
+                aria-label={uiText("上一页")}
                 onClick={() => onPage((p) => Math.max(0, p - 1))}
               >
                 <ChevronLeftIcon />
@@ -927,6 +938,7 @@ function AssetCard({
                 size="icon"
                 className="size-7"
                 disabled={page + 1 >= pageCount}
+                aria-label={uiText("下一页")}
                 onClick={() => onPage((p) => Math.min(pageCount - 1, p + 1))}
               >
                 <ChevronRightIcon />

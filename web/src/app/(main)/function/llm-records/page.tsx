@@ -108,6 +108,7 @@ function CopyButton({ text }: { text: string }) {
       size="icon"
       className="size-5 shrink-0"
       disabled={disabled}
+      aria-label={copied ? uiText("已复制") : uiText("复制内容")}
       title={copied ? uiText("已复制") : uiText("复制内容")}
       onClick={copy}
     >
@@ -366,6 +367,7 @@ export default function LLMRecordsPage() {
             variant="outline"
             size="icon"
             className="size-8"
+            aria-label={uiText("上一页")}
             disabled={page <= 0}
             onClick={() => setPage((p) => Math.max(0, p - 1))}
           >
@@ -378,6 +380,7 @@ export default function LLMRecordsPage() {
             variant="outline"
             size="icon"
             className="size-8"
+            aria-label={uiText("下一页")}
             disabled={page + 1 >= totalPages}
             onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
           >
@@ -420,8 +423,24 @@ export default function LLMRecordsPage() {
                   records.map((rec) => (
                     <TableRow
                       key={rec.id}
-                      className={cn("cursor-pointer", selected?.id === rec.id && "bg-accent hover:bg-accent")}
+                      tabIndex={0}
+                      className={cn(
+                        "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                        selected?.id === rec.id && "bg-accent hover:bg-accent",
+                      )}
                       onClick={() => setSelected(rec)}
+                      onKeyDown={(ev) => {
+                        if (ev.key !== "Enter" && ev.key !== " ") return;
+                        if (
+                          ev.target !== ev.currentTarget &&
+                          ev.target instanceof Element &&
+                          ev.target.closest("button,a,input,select,textarea,[role='switch'],[role='checkbox']")
+                        ) {
+                          return;
+                        }
+                        ev.preventDefault();
+                        setSelected(rec);
+                      }}
                     >
                       <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(rec.ts)}</TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">
@@ -514,12 +533,18 @@ export default function LLMRecordsPage() {
               >
                 {uiText("原文")}
               </Button>
-              <Button variant="ghost" size="icon" className="size-7 shrink-0" onClick={() => setSelected(null)}>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-7 shrink-0"
+                aria-label={uiText("关闭")}
+                onClick={() => setSelected(null)}
+              >
                 <XIcon />
               </Button>
             </div>
             {/* Request / Response split */}
-            <div className="grid min-h-0 flex-1 grid-cols-2 divide-x">
+            <div className="grid min-h-0 flex-1 grid-cols-1 divide-y md:grid-cols-2 md:divide-x md:divide-y-0">
               <div className="flex min-h-0 min-w-0 flex-col">
                 <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
                   <span>Request{showRaw && uiText("· 原文")}</span>

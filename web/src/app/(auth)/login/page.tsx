@@ -89,7 +89,7 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="flex h-dvh">
+    <div className="flex min-h-dvh">
       {/* Left panel */}
       <div className="hidden flex-col items-center justify-center bg-primary p-12 text-center lg:flex lg:w-1/3">
         <div className="relative flex items-center justify-center">
@@ -97,13 +97,13 @@ export default function LoginPage() {
           <div className="absolute size-60 rounded-full border border-primary-foreground/15" />
           <div className="absolute size-40 rounded-full border border-primary-foreground/20" />
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/logo.png" alt="ARTEX" width={160} height={160} className="relative brightness-0 invert" />
+          <img src="/logo.svg" alt="ARTEX" width={160} height={160} className="relative brightness-0 invert" />
         </div>
       </div>
 
       {/* Right panel */}
-      <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
-        <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
+      <div className="flex w-full items-center justify-center overflow-y-auto bg-background p-8 lg:w-2/3">
+        <div className="w-full max-w-md space-y-10 py-8 sm:py-16">
           <div className="space-y-4 text-center">
             <h2 className="text-2xl font-medium tracking-tight">{t("登录")}</h2>
             <p className="mx-auto max-w-xl text-muted-foreground">{t("欢迎回来，请输入密码以继续使用 ARTEX")}</p>
@@ -111,13 +111,22 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="username">{t("用户名")}</Label>
-              <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
+              <Input
+                id="username"
+                name="username"
+                autoComplete="username"
+                value="ARTEX"
+                readOnly
+                className="bg-muted text-muted-foreground"
+              />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="password">{t("密码")}</Label>
               <Input
                 id="password"
+                name="password"
                 type="password"
+                required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={t("请输入密码")}
@@ -144,7 +153,7 @@ export default function LoginPage() {
               </Label>
             </div>
             {error && <p className="text-sm text-destructive">{"key" in error ? t(error.key) : error.message}</p>}
-            <Button type="submit" className="w-full" disabled={loading || !password || !agreed}>
+            <Button type="submit" className="w-full" disabled={loading || !password}>
               {loading ? t("登录中...") : t("登录")}
             </Button>
           </form>
@@ -168,8 +177,11 @@ export default function LoginPage() {
 
           <div
             ref={termsBodyRef}
+            tabIndex={0}
+            role="region"
+            aria-label={t("使用须知正文")}
             onScroll={handleTermsScroll}
-            className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground"
+            className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <p className="rounded-lg border bg-muted/40 p-3 text-foreground/80">
               {t(

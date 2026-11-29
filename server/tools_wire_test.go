@@ -113,6 +113,30 @@ func TestWireTools(t *testing.T) {
 	if conf["default"] != "inferred" {
 		t.Errorf("confidence.default = %v, want inferred", conf["default"])
 	}
+
+	// Goals add_task_scope resolution: default keeps it when enabled; global disable drops it.
+	if scopeRow, err := pg.GetTool("add_task_scope"); err == nil && scopeRow != nil {
+		t.Cleanup(func() {
+			_ = pg.UpsertToolForce(scopeRow.Key, scopeRow.Description, scopeRow.Schema, mustJSON(scopeRow.Agents))
+		})
+		t.Cleanup(func() {
+			_ = pg.UpdateTool(scopeRow.Key, scopeRow.Description, scopeRow.Schema, mustJSON(scopeRow.Agents), scopeRow.Enabled)
+		})
+		goalsBase := []actool.CoreTool{ts.WorkerTools()[0], actool.Build(actool.Spec{Name: "add_task_scope"})}
+		if gotTools, err := agent.ToolResolve(ctx, "goals", goalsBase); err != nil {
+			t.Fatalf("ToolResolve(goals) default error: %v", err)
+		} else if _, ok := names(gotTools)["add_task_scope"]; !ok {
+			t.Error("goals lost add_task_scope when globally enabled")
+		}
+		if err := pg.UpdateTool(scopeRow.Key, scopeRow.Description, scopeRow.Schema, mustJSON(scopeRow.Agents), false); err != nil {
+			t.Fatal(err)
+		}
+		if gotTools, err := agent.ToolResolve(ctx, "goals", goalsBase); err != nil {
+			t.Fatalf("ToolResolve(goals) disabled error: %v", err)
+		} else if _, ok := names(gotTools)["add_task_scope"]; ok {
+			t.Error("goals retained globally disabled add_task_scope")
+		}
+	}
 }
 
 func mustJSON(v any) json.RawMessage {
