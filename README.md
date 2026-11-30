@@ -7,7 +7,7 @@
 [![Node.js 22](https://img.shields.io/badge/node-22-339933.svg)](./web/package.json)
 [![quality](https://github.com/2217173240/ARTEX/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/2217173240/ARTEX/actions/workflows/quality.yml)
 
-🌐 **在线 Demo**：[https://artex-demo.vercel.app/](https://artex-demo.vercel.app/) · 📦 **发布页**：[Releases (v0.4.0)](https://github.com/2217173240/ARTEX/releases)
+🌐 **在线 Demo**：[https://artex-demo.vercel.app/](https://artex-demo.vercel.app/) · 📦 **发布页**：[Releases (v0.5.0)](https://github.com/2217173240/ARTEX/releases)
 
 </div>
 
@@ -25,7 +25,7 @@ git clone https://github.com/2217173240/ARTEX.git && cd ARTEX && ./install.sh
 
 ## 相对上游（fork from）的进展
 
-本仓库自 [`reckless-huang/ARTEX`](https://github.com/reckless-huang/ARTEX) 基线提交 `2c3ca4b1`（2026-07-26）分叉后持续独立维护：截至 `2026-11-30`，较父仓库领先 **558 个提交（0 落后）**，已发布 `v0.3.17` 至 `v0.4.0` 正式版本。全部同源来源归属、许可证核验与适配边界记录在 [同源功能集成说明](docs/fork-integrations.md) 与 [更新日志](CHANGELOG.md)。
+本仓库自 [`reckless-huang/ARTEX`](https://github.com/reckless-huang/ARTEX) 基线提交 `2c3ca4b1`（2026-07-26）分叉后持续独立维护：截至 `2026-11-30`，较父仓库领先 **560 个提交（0 落后）**，已发布 `v0.3.17` 至 `v0.5.0` 正式版本。全部同源来源归属、许可证核验与适配边界记录在 [同源功能集成说明](docs/fork-integrations.md) 与 [更新日志](CHANGELOG.md)。
 
 | 演进方向 | 相对父仓库的核心进展（均已落地并经回归验证） | 关联文档 |
 | --- | --- | --- |
@@ -166,7 +166,7 @@ docker compose up -d          # 拉取 ghcr.io/2217173240/artex 镜像 + postgre
 # → http://localhost:8787
 ```
 
-手动填写 `.env` 时，若数据库用户名或密码包含 URL 特殊字符，请同时设置百分号编码的完整 `ARTEX_PG_DSN`；安装脚本会自动生成它。镜像提供 Linux AMD64 / ARM64，Docker 自动选择架构，可用 `ARTEX_TAG=v0.4.0` 固定版本。
+手动填写 `.env` 时，若数据库用户名或密码包含 URL 特殊字符，请同时设置百分号编码的完整 `ARTEX_PG_DSN`；安装脚本会自动生成它。镜像提供 Linux AMD64 / ARM64，Docker 自动选择架构，可用 `ARTEX_TAG=v0.5.0` 固定版本。
 
 镜像已含常用工具（ripgrep/curl/vim/npm/nmap…）；`./skills` 与 `./data` 以绑定挂载持久化。
 
@@ -272,7 +272,7 @@ cd ARTEX
 ```bash
 cd ARTEX
 git pull                       # 更新 compose / 脚本（可选）
-# 指定版本：在 .env 设 ARTEX_TAG=v0.4.0；不设则用 latest
+# 指定版本：在 .env 设 ARTEX_TAG=v0.5.0；不设则用 latest
 docker compose pull artex
 docker compose up -d artex     # 换新镜像重启 → 自动迁移 schema
 docker image prune -f          # 清理旧镜像（可选）
@@ -597,7 +597,7 @@ flowchart TB
 ## 常见问题（FAQ）
 
 **Q：本仓库与上游 `reckless-huang/ARTEX` 有什么区别？升级需要手动执行 SQL 迁移吗？**
-A：本仓库自 `2c3ca4b1` 分叉后持续独立维护（截至 `2026-11-30` 领先 558 个提交，发布至 `v0.4.0`），提供自有发布源、原生安装包、离线包以及多轮架构/安全/无障碍优化。数据库升级无需手动执行 SQL，每次重启会幂等执行 `schema.sql`，具体来源与变更见 [同源功能集成说明](docs/fork-integrations.md) 与 [更新日志](CHANGELOG.md)。
+A：本仓库自 `2c3ca4b1` 分叉后持续独立维护（截至 `2026-11-30` 发布至 `v0.5.0`），提供自有发布源、原生安装包、离线包以及多轮架构/安全/无障碍优化。数据库升级无需手动执行 SQL，每次重启会幂等执行 `schema.sql`，具体来源与变更见 [同源功能集成说明](docs/fork-integrations.md) 与 [更新日志](CHANGELOG.md)。
 
 **Q：通过 Nginx 反代部署后，实时活动流一直转圈怎么排查？**
 A：SSE 长连接依赖关闭代理缓冲。确认 Nginx 对应 `location` 已设置 `proxy_buffering off`、`proxy_cache off`、`proxy_http_version 1.1` 与 `proxy_set_header Connection ""`（配置示例见上方「反向代理部署」）。
