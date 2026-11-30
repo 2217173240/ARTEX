@@ -26,3 +26,19 @@ Follow [the capability contract](docs/capabilities.md): gate startup on core dep
 - Preserve parameter validation, authorization, approval/confirmation, transaction guarantees and required operation context. An unreadable authorization catalog or corrupt requested session is a required safety/context failure for that operation.
 - Do not invent success, silently replace required context, retry unconditionally, or turn optional absence into global startup failure.
 - Bound setup work and preserve client/process ownership. A setup deadline must not cancel a healthy long-lived client. Close failed clients and retain per-call authorization checks after setup.
+
+## Workflow, audits, and judgment boundaries
+
+Use the encoded verification commands before opening a PR instead of relying on ad-hoc checks:
+
+- Backend Go + all CI PostgreSQL DSNs: `ARTEX_TEST_PG_ADMIN_DSN=... ./scripts/test-pg-local.sh ./...` and `make test-norma` (enforces `ARTEX_CONFIG=/dev/null`, `-p 1`, and all 9 CI DSN env vars).
+- Frontend tests, i18n, types, and non-mock static export invariants: `make test-web`, `make typecheck`, `make audit-static`.
+- Full-repo static SAST/SCA on tracked files (never scan `web/node_modules` or `.next` directly): `make audit-sast` (`bugx-cli` over a temporary `git archive HEAD` tree).
+- Real browser accessibility, contrast, and performance audit: `make audit-ui` (headless Chromium `bugx ui_audit.py` + Lighthouse desktop; requires `0` axe-core violations and `100/100` Lighthouse Accessibility and Best Practices).
+
+Judgment rules that cannot be enforced mechanically:
+
+- **Batch cohesive work and converge to a single `main` branch**: group verified related changes into batched PRs to avoid serial CI waits, squash-merge once required checks pass on the exact HEAD, and delete merged feature branches locally and remotely.
+- **Re-verify fixes to zero before merging**: when an independent reviewer or audit tool flags concrete defects, re-run that exact reviewer or tool after fixing until prior findings reach `0`, and record every `FIX`, `DEFER`, or `FALSE_POSITIVE` rationale in an out-of-repo `decisions.tsv`.
+- **Preserve product semantics over blind upstream adoption**: inspect live ARTEX behavior before porting fork patches. Example failure modes: `db.AssetStore.AddAutoScope` intentionally accumulates newly discovered targets into the coverage denominator after `EvaluateAssetGate` (gating it on `InScope` breaks auto-scope accumulation), and remote MCP SSRF guards must allow operator-configured `localhost`/loopback MCP servers while blocking metadata, link-local, NAT64, multicast, and DNS-rebinding loopback addresses.
+- **Keep external UI/UX guidance non-destructive**: apply Chrome `modern-web-guidance` checks (CJK/IME `isComposing || keyCode === 229`, keyboard-focusable scroll regions, WCAG AA light-mode contrast, `Sheet` overlay-close guards, `http:`/`https:` asset link allowlists) without breaking dark-mode aesthetics or stored user preference keys (`fontOptions`).

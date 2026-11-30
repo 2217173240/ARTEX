@@ -120,5 +120,35 @@ class CIHelpersTest(unittest.TestCase):
         self.assertIn('"run_ci":true', result.stdout)
 
 
+class TestStructuralLessonsParity(unittest.TestCase):
+    def test_local_pg_script_exports_all_ci_dsn_vars_and_guards(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        quality_yml = (root / ".github/workflows/quality.yml").read_text(encoding="utf-8")
+        ci_backend = (root / "scripts/ci-backend.py").read_text(encoding="utf-8")
+        local_pg = (root / "scripts/test-pg-local.sh").read_text(encoding="utf-8")
+        makefile = (root / "Makefile").read_text(encoding="utf-8")
+
+        import re
+        ci_dsns = set(re.findall(r"\bARTEX_[A-Z0-9_]*DSN\b", quality_yml + "\n" + ci_backend))
+        self.assertGreaterEqual(len(ci_dsns), 9, f"unexpected CI DSN set: {sorted(ci_dsns)}")
+        for var in sorted(ci_dsns):
+            self.assertIn(f"export {var}=", local_pg, f"scripts/test-pg-local.sh must export CI var {var}")
+
+        self.assertIn("export ARTEX_CONFIG=/dev/null", local_pg)
+        self.assertIn("-p 1", local_pg)
+        self.assertIn("ARTEX_CONFIG=/dev/null go test", makefile)
+
+        for target in ("test-web", "typecheck", "test-norma", "test-go", "audit-static", "audit-ui", "audit-sast"):
+            self.assertRegex(makefile, rf"(?m)^{re.escape(target)}:")
+
+    def test_audit_shell_scripts_syntax_and_help(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        for rel in ("scripts/test-pg-local.sh", "scripts/audit-ui-browser.sh", "scripts/audit-bugx-sast.sh"):
+            script = root / rel
+            subprocess.run(["bash", "-n", str(script)], check=True)
+            out = subprocess.run(["bash", str(script), "--help"], check=True, text=True, capture_output=True)
+            self.assertIn("Usage:", out.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
