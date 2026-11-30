@@ -38,6 +38,52 @@ func TestStoredLLMEndpointIdentity(t *testing.T) {
 	}
 }
 
+func TestStoredLLMProxyRouteBinding(t *testing.T) {
+	base := "https://example.com/v1"
+	for _, tc := range []struct {
+		name, proxyA, proxyB string
+		want                 bool
+	}{
+		{"both empty", "", "", true},
+		{"identical http proxy", "http://proxy.example:8080", "http://proxy.example:8080", true},
+		{"equivalent http casing and default port", "HTTP://PROXY.EXAMPLE:80", "http://proxy.example", true},
+		{"equivalent https casing and default port", "HTTPS://PROXY.EXAMPLE:443", "https://proxy.example", true},
+		{"equivalent socks5 casing and default port", "SOCKS5://PROXY.EXAMPLE:1080", "socks5://proxy.example", true},
+		{"equivalent ipv6 default port", "http://[::1]:80", "http://[::1]", true},
+		{"added proxy", "http://proxy.example:8080", "", false},
+		{"removed proxy", "", "http://proxy.example:8080", false},
+		{"different proxy host", "http://proxy-a.example:8080", "http://proxy-b.example:8080", false},
+		{"different proxy port", "http://proxy.example:8080", "http://proxy.example:8081", false},
+		{"different proxy userinfo", "http://alice@proxy.example:8080", "http://bob@proxy.example:8080", false},
+		{"different proxy scheme", "http://proxy.example:8080", "https://proxy.example:8080", false},
+		{"invalid proxy rejected", "://bad-proxy", "://bad-proxy", false},
+		{"unsupported proxy scheme rejected", "ftp://proxy.example:21", "ftp://proxy.example:21", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := agent.ConfigFrom("openai", "", base, "", tc.proxyA)
+			b := agent.ConfigFrom("openai", "", base, "", tc.proxyB)
+			if got := sameLLMKeyEndpoint(a, b); got != tc.want {
+				t.Fatalf("sameLLMKeyEndpoint(%q, %q) = %v, want %v", tc.proxyA, tc.proxyB, got, tc.want)
+			}
+		})
+	}
+
+	profile := agent.ConfigFrom("openai", "", base, "profile-key", "http://proxy-a.example:8080")
+	targetSame := agent.ConfigFrom("openai", "", base, "", "HTTP://PROXY-A.EXAMPLE:8080")
+	if got, err := resolveLLMKey(targetSame, &profile, nil); err != nil || got != "profile-key" {
+		t.Fatalf("expected matching proxy to reuse key, got key=%q err=%v", got, err)
+	}
+	targetDiff := agent.ConfigFrom("openai", "", base, "", "http://proxy-b.example:8080")
+	if _, err := resolveLLMKey(targetDiff, &profile, nil); err == nil || !strings.Contains(err.Error(), "当前目标") {
+		t.Fatalf("expected mismatched proxy to withhold key, got err=%v", err)
+	}
+	targetAdded := agent.ConfigFrom("openai", "", base, "", "http://proxy-b.example:8080")
+	globalNoProxy := agent.ConfigFrom("openai", "", base, "global-key", "")
+	if _, err := resolveLLMKey(targetAdded, nil, &globalNoProxy); err == nil || !strings.Contains(err.Error(), "当前目标") {
+		t.Fatalf("expected added proxy to withhold direct global key, got err=%v", err)
+	}
+}
+
 func TestResolveStoredLLMKey(t *testing.T) {
 	target := agent.ConfigFrom("openai", "", "https://target.example/v1", "", "")
 	profile := target

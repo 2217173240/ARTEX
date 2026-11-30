@@ -198,6 +198,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
             <Control
               {...props}
               ref={textarea}
+              role="combobox"
               value={value}
               disabled={disabled}
               className={className}

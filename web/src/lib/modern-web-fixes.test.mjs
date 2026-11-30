@@ -144,3 +144,70 @@ test("MWG-M1/M2/M3/M6/L1/CR-WEB-05: perf guards, HTTP LAN clipboard, Preferences
   const api = readWeb("lib/api.ts");
   assert.match(api, /if\s*\(\s*process\.env\.NEXT_PUBLIC_MOCK === "1"\s*\)/);
 });
+
+test("LH-01..LH-06: Lighthouse & axe-core accessibility and light-mode contrast fixes", () => {
+  // LH-01: AccountSwitcher wraps Avatar in native <button>; MentionTextarea declares role="combobox".
+  const accountSwitcher = readWeb("app/(main)/_components/sidebar/account-switcher.tsx");
+  assert.match(accountSwitcher, /<button[\s\S]{0,200}aria-label=\{uiText\("账号菜单"\)\}[\s\S]{0,200}<Avatar/);
+
+  const mention = readWeb("components/mention-textarea.tsx");
+  assert.match(mention, /<Control[\s\S]{0,200}role="combobox"/);
+
+  // LH-02: Unnamed SelectTriggers across chat, tasks, traffic, settings carry discernible labels.
+  const chat = readWeb("app/(main)/chat/page.tsx");
+  assert.match(chat, /<SelectTrigger[^>]*aria-label=\{uiText\("选择 Agent"\)\}/);
+
+  const tasks = readWeb("app/(main)/function/tasks/page.tsx");
+  assert.match(tasks, /<SelectTrigger[^>]*aria-label=\{t\("按任务状态筛选"\)\}/);
+  assert.match(tasks, /<SelectTrigger[^>]*aria-label=\{t\("按任务分类筛选"\)\}/);
+  assert.match(tasks, /<SelectTrigger[^>]*aria-label=\{t\("按归档处理状态筛选"\)\}/);
+
+  const traffic = readWeb("app/(main)/function/traffic/page.tsx");
+  assert.match(traffic, /<SelectTrigger[^>]*aria-label=\{uiText\("按请求方法筛选"\)\}/);
+  assert.match(traffic, /<SelectTrigger[^>]*aria-label=\{uiText\("每页条数"\)\}/);
+  assert.match(traffic, /<SelectTrigger[^>]*aria-label=\{uiText\("按状态码筛选"\)\}/);
+
+  const settings = readWeb("app/(main)/system/settings/page.tsx");
+  assert.match(settings, /<Label htmlFor="web-search-backend"/);
+  assert.match(settings, /<SelectTrigger[^>]*id="web-search-backend"[^>]*aria-label=\{uiText\("搜索来源"\)\}/);
+
+  // LH-03: Findings view Tabs mount matching TabsContent panels; FindingsTable headers cover every column.
+  const findings = readWeb("app/(main)/function/findings/page.tsx");
+  assert.match(findings, /<TabsContent value="cases"/);
+  assert.match(findings, /<TabsContent value="flat"/);
+  assert.match(findings, /<TabsContent value="grouped"/);
+  assert.match(findings, /<TabsContent value="asset"/);
+
+  const findingsTable = readWeb("app/(main)/function/findings/_components/findings-table.tsx");
+  assert.doesNotMatch(findingsTable, /<TableHead\b[^>]*\/>/);
+  assert.match(findingsTable, /<span className="sr-only">\{uiText\("选择"\)\}<\/span>/);
+  assert.match(findingsTable, /<span className="sr-only">\{uiText\("展开"\)\}<\/span>/);
+
+  // LH-04: Dashboard Progress bar has an accessible name.
+  const dashboard = readWeb("app/(main)/dashboard/page.tsx");
+  assert.match(dashboard, /<Progress[^>]*aria-label=\{uiText\("目标进度"\)\}/);
+
+  // LH-05: Light-mode WCAG AA contrast without breaking dark-mode classes.
+  const button = readWeb("components/ui/button.tsx");
+  assert.match(button, /destructive:[\s\S]{0,120}text-red-700[\s\S]{0,160}dark:text-red-400/);
+
+  const badge = readWeb("components/ui/badge.tsx");
+  assert.match(badge, /destructive:[\s\S]{0,120}text-red-700[\s\S]{0,160}dark:text-red-400/);
+
+  assert.doesNotMatch(dashboard, /(?<!dark:)text-(?:emerald|amber|red|blue)-(?:400|500)(?![\w/-])/);
+  assert.doesNotMatch(traffic, /(?<!dark:)text-(?:emerald|blue|amber|red)-[45]00(?![\w/-])/);
+
+  const logs = readWeb("app/(main)/system/logs/page.tsx");
+  assert.match(logs, /text-amber-800 dark:text-amber-400/);
+  assert.match(logs, /text-amber-800 dark:text-amber-300/);
+
+  assert.doesNotMatch(chat, /text-muted-foreground\/70/);
+  assert.doesNotMatch(chat, /#\{conv\.id\}[\s\S]{0,20}opacity-60|opacity-60[\s\S]{0,40}#\{conv\.id\}/);
+  assert.doesNotMatch(chat, /opacity-60[\s\S]{0,40}group\.conversations\.length/);
+
+  // LH-06: Table containers and Logs scroll region are keyboard-focusable.
+  const table = readWeb("components/ui/table.tsx");
+  assert.match(table, /data-slot="table-container"[\s\S]{0,300}tabIndex=\{scrollProps\.tabIndex \?\? 0\}/);
+  assert.match(table, /focus-visible:ring-2/);
+  assert.match(logs, /tabIndex=\{0\}[\s\S]{0,80}role="log"[\s\S]{0,80}aria-label=\{uiText\("运行日志"\)\}/);
+});

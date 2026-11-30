@@ -665,3 +665,41 @@ func TestCompleteNonFailoverPreservesPriorFails(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowFilterIncludesMaxTokens(t *testing.T) {
+	// Prompt alone is ~1000 tokens (3500 chars * 2/7 = 1000).
+	prompt := strings.Repeat("a", 3500)
+	req := llm.CompletionRequest{
+		Messages:  []llm.Message{llm.UserText(prompt)},
+		MaxTokens: 2048,
+	}
+
+	// Member 1 has WindowTokens=2000: fits prompt alone (1000 <= 2000), but not prompt + MaxTokens (3048 > 2000).
+	// Member 2 has WindowTokens=8000: fits both cleanly.
+	small := okProv("small", "from-small")
+	large := okProv("large", "from-large")
+	m1 := member(1, "small", 10, small)
+	m1.WindowTokens = 2000
+	m2 := member(2, "large", 5, large)
+	m2.WindowTokens = 8000
+
+	p := New([]*Member{m1, m2}, NewRegistry(nil, nil))
+
+	got, err := drain(p.Stream(context.Background(), req))
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	if got != "from-large" {
+		t.Fatalf("got %q, want %q (small window should be skipped when prompt+MaxTokens exceeds WindowTokens)", got, "from-large")
+	}
+	if small.calls != 0 || large.calls != 1 {
+		t.Fatalf("calls: small=%d large=%d, want 0/1", small.calls, large.calls)
+	}
+
+	// Without MaxTokens, the small window suffices and takes the request.
+	reqNoMax := llm.CompletionRequest{Messages: []llm.Message{llm.UserText(prompt)}}
+	got, err = drain(p.Stream(context.Background(), reqNoMax))
+	if err != nil || got != "from-small" {
+		t.Fatalf("without MaxTokens: got=%q err=%v, want from-small", got, err)
+	}
+}

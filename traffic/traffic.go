@@ -102,6 +102,9 @@ const (
 	// maxBlobRead caps one traffic_blob read so paging through a large body never
 	// floods the agent's context.
 	maxBlobRead = 8 * 1024
+	// maxDecodeResponseBytes bounds on-demand decompression in traffic_get so
+	// reading a compressed text response cannot expand an unbounded payload.
+	maxDecodeResponseBytes = 2 * 1024 * 1024
 	// autoVacuumIncremental is SQLite's numeric value for auto_vacuum=incremental.
 	autoVacuumIncremental = 2
 	// reclaimChunkPages bounds how much index space one locked step returns to the
@@ -1176,30 +1179,38 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 // path and are read from the legacy on-disk tree instead, so history stays
 // readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
+	req, resp, _, err = t.GetWithMeta(id)
+	return req, resp, err
+}
+
+// GetWithMeta returns the full raw request/response text of one exchange along
+// with its recorded Unix timestamp (ts).
+func (t *Traffic) GetWithMeta(id string) (req, resp string, ts int64, err error) {
 	var reqHead, respHead string
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
 	var reqLen, respLen int
-	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
+	var tsNull sql.NullInt64
+	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len,e.ts
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
-		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
+		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen, &tsNull)
 	if err == nil {
-		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), tsNull.Int64, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return "", "", err
+		return "", "", 0, err
 	}
 
 	var rel string
-	if err = t.db.QueryRow(`SELECT path FROM exchanges WHERE id=?`, id).Scan(&rel); err != nil {
-		return "", "", err
+	if err = t.db.QueryRow(`SELECT path, ts FROM exchanges WHERE id=?`, id).Scan(&rel, &tsNull); err != nil {
+		return "", "", 0, err
 	}
 	if strings.TrimSpace(rel) == "" {
-		return "", "", fmt.Errorf("exchange %s 无正文记录", id)
+		return "", "", 0, fmt.Errorf("exchange %s 无正文记录", id)
 	}
 	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
 	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
-	return string(rb), string(pb), nil
+	return string(rb), string(pb), tsNull.Int64, nil
 }
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body
@@ -1214,6 +1225,75 @@ func assembleRaw(head string, body []byte, blob sql.NullString, total int) strin
 		fmt.Fprintf(&b, "\n…[truncated] @blob sha256:%s (len=%d)", blob.String, total)
 	}
 	return b.String()
+}
+
+var respBlobTailRe = regexp.MustCompile(`(?m)@blob sha256:([0-9a-f]{64}) \(len=[0-9]+\)\z`)
+
+// decodedResponse best-effort decompresses compressed non-binary HTTP responses
+// for traffic_get so agents can read gzip/deflate/br text responses directly
+// without changing the raw wire storage returned by Get.
+func (t *Traffic) decodedResponse(rawResp string) string {
+	headText, bodyText, sep, ok := splitHTTPMessage(rawResp)
+	if !ok {
+		return rawResp
+	}
+	hdr := parseHTTPHeaderBlock(headText)
+	enc := strings.ToLower(strings.TrimSpace(hdr.Get("Content-Encoding")))
+	switch enc {
+	case "gzip", "x-gzip", "deflate", "br":
+	default:
+		return rawResp
+	}
+	ct := hdr.Get("Content-Type")
+	// Check Content-Type before reading any spilled blob so binary payloads are skipped cleanly.
+	if isBinaryBody(ct, nil) {
+		return rawResp
+	}
+	rawBody := []byte(bodyText)
+	if m := respBlobTailRe.FindStringSubmatch(bodyText); len(m) == 2 {
+		if t == nil {
+			return rawResp
+		}
+		blobData, _, err := t.BlobRange(m[1], 0, maxDecodeResponseBytes)
+		if err != nil || len(blobData) == 0 {
+			return rawResp
+		}
+		rawBody = blobData
+	}
+	dec, ok := decodeBody(hdr, rawBody, maxDecodeResponseBytes)
+	if !ok {
+		return rawResp
+	}
+	text := truncateUTF8(dec, len(dec))
+	if isBinaryBody(ct, dec) || !utf8.ValidString(text) {
+		return rawResp
+	}
+	return headText + sep + text
+}
+
+func splitHTTPMessage(raw string) (head, body, sep string, ok bool) {
+	idx := strings.Index(raw, "\r\n\r\n")
+	sep = "\r\n\r\n"
+	if lf := strings.Index(raw, "\n\n"); lf >= 0 && (idx < 0 || lf < idx) {
+		idx = lf
+		sep = "\n\n"
+	}
+	if idx < 0 {
+		return "", "", "", false
+	}
+	return raw[:idx], raw[idx+len(sep):], sep, true
+}
+
+func parseHTTPHeaderBlock(headText string) http.Header {
+	hdr := make(http.Header)
+	lines := strings.Split(headText, "\n")
+	for i := 1; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			hdr.Add(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
+	return hdr
 }
 
 // HostCount is one distinct recorded host plus its exchange count.
@@ -2318,7 +2398,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text("=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)), nil
+			return actool.Text("=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(t.decodedResponse(resp), 4000)), nil
 		},
 	})
 

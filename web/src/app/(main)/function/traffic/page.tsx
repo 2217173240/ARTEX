@@ -69,10 +69,10 @@ function fmtBytes(n: number) {
 }
 
 function statusTone(status: number) {
-  if (status >= 500) return "text-red-500";
-  if (status >= 400) return "text-amber-500";
-  if (status >= 300) return "text-blue-500";
-  if (status >= 200) return "text-emerald-500";
+  if (status >= 500) return "text-red-700 dark:text-red-400";
+  if (status >= 400) return "text-amber-700 dark:text-amber-400";
+  if (status >= 300) return "text-blue-700 dark:text-blue-400";
+  if (status >= 200) return "text-emerald-700 dark:text-emerald-400";
   return "text-muted-foreground";
 }
 
@@ -352,8 +352,8 @@ export default function TrafficPage() {
             className={cn(
               "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 font-medium text-xs",
               traffic?.enabled
-                ? "border-emerald-500/20 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : "border-transparent bg-muted text-muted-foreground",
+                ? "border-emerald-500/20 bg-emerald-500/15 text-emerald-800 dark:text-emerald-400"
+                : "border-transparent bg-muted text-foreground/80 dark:text-muted-foreground",
             )}
           >
             <RadioTowerIcon className="size-3.5" />
@@ -499,7 +499,7 @@ export default function TrafficPage() {
           />
         </div>
         <Select value={method} onValueChange={setMethod}>
-          <SelectTrigger size="sm" className="w-32">
+          <SelectTrigger size="sm" className="w-32" aria-label={uiText("按请求方法筛选")}>
             <SelectValue placeholder={uiText("方法")} />
           </SelectTrigger>
           <SelectContent>
@@ -512,7 +512,7 @@ export default function TrafficPage() {
           </SelectContent>
         </Select>
         <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger size="sm" className="w-28" aria-label={uiText("每页条数")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -574,7 +574,7 @@ export default function TrafficPage() {
           />
         </div>
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger size="sm" className="w-28" aria-label={uiText("按状态码筛选")}>
             <SelectValue placeholder={uiText("状态码")} />
           </SelectTrigger>
           <SelectContent>
