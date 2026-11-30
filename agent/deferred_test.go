@@ -27,14 +27,17 @@ func TestDeferredSystem_WithGlobal(t *testing.T) {
 	def := DeferredInfo{
 		Deferred:    []string{"mcp__browser__navigate", "mcp__browser__click"},
 		GlobalNames: []string{"mcp__browser__navigate", "mcp__browser__click"},
+		Descs: map[string]string{
+			"mcp__browser__navigate": "Navigate browser to URL\nwith extra line",
+		},
 	}
 	sys, boundary := deferredSystem("SYS", def)
 	if len(sys) != 2 || sys[0] != "SYS" {
 		t.Fatalf("expected [SYS, block], got %v", sys)
 	}
 	if !strings.Contains(sys[1], "<available-deferred-tools>") ||
-		!strings.Contains(sys[1], "mcp__browser__navigate") {
-		t.Fatalf("block missing names:\n%s", sys[1])
+		!strings.Contains(sys[1], "mcp__browser__navigate — Navigate browser to URL with extra line") {
+		t.Fatalf("block missing rendered description:\n%s", sys[1])
 	}
 	if boundary != len(sys) {
 		t.Fatalf("boundary=%d want %d (whole prompt cached)", boundary, len(sys))

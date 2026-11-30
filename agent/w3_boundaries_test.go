@@ -331,8 +331,10 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 		d := mock.open(t)
 		var advertisedTools []string
 		var seenSystem string
+		var seenBoundary int
 		prov := &captureSystemProvider{
 			onReq: func(_ int, req llm.CompletionRequest) []llm.StreamEvent {
+				seenBoundary = req.DynamicBoundary
 				seenSystem = strings.Join(req.System, "\n\n")
 				for _, td := range req.Tools {
 					advertisedTools = append(advertisedTools, td.Name)
@@ -345,6 +347,9 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 		}
 
 		DecomposeGoalsWithProvider(t.Context(), prov, t.TempDir(), "test https://app.example.test", "", d.Assets(), nil, 7, false, 0, nil)
+		if seenBoundary < 1 {
+			t.Fatalf("DecomposeGoalsWithProvider DynamicBoundary = %d, want >= 1", seenBoundary)
+		}
 		if sawAgentKey != "goals" {
 			t.Fatalf("ToolResolve agentKey = %q, want goals", sawAgentKey)
 		}
@@ -438,8 +443,10 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 		d := mock.open(t)
 		var advertisedTools []string
 		var seenSystem string
+		var seenBoundary int
 		prov := &captureSystemProvider{
 			onReq: func(_ int, req llm.CompletionRequest) []llm.StreamEvent {
+				seenBoundary = req.DynamicBoundary
 				seenSystem = strings.Join(req.System, "\n\n")
 				for _, td := range req.Tools {
 					advertisedTools = append(advertisedTools, td.Name)
@@ -452,6 +459,9 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 		}
 
 		DecomposeGoalsWithProvider(t.Context(), prov, t.TempDir(), "test https://app.example.test", "", d.Assets(), nil, 7, false, 0, nil)
+		if seenBoundary < 1 {
+			t.Fatalf("DecomposeGoalsWithProvider DynamicBoundary = %d, want >= 1", seenBoundary)
+		}
 		for _, name := range advertisedTools {
 			if name == "add_task_scope" {
 				t.Fatalf("globally disabled add_task_scope was advertised: %v", advertisedTools)

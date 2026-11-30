@@ -99,6 +99,9 @@ func (e *Engine) ReconcileWorkers() error {
 	e.runtimeMu.Lock()
 	defer e.runtimeMu.Unlock()
 	for id, rt := range e.runtimes {
+		if _, recovering := e.recovering.Load(id); recovering {
+			continue
+		}
 		if rt.pool != nil && !e.IsDeleting(id) {
 			rt.pool.Resize(limit)
 		}

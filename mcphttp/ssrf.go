@@ -16,6 +16,7 @@ import (
 var (
 	metadataIPs = []netip.Addr{
 		netip.MustParseAddr("169.254.169.254"),
+		netip.MustParseAddr("168.63.129.16"),
 		netip.MustParseAddr("100.100.100.200"),
 		netip.MustParseAddr("fd00:ec2::254"),
 	}
@@ -51,11 +52,10 @@ func isExplicitLoopbackURL(rawURL string) bool {
 }
 
 // checkDialAddress enforces SSRF dial restrictions against the resolved socket
-// peer address before connect(2) executes.
+// peer address before connect(2) executes. ARTEX_MCP_ALLOW_LOCAL=1 permits
+// loopback targets on non-loopback hostnames (e.g. local bridge aliases) while
+// still blocking cloud metadata, link-local, multicast, unspecified, and NAT64.
 func checkDialAddress(address string, allowLoopback bool) error {
-	if allowLocalMCP() {
-		return nil
-	}
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return fmt.Errorf("mcp: blocked dial to unparseable address %q", address)
@@ -84,7 +84,7 @@ func checkDialAddress(address string, allowLoopback bool) error {
 			return fmt.Errorf("mcp: blocked dial to NAT64 address %s", addr)
 		}
 	}
-	if addr.IsLoopback() && !allowLoopback {
+	if addr.IsLoopback() && !allowLoopback && !allowLocalMCP() {
 		return fmt.Errorf("mcp: blocked dial to loopback address %s from non-loopback host", addr)
 	}
 	return nil

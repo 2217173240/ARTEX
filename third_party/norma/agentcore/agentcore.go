@@ -93,9 +93,12 @@ type Options struct {
 
 	// EnableWebFetch adds the network-facing WebFetch tool (permission-gated).
 	EnableWebFetch bool
-	// WebFetchProxy, when set, routes WebFetch requests through this http(s) proxy
+	// WebFetchProxy, when set, routes WebFetch requests through this http(s)/socks5(h) proxy
 	// URL (e.g. a recording/intercepting proxy). Empty = direct connection.
 	WebFetchProxy string
+	// WebFetchProxyFunc, when non-nil, resolves (proxy, caCert) dynamically on each
+	// WebFetch invocation so upstream proxy changes apply live inside long sessions.
+	WebFetchProxyFunc func() (proxy, caCert string)
 	// WebFetchCACert is a path to a PEM CA cert WebFetch adds to the system trust
 	// pool — verifies HTTPS through a MITM proxy without disabling TLS (preferred
 	// over WebFetchInsecureTLS).
@@ -281,7 +284,12 @@ func NewSession(opts Options) *Session {
 		tools = append(tools, opts.Skills.Tool())
 	}
 	if opts.EnableWebFetch {
-		tools = append(tools, tool.NewWebFetch(tool.WebFetchConfig{Proxy: opts.WebFetchProxy, CACert: opts.WebFetchCACert, InsecureTLS: opts.WebFetchInsecureTLS}))
+		tools = append(tools, tool.NewWebFetch(tool.WebFetchConfig{
+			Proxy:       opts.WebFetchProxy,
+			ProxyFunc:   opts.WebFetchProxyFunc,
+			CACert:      opts.WebFetchCACert,
+			InsecureTLS: opts.WebFetchInsecureTLS,
+		}))
 	}
 	if opts.EnableWebSearch {
 		// A misconfigured backend (unknown name, or brave-free without a key)

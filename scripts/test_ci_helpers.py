@@ -143,6 +143,20 @@ class TestStructuralLessonsParity(unittest.TestCase):
 
         release_yml = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn("node scripts/audit-static-export.mjs --require-no-mock", release_yml)
+        self.assertIn("node scripts/audit-static-export.mjs --require-no-mock", quality_yml)
+        self.assertIn("npm run build:static", quality_yml)
+        self.assertNotIn("NEXT_PUBLIC_MOCK=0 npm run build:static", makefile)
+        next_cfg = (root / "web/next.config.mjs").read_text(encoding="utf-8")
+        self.assertIn("NEXT_PUBLIC_MOCK:", next_cfg)
+
+        ui_audit = (root / "scripts/audit-ui-browser.sh").read_text(encoding="utf-8")
+        self.assertIn("for scheme in light dark", ui_audit)
+        self.assertEqual(ui_audit.count("--color-scheme"), 1, "ui_audit.py overwrites repeated --color-scheme flags")
+
+        sast_audit = (root / "scripts/audit-bugx-sast.sh").read_text(encoding="utf-8")
+        self.assertIn("PARTIAL_FALLBACK", sast_audit)
+        self.assertIn("--strict-timeouts", sast_audit)
+
         q_runner = re.search(r"macos-arm64-runner:\s*(\S+)", quality_yml)
         r_runner = re.search(r"macos-arm64-runner:\s*(\S+)", release_yml)
         self.assertIsNotNone(q_runner, "quality.yml must pin macos-arm64-runner")

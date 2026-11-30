@@ -37,27 +37,32 @@ func jsonResult(v any) (actool.Result, error) {
 // decides who actually sees any of them.
 //
 //nolint:unused // used as the hostTools provider in wireAgentAugment
-func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
+func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string, map[string]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)
-		return tools, nil
+		return tools, nil, nil
 	}
 	tools = append(tools, custom...)
 	// deferred custom tools → name -> its bound agent keys. ToolAugment turns a
 	// name into a deferred entry only for agents it's actually bound to (so we don't
 	// advertise a tool the per-agent binding will drop from the callable set).
+	// descs supplies tool descriptions so the deferred block shows what each tool does.
 	deferred := map[string][]string{}
+	descs := map[string]string{}
 	rows, _ := s.m.pg.ListCustomTools()
 	for _, t := range rows {
+		if t.Description != "" {
+			descs[t.Key] = t.Description
+		}
 		if t.Deferred && t.Enabled {
 			deferred[t.Key] = t.Agents
 		}
 	}
-	return tools, deferred
+	return tools, deferred, descs
 }
 
 // orchestrationTools returns the cross-task tool set. Bound per-agent via the

@@ -66,3 +66,40 @@ func TestWebFetchBrokenEgressProxyFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestWebFetchProxyFuncAndSocks5hMapping(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.Header().Set("content-type", "text/html")
+		_, _ = w.Write([]byte("<h1>Proxied OK</h1>"))
+	}))
+	defer proxySrv.Close()
+
+	active := "http://127.0.0.1:1"
+	wf := NewWebFetch(WebFetchConfig{
+		ProxyFunc: func() (string, string) { return active, "" },
+	})
+	raw, _ := json.Marshal(map[string]any{"url": "http://example.invalid/test"})
+	res1, err := wf.Call(context.Background(), raw, nil)
+	if err != nil {
+		t.Fatalf("first call error: %v", err)
+	}
+	if !res1.IsError {
+		t.Fatalf("expected error on dead proxy, got: %s", res1.Flatten())
+	}
+
+	active = proxySrv.URL
+	res2, err := wf.Call(context.Background(), raw, nil)
+	if err != nil {
+		t.Fatalf("second call error: %v", err)
+	}
+	if res2.IsError || proxyHits.Load() != 1 {
+		t.Fatalf("expected ProxyFunc switch to hit working proxy once, hits=%d out=%s", proxyHits.Load(), res2.Flatten())
+	}
+
+	u, err := parseFetchProxyURL("socks5h://user:pass@127.0.0.1:1080")
+	if err != nil || u.Scheme != "socks5" || u.Host != "127.0.0.1:1080" {
+		t.Fatalf("parseFetchProxyURL socks5h=%v err=%v", u, err)
+	}
+}
