@@ -4,21 +4,37 @@
 
 ## [Unreleased]
 
-- 任务种子解析拒绝把回环、链路本地（含云元数据 169.254.169.254）、组播与未指定地址当作渗透目标，避免规范模板里的示例地址被建成资产挂到任务上；私有网段不受影响，内网测试照常可作为种子目标。
+## [0.5.0] - 2026-11-30
 
-- 控制台网页响应统一附带 `Content-Security-Policy: frame-ancestors 'self'`、`X-Frame-Options: SAMEORIGIN` 与 `Referrer-Policy: same-origin`，操作台不能被跨站嵌入 iframe、页面地址不随引用外泄；API 响应不带这些头，路由与认证行为不变。
+### 架构、性能与 LLM 引擎
 
+- 恢复默认 Anthropic Prompt 缓存（`agent/deferred.go` 与 `third_party/norma/llm/anthropic.go`）并拆分 Worker 静态规则与动态意图前缀，避免默认任务丢失系统提示词前缀缓存。
+- MCP 客户端改为并发初始化与连接池复用，配置写入/删除自动驱逐旧连接；新增 `server/structural_invariants_test.go` Go AST 守卫防止未来写路径遗漏驱逐或硬编码 `Thinking: "disabled"`。
+- 单次 LLM 调用默认 600s 超时（可用 `ARTEX_LLM_CALL_TIMEOUT` 调整）、压缩阶段自适应 `Thinking` 与 `between_tools` 回退、Opus 4.7/4.8 自动省略不支持的 `temperature`、单 profile 向进程熔断器上报、OpenCode Go 用量耗尽识别，以及 `llmpool` 上下文窗口估算计入 `MaxTokens`。
+- 优化 `traffic` 批量落盘、异步 DNS/HTTP 补全、优雅 SSE 关闭、Worker 空闲泊车与审批分页有界计数（`LIMIT size+1` 与 10,001 上界）；支持 `:80`/`:443` 默认端口检索、`gzip`/`deflate`/`br` 单层非二进制正文解码索引与 `traffic_get` 有界解码（上限 2 MiB），`/api/traffic/exchange` 附带返回 `id` 与 `ts`。
 - 整轮只思考、既不调用工具也不输出正文的 worker 运行不再让任务停滞：worker 会先以强制执行指令重发该回合（有界 2 次，与空转续跑同一默认配额），仍无任何产出时意图标记为 exhausted 而非 done，规划者据此换方向重新逼近，不再把该方向当作已覆盖。
+- 三个 Go 模块升级至 Go 1.27.4（默认 JSON v2 引擎，保留 JSON API 兼容语义），前端 Next.js 升级至 16.4.6 并更新受漏洞影响的构建依赖。
 
-- 附件上传上限从 128 MiB 提高到 512 MiB（按一次请求的合并文件数据计），超出返回明确的 413 与上限提示；请求体读入上限另留 1 MiB multipart 开销。前端在发起请求前按合并大小本地拦截（mock 模式同样生效），nginx 示例补充 `client_max_body_size 513m` 与 `proxy_request_buffering off`。
+### 安全边界与凭据防护
 
-- 构建固定前端 `BUILD_ID`：默认取当前提交短哈希，可用 `ARTEX_BUILD_ID` 覆盖，无 `.git` 的源码包回退 `artex`；同一提交重复构建的前端产物逐字节一致，便于与源码对账。
+- 统一拦截审批规则、资产范围校验与出网代理链；拦截规则与目标边界检查收敛至单一入口。
+- 远端 HTTP/SSE MCP 统一挂载 `net.Dialer.Control` SSRF 拨号校验，阻断云元数据、链路本地、组播、未指定与 NAT64 地址及 DNS 重绑定回环访问，同时允许显式配置的 `localhost`/回环 MCP（或 `ARTEX_MCP_ALLOW_LOCAL=1`）；HTTP MCP 协商 `2025-06-18`/`2025-03-26` 协议版本，遗留 SSE 增加 8 MiB 有界按行读取。
+- 已存 LLM API Key 复用同时校验协议族、规范化基础 URL 与规范化代理路由；数据库连接报错省略完整连接串以防凭据泄露；`ARTEX_AUTH_DIR` 分离持久化 `jwt.key` 与首次设置令牌；新增改密限流与 SSE 会话周期重验。
+- 控制台网页响应统一附带 `Content-Security-Policy: frame-ancestors 'self'`、`X-Frame-Options: SAMEORIGIN` 与 `Referrer-Policy: same-origin`；任务种子解析拒绝回环、链路本地（含云元数据 `169.254.169.254`）、组播与未指定地址（私有网段照常允许内网测试）。
+- 导出 CSV 增加公式注入防护、Markdown 文件名保留身份并清除危险双向控制符；`POST /api/assets` 增加 32 MiB 请求体上限，自定义工具模板改为单次前向扫描替换，流量主机目录删除拒绝 `_index`/`_blobs`/`_ca`/`_delete_staging` 等内部保留路径；SMTP 邮件头防 CR/LF 注入并补齐 RFC 5322 `Date`/`Message-ID`。
+- 执行工具与 stdio MCP 默认屏蔽已知服务器数据库和模型凭据环境值；便携版更新下载限制压缩 ZIP 为 128 MiB，暂存使用独占随机路径。
 
-- 非空公司列表以两次查询读取公司与范围，减少随公司数量增加的数据库往返；保留范围字段、排序、空数组、资产数量及错误传播。
+### 前端体验、无障碍与操作员功能
 
-- 执行工具与 stdio MCP 默认屏蔽已知服务器数据库和模型凭据环境值；保留父进程配置、代理、证书及明确工具环境覆盖。Monitor 传递既有会话环境，HTTP/SSE MCP 认证头沿用原配置。
-- 便携版更新下载限制压缩 ZIP 为 128 MiB，并在读取过程中执行资产长度限制；暂存文件使用独占随机路径，摘要与启动标记完整写入后替换。已有待应用版本时提示先完成重启；smoke 检查仅继承启动必需环境。
-- 任务 token 聚合及模型记录筛选使用任务索引，旧表补列后建立记录任务索引；保留空任务、独立复测与历史账本归属。
+- 前端按需代码分割并移除主包死打印规则与无用 `GeistPixel` 字体预加载；引入标签页可见性感知轮询、审批弹层防误关、CJK/IME 组合输入防护，以及实测 9 个核心路由 `bugx ui_audit.py`（axe-core）`0` 违规 / `0 px` 横向溢出、桌面端 Lighthouse `Accessibility 100/100` 与 `Best Practices 100/100`。
+- 新增同标签页返回聊天会话恢复、Neon 浅/深色主题预设、Telegram 隐私简报模式（按转义后实际输出计预算）与飞书按实际 JSON 请求体计预算。
+- 附件上传上限从 128 MiB 提高到 512 MiB（按合并文件数据计，前端本地预检），构建固定前端 `BUILD_ID`（默认取当前提交短哈希，可用 `ARTEX_BUILD_ID` 覆盖）。
+- 修复乱序任务超时触发水位（持久化 `fired_timeouts`）、`GET /api/report` 按当前任务统计资产、资产 DSL `!=` 空值语义、`rows.Err()` 检查、非空公司列表双查询批量读取及任务 token 索引聚合。
+
+### 工程质量、CI 与发版门禁
+
+- 后端竞态测试按实测包时长 LPT 均衡拆分 3 片并行运行；新增关闭 PR 缓存自动回收工作流，Apple Silicon 原生构建与发版流水线统一对齐 `macos-26`。
+- 新增静态导出不变量门禁（`web/scripts/audit-static-export.mjs`）接入 `quality.yml` 与 `release.yml`、本地与 CI 全 9 组 PostgreSQL DSN 漂移校验（`scripts/test_ci_helpers.py`），以及 `Makefile` 统一验证与审计入口（`audit-static`/`audit-sast`/`audit-ui`）。
 
 ## [0.4.0] - 2026-10-19
 

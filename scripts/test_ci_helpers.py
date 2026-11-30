@@ -141,6 +141,14 @@ class TestStructuralLessonsParity(unittest.TestCase):
         for target in ("test-web", "typecheck", "test-norma", "test-go", "audit-static", "audit-ui", "audit-sast"):
             self.assertRegex(makefile, rf"(?m)^{re.escape(target)}:")
 
+        release_yml = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("node scripts/audit-static-export.mjs --require-no-mock", release_yml)
+        q_runner = re.search(r"macos-arm64-runner:\s*(\S+)", quality_yml)
+        r_runner = re.search(r"macos-arm64-runner:\s*(\S+)", release_yml)
+        self.assertIsNotNone(q_runner, "quality.yml must pin macos-arm64-runner")
+        self.assertIsNotNone(r_runner, "release.yml must pin macos-arm64-runner")
+        self.assertEqual(q_runner.group(1), r_runner.group(1), "release.yml and quality.yml macos-arm64-runner drifted")
+
     def test_audit_shell_scripts_syntax_and_help(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         for rel in ("scripts/test-pg-local.sh", "scripts/audit-ui-browser.sh", "scripts/audit-bugx-sast.sh"):

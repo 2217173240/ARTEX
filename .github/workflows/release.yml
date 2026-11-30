@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "已存在的正式版本标签，例如 v0.3.15"
+        description: "已存在的正式版本标签，例如 v0.5.0"
         required: true
         type: string
   push:
@@ -73,6 +73,11 @@ jobs:
       - run: npm ci --ignore-scripts
         working-directory: web
       - run: npm run build:static
+        working-directory: web
+      - name: Audit production static export invariants
+        env:
+          NEXT_PUBLIC_MOCK: "0"
+        run: node scripts/audit-static-export.mjs --require-no-mock
         working-directory: web
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -158,6 +163,7 @@ jobs:
       frontend-artifact: web-dist
       version: ${{ needs.prepare.outputs.version }}
       artifact-prefix: pkg-native
+      macos-arm64-runner: macos-26
 
   # ③ 汇总全部便携包和原生安装包 → 创建 GitHub Release
   release-draft:
