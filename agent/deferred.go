@@ -2,10 +2,48 @@ package agent
 
 import (
 	"encoding/json"
+	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// RenderDeferredBlock mirrors tool.RenderDeferredToolsBlock but annotates each
+// name with its description ("name — desc") when the host provides one so the
+// model can discover when a deferred custom/MCP tool applies.
+func RenderDeferredBlock(names []string, descs map[string]string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	if len(descs) == 0 {
+		return actool.RenderDeferredToolsBlock(names)
+	}
+	sorted := append([]string(nil), names...)
+	sort.Strings(sorted)
+	var b strings.Builder
+	b.WriteString("<available-deferred-tools>\n")
+	for _, n := range sorted {
+		b.WriteString(n)
+		if d := strings.TrimSpace(descs[n]); d != "" {
+			d = strings.Join(strings.Fields(d), " ")
+			if utf8.RuneCountInString(d) > 160 {
+				d = string([]rune(d)[:160]) + "…"
+			}
+			b.WriteString(" — ")
+			b.WriteString(d)
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("</available-deferred-tools>\n")
+	b.WriteString("IMPORTANT: The tools listed above are deferred — they are NOT in your tool list. ")
+	b.WriteString("To use one you MUST first discover it via " + actool.SearchExtraToolsName +
+		" (returns its schema), then invoke it via " + actool.ExecuteExtraToolName + ".\n")
+	b.WriteString("Tool priority: use core tools for core tasks (e.g. bash/curl for HTTP); " +
+		"only use " + actool.ExecuteExtraToolName + " for a deferred tool when the task truly needs it.")
+	return b.String()
+}
 
 // deferredSystem builds an agent's system-prompt segments and cache boundary from
 // its DeferredInfo. When globally-available MCP tools are present, their names + a
@@ -17,7 +55,7 @@ import (
 // boundary 1 so Anthropic prompt caching marks it with cache_control: ephemeral.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance + def.CaseGuidance
-	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
+	block := RenderDeferredBlock(def.GlobalNames, def.Descs)
 	if block == "" {
 		if sysText == "" {
 			return []string{sysText}, 0

@@ -307,3 +307,16 @@ module. The standard `encoding/json` API uses Go 1.27's v2 engine with v1
 compatibility semantics. JSON tags, raw-message handling, provider encoders,
 decoders and the recorded upstream baseline remain unchanged. This module
 metadata adjustment does not upgrade the retained SDK or rewrite its JSON API.
+
+## WebFetch dynamic ProxyFunc and socks5h mapping (2026-12-01)
+
+Adapted from lin9527ya's Norma commit
+[`53e2c5f9`](https://github.com/lin9527ya/Norma/commit/53e2c5f9), under
+Apache-2.0 (`52e2373e0ab621b7ca99ef3e26bec7eb2e70897c`).
+
+- `tool/webfetch.go` and `agentcore/agentcore.go` add `ProxyFunc` (backed by a
+  bounded 8-entry client cache that closes idle connections on eviction) and
+  `parseFetchProxyURL` mapping `socks5h://` to `socks5://`.
+- Existing fail-closed invalid-proxy error handling (`newFetchClient`) and
+  absence of direct no-proxy fallback are retained. `tool/webfetch_test.go`
+  covers `ProxyFunc` dynamic proxy switching and `socks5h://` mapping.

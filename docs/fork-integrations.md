@@ -1,5 +1,18 @@
 # 同源功能集成
 
+2026-12-01 核查并适配了以下 8 项安全防护、稳定性与性能优化改进（Round 58，来源均保留原始许可证与作者归属：`BaaRai/ARTEX` PR `#696`/`#701`/`#706`、`RuoJi6/ARTEX` PR `#210`、`200210xsb/artex-full` `4ecf7e0c`/`c0d9ceba`、`rllvusgnzm98/ARTEX` `230d720e` 与 `lin9527ya/Norma` `53e2c5f9`）。
+
+| 来源 | 本仓库的实现与适配边界 |
+|---|---|
+| `BaaRai/ARTEX` [LLM 路由改向重填密钥、MCP 本地开关收紧与日志转义 #696](https://github.com/BaaRai/ARTEX/pull/696)（AGPL-3.0，作者 `BaaRai`，共同祖先 `ad9f14f140eb240d635c896aceb39ef40af4b2dd`） | `server.pgSaveProfile` 与 `server.setLLM` 在留空 `api_key` 更新已有配置时校验 `sameLLMKeyEndpoint`，格式、`base_url` 或 `proxy` 变化未重填密钥时拒绝保存并返回 HTTP 400；`mcphttp.checkDialAddress` 将 `ARTEX_MCP_ALLOW_LOCAL=1` 收紧为仅放行非回环主机名下的回环地址并增补 Azure WireServer `168.63.129.16`，继续拦截云元数据、链路本地、组播、未指定与 NAT64；`server.logMCPFailure` 统一使用 `%q` 引用远程 MCP 错误正文防止 CR/LF 日志注入。ARTEX 有意保留 HttpOnly `artex_token` Cookie 兼容层，未采纳来源移除 Cookie 会话的片段。 |
+| `200210xsb/artex-full` [`taskListMetrics` `latest_activity` 索引对齐 `4ecf7e0c`](https://github.com/200210xsb/artex-full/commit/4ecf7e0c)（AGPL-3.0，作者 `200210xsb`） | `db.DB.taskListMetrics` 将 `latest_activity` `LATERAL` 子查询由 `ORDER BY created_at DESC LIMIT 1` 改为 `ORDER BY id DESC LIMIT 1`，直接命中 `idx_act_since(exploration_id, id)` 反向索引扫描。 |
+| `RuoJi6/ARTEX` [意图终态代数栅栏与持久补偿日志 #210](https://github.com/RuoJi6/ARTEX/pull/210)（AGPL-3.0，作者 `0xchems`，独立根仓库） | `db/schema.sql` 幂等新增 `exploration_nodes.run_generation`；`db.BeginIntentRun` 与 `db.SettleIntent` 为意图认领与终态落库建立代数栅栏；`server/intent_settlement.go` 写入 `.intent-settlements/<id>-<gen>.json` 持久日志并在启动恢复期（`Engine.recovering` 栅栏）先完成重放再重置残留 `running` 意图，同时保持本仓库既有 `workerConfigMu` / `deleteMu` / `runtimeMu` 锁序与 `terminalCancelled` 终态语义。 |
+| `200210xsb/artex-full` [冷压缩分块预算与失败冷却 `c0d9ceba`](https://github.com/200210xsb/artex-full/commit/c0d9ceba)（AGPL-3.0，作者 `200210xsb`） | `agent/compaction.go` 对单节点摘要按 UTF-8 rune 边界截断（`maxNodeSummaryChars=2000`），在 `foldBlock` 与 `major` 两条路径均按输入字符预算（`maxCompactionInputChars=600000`）切分超大连通块，并对失败块施加 30 分钟冷却，避免超大块反复重试打满上下文与内存。 |
+| `lin9527ya/Norma` [`WebFetch` 动态代理解析与 `socks5h://` 映射 `53e2c5f9`](https://github.com/lin9527ya/Norma/commit/53e2c5f9)（Apache-2.0，作者 `lin9527ya`，基于 `Autumn-27/norma` `320ae329`） | `third_party/norma/tool/webfetch.go` 与 `agentcore/agentcore.go` 新增 `ProxyFunc`（有界 8 客户端缓存，淘汰时关闭空闲连接）及 `parseFetchProxyURL`（`socks5h://` 映射为 `socks5://`），保留本仓库既有无效代理 fail-closed 拦截。 |
+| `BaaRai/ARTEX` [操作约束范围与禁止边界澄清 #701](https://github.com/BaaRai/ARTEX/pull/701)（AGPL-3.0，作者 `renaesop`，共同祖先 `ad9f14f140eb240d635c896aceb39ef40af4b2dd`） | `agent.constraintBlock` 明确普通 `allow` 条款仅为额外许可而非完整靶标白名单，禁止规则绑定真实目标与操作（不得通过别名/CNAME、源站 IP、Host/SNI、跳转、代理或换用工具绕过平台授权拒绝），并覆盖 `Planner` 与 `Worker` 真实请求装配测试。 |
+| `rllvusgnzm98/ARTEX` [延迟工具摘要描述渲染 `230d720e`](https://github.com/rllvusgnzm98/ARTEX/commit/230d720e)（AGPL-3.0，作者 `rllvusgnzm98`） | `agent.RenderDeferredBlock`、`server.hostTools` 与 `server.wireAgentAugment` 将工具描述（单条按 UTF-8 截断至 160 runes）以 `name — desc` 形式渲染进 `<available-deferred-tools>` 与按需揭示块，同时保留本仓库既有的全系统提示缓存边界。 |
+| `BaaRai/ARTEX` [目标拆解系统提示缓存边界 #706](https://github.com/BaaRai/ARTEX/pull/706)（AGPL-3.0，作者 `jedrzejsieracki`，共同祖先 `ad9f14f140eb240d635c896aceb39ef40af4b2dd`） | `agent.DecomposeGoalsWithProvider` 显式设置 `DynamicBoundary: 1`，使多轮目标拆解复用静态系统提示缓存（`agent/deferred.go` 的系统提示缓存边界已由先前轮次覆盖）。 |
+
 2026-11-30 核查并适配了以下 6 项安全防护、正确性与性能修复（Round 57，来源均采用 AGPL-3.0：`BaaRai/ARTEX` PR `#682`/`#631`/`#661`、`#606`/`#695`、`#672`/`#610`/`#647`，以及 `RuoJi6/ARTEX` PR `#193`）。
 
 | 来源 | 本仓库的实现与适配边界 |

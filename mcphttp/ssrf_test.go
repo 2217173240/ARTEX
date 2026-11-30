@@ -20,6 +20,7 @@ func TestCheckDialAddressSSRF(t *testing.T) {
 		addr string
 	}{
 		{"aws metadata v4", "169.254.169.254:80"},
+		{"azure wireserver metadata v4", "168.63.129.16:80"},
 		{"alibaba metadata v4", "100.100.100.200:80"},
 		{"aws metadata v6", "[fd00:ec2::254]:80"},
 		{"mapped metadata v4", "[::ffff:169.254.169.254]:80"},
@@ -62,15 +63,18 @@ func TestCheckDialAddressSSRF(t *testing.T) {
 		}
 	}
 
-	// Explicit operator opt-in overrides SSRF dialer blocks.
+	// Explicit operator opt-in permits loopback on non-loopback hostnames, but
+	// must NEVER bypass cloud metadata, link-local, multicast, unspecified, or NAT64.
 	t.Setenv("ARTEX_MCP_ALLOW_LOCAL", "1")
-	for _, tc := range blockedAlways[:len(blockedAlways)-1] {
-		if err := checkDialAddress(tc.addr, false); err != nil {
-			t.Errorf("ARTEX_MCP_ALLOW_LOCAL=1 should allow %s (%s), got %v", tc.name, tc.addr, err)
+	for _, tc := range blockedAlways {
+		if err := checkDialAddress(tc.addr, false); err == nil {
+			t.Errorf("ARTEX_MCP_ALLOW_LOCAL=1 must still block %s (%s), got nil", tc.name, tc.addr)
 		}
 	}
-	if err := checkDialAddress("127.0.0.1:8080", false); err != nil {
-		t.Errorf("ARTEX_MCP_ALLOW_LOCAL=1 should allow loopback, got %v", err)
+	for _, loopAddr := range []string{"127.0.0.1:8080", "[::1]:8080"} {
+		if err := checkDialAddress(loopAddr, false); err != nil {
+			t.Errorf("ARTEX_MCP_ALLOW_LOCAL=1 should allow loopback %s, got %v", loopAddr, err)
+		}
 	}
 }
 

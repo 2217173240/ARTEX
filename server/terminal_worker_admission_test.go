@@ -47,7 +47,7 @@ func (c *terminalAdmissionConn) Begin() (driver.Tx, error) {
 	return nil, errors.New("unused in isolated fake")
 }
 func (c *terminalAdmissionConn) ExecContext(_ context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
-	if strings.Contains(q, "SET state=$1") && strings.Contains(q, "AND state=$4") {
+	if strings.Contains(q, "SET state=$1") && (strings.Contains(q, "AND state=$4") || (strings.Contains(q, "AND state=$5") && strings.Contains(q, "run_generation=$6"))) {
 		c.d.settled <- a[0].Value.(string)
 	}
 	return driver.RowsAffected(1), nil
@@ -63,6 +63,9 @@ func (c *terminalAdmissionConn) QueryContext(_ context.Context, q string, _ []dr
 			c.d.once.Do(func() { close(c.d.arrived); <-c.d.release })
 		}
 		return &terminalAdmissionRows{values: []driver.Value{int64(42), "intent", []byte(`{"summary":"harmless probe"}`), int64(1), "open", "planner", "", "", "", time.Now()}}, nil
+	}
+	if strings.Contains(q, "UPDATE exploration_nodes SET state='running'") && strings.Contains(q, "RETURNING run_generation") {
+		return &terminalAdmissionRows{values: []driver.Value{int64(1)}}, nil
 	}
 	if strings.Contains(q, "INSERT INTO activity") {
 		return &terminalAdmissionRows{values: []driver.Value{int64(1)}}, nil

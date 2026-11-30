@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
@@ -41,9 +42,10 @@ type Compactor struct {
 	maxDur    time.Duration // hard cap on one background compaction
 	admitTask func() (release func(), admitted bool)
 
-	mu      sync.Mutex
-	running map[int64]bool
-	lastRun map[int64]time.Time
+	mu           sync.Mutex
+	running      map[int64]bool
+	lastRun      map[int64]time.Time
+	failedBlocks map[string]time.Time // failed block key -> cooldown start
 }
 
 // SetTaskAdmission registers each whole background fold with its task owner.
@@ -60,15 +62,16 @@ func (c *Compactor) SetTaskAdmission(admit func() (release func(), admitted bool
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
 	return &Compactor{
-		prov:     prov,
-		model:    model,
-		params:   defaultColdParams(),
-		n:        20,
-		m:        8,
-		cooldown: 60 * time.Second,
-		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
-		lastRun:  map[int64]time.Time{},
+		prov:         prov,
+		model:        model,
+		params:       defaultColdParams(),
+		n:            20,
+		m:            8,
+		cooldown:     60 * time.Second,
+		maxDur:       5 * time.Minute,
+		running:      map[int64]bool{},
+		lastRun:      map[int64]time.Time{},
+		failedBlocks: map[string]time.Time{},
 	}
 }
 
@@ -265,7 +268,7 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		if _, ok := bySig[sig]; ok {
 			continue // unchanged → reuse the existing digest, skip LLM (§5.3)
 		}
-		toCreate = append(toCreate, b)
+		toCreate = append(toCreate, splitBlockByBudget(b, nodeByID)...)
 	}
 	// Build every replacement before changing active coverage. A cancelled or
 	// failed compression leaves the previous bodies and covers available.
@@ -278,10 +281,18 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	}
 	replacements := make([]db.DigestReplacement, 0, len(toCreate))
 	for _, b := range toCreate {
-		replacement, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
-		if err != nil || replacement == nil {
+		if c.blockInCooldown(b) {
 			return
 		}
+		replacement, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		if err != nil {
+			c.markBlockFailed(b)
+			return
+		}
+		if replacement == nil {
+			return
+		}
+		c.clearBlockFailed(b)
 		replacements = append(replacements, *replacement)
 	}
 	if ctx.Err() != nil {
@@ -312,13 +323,124 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
-	replacement, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, generation)
-	if err != nil || replacement == nil {
+	chunks := splitBlockByBudget(b, nodeByID)
+	if len(chunks) > 1 {
+		log.Printf("[compaction] 块过大，按输入预算切分为 %d 块（成员 %d）", len(chunks), len(b.Members))
+	}
+	for _, ch := range chunks {
+		if ctx.Err() != nil {
+			return
+		}
+		if c.blockInCooldown(ch) {
+			continue
+		}
+		replacement, err := c.prepareBlock(ctx, ts, g, ch, nodeByID, cvers, generation)
+		if err != nil {
+			c.markBlockFailed(ch)
+			continue
+		}
+		if replacement == nil {
+			continue
+		}
+		c.clearBlockFailed(ch)
+		if _, err := ts.AddDigest(replacement.Payload, replacement.MemberIDs); err != nil {
+			log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+		}
+	}
+}
+
+const (
+	// maxCompactionInputChars bounds a single compaction request (~200k tokens).
+	maxCompactionInputChars = 600_000
+	// maxNodeSummaryChars bounds each member summary at a UTF-8 rune boundary.
+	maxNodeSummaryChars = 2000
+	// failedBlockCooldown prevents retrying an oversized/failing block every minute.
+	failedBlockCooldown = 30 * time.Minute
+)
+
+func splitBlockByBudget(b block, nodeByID map[int64]*db.Node) []block {
+	if len(b.Members) == 0 {
+		return []block{b}
+	}
+	nodeSize := func(id int64) int {
+		s := nodeSummary(nodeByID[id])
+		return len(s) + 64
+	}
+	total := 0
+	for _, m := range b.Members {
+		total += nodeSize(m)
+	}
+	if total <= maxCompactionInputChars {
+		return []block{b}
+	}
+	var out []block
+	cur := make([]int64, 0, len(b.Members))
+	curSize := 0
+	for _, m := range b.Members {
+		s := nodeSize(m)
+		if len(cur) > 0 && curSize+s > maxCompactionInputChars {
+			out = append(out, block{Members: cur, Anchors: b.Anchors})
+			cur = make([]int64, 0, len(b.Members))
+			curSize = 0
+		}
+		cur = append(cur, m)
+		curSize += s
+	}
+	if len(cur) > 0 {
+		out = append(out, block{Members: cur, Anchors: b.Anchors})
+	}
+	return out
+}
+
+func blockKey(b block) string {
+	if len(b.Members) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d-%d-%d", b.Members[0], b.Members[len(b.Members)-1], len(b.Members))
+}
+
+func (c *Compactor) blockInCooldown(b block) bool {
+	key := blockKey(b)
+	if key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failedBlocks == nil {
+		return false
+	}
+	t, ok := c.failedBlocks[key]
+	if !ok {
+		return false
+	}
+	if time.Since(t) > failedBlockCooldown {
+		delete(c.failedBlocks, key)
+		return false
+	}
+	return true
+}
+
+func (c *Compactor) markBlockFailed(b block) {
+	key := blockKey(b)
+	if key == "" {
 		return
 	}
-	if _, err := ts.AddDigest(replacement.Payload, replacement.MemberIDs); err != nil {
-		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failedBlocks == nil {
+		c.failedBlocks = map[string]time.Time{}
 	}
+	c.failedBlocks[key] = time.Now()
+}
+
+func (c *Compactor) clearBlockFailed(b block) {
+	key := blockKey(b)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.failedBlocks, key)
 }
 
 // prepareBlock produces a replacement without publishing it.
@@ -510,6 +632,14 @@ func digestMemberIDs(n *db.Node) []int64 {
 // --- helpers: compression input + LLM (§4) ---
 
 func nodeSummary(n *db.Node) string {
+	s := nodeSummaryRaw(n)
+	if utf8.RuneCountInString(s) > maxNodeSummaryChars {
+		s = string([]rune(s)[:maxNodeSummaryChars]) + "…（已截断）"
+	}
+	return s
+}
+
+func nodeSummaryRaw(n *db.Node) string {
 	if n == nil {
 		return ""
 	}

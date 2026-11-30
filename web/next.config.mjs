@@ -24,6 +24,11 @@ function gitCommitBuildId() {
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // 显式内联 NEXT_PUBLIC_MOCK 为编译期常量（"1" 或 "0"），确保未设置该环境变量的
+  // 生产静态导出（release.yml / build.sh / 本地 build:static）能由 Turbopack 常量折叠裁剪 mock/ chunk。
+  env: {
+    NEXT_PUBLIC_MOCK: isMock ? "1" : "0",
+  },
   // 避免父目录的 lockfile 影响根目录推断及资源路径生成。
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
   reactCompiler: true,

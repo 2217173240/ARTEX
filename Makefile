@@ -41,7 +41,7 @@ test-go:
 	fi
 
 audit-static:
-	cd web && NEXT_EXPORT=1 NEXT_PUBLIC_MOCK=0 npm run build:static && node scripts/audit-static-export.mjs --require-no-mock
+	cd web && npm run build:static && node scripts/audit-static-export.mjs --require-no-mock
 
 audit-ui:
 	./scripts/audit-ui-browser.sh

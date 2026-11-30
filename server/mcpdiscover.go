@@ -160,7 +160,7 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, mcpSetupTimeout)
 		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
-			log.Printf("[mcp] 启动自动发现 %s 失败: %v", m.Name, err)
+			logMCPFailure(m.Name, "启动自动发现", err)
 		}
 		cancel()
 	}

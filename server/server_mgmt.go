@@ -1899,6 +1899,24 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
+	// 更新既有 profile 且留空 api_key 时（db.SaveProfile 会沿用库中密钥），仅当
+	// format、base_url 与 proxy 路由未变化时才允许沿用已存密钥，防止修改出口或
+	// 代理路由时把原密钥发往新目标。
+	if p.ID != 0 && strings.TrimSpace(p.APIKey) == "" {
+		stored, err := pg.ProfileByID(p.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if stored != nil && strings.TrimSpace(stored.APIKey) != "" {
+			targetCfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+			storedCfg := agent.ConfigFrom(stored.Format, stored.Model, stored.BaseURL, stored.APIKey, stored.Proxy)
+			if !sameLLMKeyEndpoint(targetCfg, storedCfg) {
+				writeErr(w, 400, "更改服务格式、Base URL 或代理路由时请重新输入 API Key；已存密钥仅用于原路由")
+				return
+			}
+		}
+	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
 		writeErr(w, 500, err.Error())

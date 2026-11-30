@@ -182,6 +182,10 @@ jobs:
       - run: npx --no-install tsc --noEmit
       - name: Check UI translation dictionary coverage
         run: node scripts/i18n-audit.mjs
+      - name: Build production static export (non-mock)
+        run: npm run build:static
+      - name: Audit production static export invariants
+        run: node scripts/audit-static-export.mjs --require-no-mock
       - name: Build static mock UI
         env:
           NEXT_EXPORT: "1"

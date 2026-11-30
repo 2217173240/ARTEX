@@ -341,15 +341,28 @@ func (s *Server) restoreTaskRuntimes() {
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
-		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
-			log.Printf("[engine] task %s 重置 %d 个残留 running 意图为 open", t.ID, n)
+		// Replay any durable settlement receipts before resetting running intents.
+		if _, started := s.engine.started.Load(t.ID); !started {
+			needsRecovery := s.engine.hasIntentSettlements(t)
+			if !needsRecovery {
+				resetCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+				n, err := t.Store.ResetRunningIntentsContext(resetCtx)
+				cancel()
+				if n > 0 {
+					log.Printf("[engine] task %s 重置 %d 个残留 running 意图为 open", t.ID, n)
+				}
+				needsRecovery = err != nil
+			}
+			if needsRecovery {
+				s.engine.recovering.Store(t.ID, true)
+			}
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
 		}
 		// 任务级超时:为每个未终态、带 timeout 的任务起 deadline 协调器,独立于 planner/worker
 		// loop——非活跃任务重启后也能在到点后被收尾(deadline 已过则立即走收尾时序)。
-		if !isTerminalStatus(lifecycle.Status) {
+		if _, recovering := s.engine.recovering.Load(t.ID); !recovering && !isTerminalStatus(lifecycle.Status) {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
@@ -359,7 +372,8 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		_, recovering := s.engine.recovering.Load(t.ID)
+		if (!lifecycle.Queued && !isTerminalStatus(lifecycle.Status)) || recovering {
 			s.engine.Run(s.ctx, t)
 		}
 	}
@@ -1518,8 +1532,15 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey // keep existing key if not re-entered
+		storedCfg := s.llmCfg
 		s.cfgMu.Unlock()
+		if storedCfg.APIKey != "" {
+			if !sameLLMKeyEndpoint(cfg, storedCfg) {
+				writeErr(w, 400, "更改服务格式、Base URL 或代理路由时请重新输入 API Key；已存密钥仅用于原路由")
+				return
+			}
+			cfg.APIKey = storedCfg.APIKey // keep existing key when route is unchanged
+		}
 	}
 	if cfg.APIKey == "" {
 		writeErr(w, 400, "api_key required")

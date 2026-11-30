@@ -143,15 +143,16 @@ if [ -x "$venv_py" ] && [ -f "$ui_audit" ]; then
   for item in "${routes[@]}"; do
     name="${item%%:*}"
     route="${item#*:}"
-    mkdir -p "$out_dir/bugx-ui/$name"
-    "$venv_py" "$ui_audit" --root "$repo_root" \
-      --url "http://127.0.0.1:$port$route" \
-      --out-dir "$out_dir/bugx-ui/$name" \
-      --viewport "desktop=1440x900" \
-      --viewport "mobile=390x844" \
-      --color-scheme light \
-      --color-scheme dark \
-      > "$out_dir/bugx-ui/$name.stdout.json" 2> "$out_dir/bugx-ui/$name.stderr.log" || true
+    for scheme in light dark; do
+      mkdir -p "$out_dir/bugx-ui/$name/$scheme"
+      "$venv_py" "$ui_audit" --root "$repo_root" \
+        --url "http://127.0.0.1:$port$route" \
+        --out-dir "$out_dir/bugx-ui/$name/$scheme" \
+        --viewport "desktop=1440x900" \
+        --viewport "mobile=390x844" \
+        --color-scheme "$scheme" \
+        > "$out_dir/bugx-ui/$name.$scheme.stdout.json" 2> "$out_dir/bugx-ui/$name.$scheme.stderr.log" || true
+    done
   done
 else
   echo "[audit-ui-browser] SKIP bugx ui_audit.py (install Playwright in \$HOME/.bugx/venv or set BUGX_UI_PYTHON)" >&2
@@ -191,29 +192,30 @@ expected = sys.argv[6:]
 failed = False
 
 if run_bugx:
-    print("=== bugx ui_audit.py (axe-core) ===")
+    print("=== bugx ui_audit.py (axe-core light+dark) ===")
     for page in expected:
-        m = out / "bugx-ui" / page / "manifest.json"
-        if not m.is_file():
-            print(f"  {page:12s} | MISSING manifest.json")
-            failed = True
-            continue
-        data = json.loads(m.read_text())
-        captures = data.get("captures") or []
-        if not captures:
-            print(f"  {page:12s} | EMPTY captures")
-            failed = True
-            continue
-        viols = 0
-        overflow = 0
-        for cap in captures:
-            insp = cap.get("inspection") or {}
-            overflow = max(overflow, int(insp.get("horizontal_overflow_px") or 0))
-            for v in (insp.get("axe") or {}).get("violations") or []:
-                viols += len(v.get("targets") or [])
-        print(f"  {page:12s} | axe_violations={viols} | overflow_px={overflow}")
-        if viols > 0 or overflow > 0:
-            failed = True
+        for scheme in ("light", "dark"):
+            m = out / "bugx-ui" / page / scheme / "manifest.json"
+            if not m.is_file():
+                print(f"  {page:12s} ({scheme:5s}) | MISSING manifest.json")
+                failed = True
+                continue
+            data = json.loads(m.read_text())
+            captures = data.get("captures") or []
+            if not captures:
+                print(f"  {page:12s} ({scheme:5s}) | EMPTY captures")
+                failed = True
+                continue
+            viols = 0
+            overflow = 0
+            for cap in captures:
+                insp = cap.get("inspection") or {}
+                overflow = max(overflow, int(insp.get("horizontal_overflow_px") or 0))
+                for v in (insp.get("axe") or {}).get("violations") or []:
+                    viols += len(v.get("targets") or [])
+            print(f"  {page:12s} ({scheme:5s}) | axe_violations={viols} | overflow_px={overflow}")
+            if viols > 0 or overflow > 0:
+                failed = True
 
 if run_lh:
     print("=== Lighthouse (desktop) ===")
