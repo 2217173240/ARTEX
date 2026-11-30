@@ -187,8 +187,12 @@ func TestServiceNoToolsAndUsageOnFailure(t *testing.T) {
 	}
 	p := fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 		return func(y func(llm.StreamEvent, error) bool) {
-			y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 12}}, nil)
-			y(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial"}, nil)
+			if !y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 12}}, nil) {
+				return
+			}
+			if !y(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial"}, nil) {
+				return
+			}
 			y(llm.StreamEvent{}, errors.New("broken"))
 		}
 	}}
@@ -205,7 +209,9 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 			p := fakeProvider{stream: func(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 				return func(y func(llm.StreamEvent, error) bool) {
 					started <- struct{}{}
-					y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 7}}, nil)
+					if !y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 7}}, nil) {
+						return
+					}
 					<-ctx.Done()
 					y(llm.StreamEvent{}, ctx.Err())
 				}
@@ -244,6 +250,11 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 				default:
 				}
 				stopSide()
+				select {
+				case <-sideDone:
+				case <-time.After(time.Second):
+					t.Fatal("side cancellation cleanup stuck")
+				}
 			} else {
 				stopSide()
 				select {
