@@ -3557,12 +3557,12 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing id")
 		return
 	}
-	req, resp, err := tr.Get(id)
+	req, resp, ts, err := tr.GetWithMeta(id)
 	if err != nil {
 		writeErr(w, 404, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"req": req, "resp": resp})
+	writeJSON(w, 200, map[string]any{"id": id, "ts": ts, "req": req, "resp": resp})
 }
 
 // getTrafficBlob streams one oversized body by its sha256. Bodies past the inline

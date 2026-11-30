@@ -1,5 +1,16 @@
 # 同源功能集成
 
+2026-11-30 核查并适配了以下 6 项安全防护、正确性与性能修复（Round 57，来源均采用 AGPL-3.0：`BaaRai/ARTEX` PR `#682`/`#631`/`#661`、`#606`/`#695`、`#672`/`#610`/`#647`，以及 `RuoJi6/ARTEX` PR `#193`）。
+
+| 来源 | 本仓库的实现与适配边界 |
+|---|---|
+| `BaaRai/ARTEX` [远端 MCP 拨号 SSRF 防护 #682](https://github.com/BaaRai/ARTEX/pull/682) / [#631](https://github.com/BaaRai/ARTEX/pull/631)（AGPL-3.0） | `mcphttp/ssrf.go` 与 `mcphttp/client.go` 为 Streamable HTTP 与遗留 SSE 传输统一挂载 `net.Dialer.Control` 拨号校验，阻断云元数据（`169.254.169.254`、`100.100.100.200`、`fd00:ec2::254`）、链路本地、组播、未指定与 NAT64 地址（含 `netip.Addr.Unmap()` 映射 IPv4）；仅当配置的 MCP URL 主机本身显式为 `localhost` 或回环字面量（或设置 `ARTEX_MCP_ALLOW_LOCAL=1`）时放行回环，阻止非回环域名的 DNS 重绑定回环访问。 |
+| `BaaRai/ARTEX` [已存 LLM 密钥代理绑定 #682](https://github.com/BaaRai/ARTEX/pull/682) / [#661](https://github.com/BaaRai/ARTEX/pull/661)（AGPL-3.0） | `server.sameLLMKeyEndpoint` 在原有格式族与基础 URL 校验之外同步比对规范化后的 `Proxy`（大小写、默认端口 `80`/`443`/`1080`、保留 userinfo/host/port，无效代理 URL 拒绝复用），避免修改出口代理路由时把已存 API Key 漏发往新代理。 |
+| `BaaRai/ARTEX` [`traffic_get` 压缩文本响应解码 #606](https://github.com/BaaRai/ARTEX/pull/606) / [#695](https://github.com/BaaRai/ARTEX/pull/695)（AGPL-3.0） | `traffic.Traffic.decodedResponse` 为 `traffic_get` 对单层 `gzip`/`x-gzip`/`deflate`/`br` 非二进制响应执行有界解码（上限 2 MiB），先检查 `Content-Encoding` 与 `Content-Type`（`!isBinaryBody(ct, nil)`）再读取溢写 `@blob sha256:` 文件；保持 `Traffic.Get` 原始线上传输字节与二进制/未压缩响应不变。 |
+| `BaaRai/ARTEX` [池窗口过滤计入 `MaxTokens` #672](https://github.com/BaaRai/ARTEX/pull/672) / [#610](https://github.com/BaaRai/ARTEX/pull/610)（AGPL-3.0） | `llmpool.estimateTokens` 将正向 `req.MaxTokens` 计入估算总 token，使上下文窗口仅容得下输入提示却容不下输出上限的成员提前跳过并故障转移，而非触发不可重试的 HTTP 400。 |
+| `RuoJi6/ARTEX` [审批分页有界计数 #193](https://github.com/RuoJi6/ARTEX/pull/193)（AGPL-3.0） | `db.DB.listInterceptsPage` 保持原有返回签名与 JSON 契约，改用 `LIMIT size+1` 探测 `hasMore` 并在无需查询时直接得出精确总数；其余情形先执行 `LIMIT 10001` 有界子查询计数，超出上限后回落到 `pg_stat_get_live_tuples` / `reltuples` 估算并钳位至不低于 `offset + len(rows)`。 |
+| `BaaRai/ARTEX` [流量详情返回 `id` 与 `ts` #672](https://github.com/BaaRai/ARTEX/pull/672) / [#647](https://github.com/BaaRai/ARTEX/pull/647)（AGPL-3.0） | `traffic.Traffic.GetWithMeta` 在同一次 `exchanges` 查询中顺带读取 `ts`，`GET /api/traffic/exchange` 在保留 `req`、`resp` 的同时附加返回 `id` 与 `ts`。 |
+
 2026-11-27 核查并适配了以下 16 项安全防护、可靠性与检索修复（对应 18 个上游 PR：17 个来自 `BaaRai/ARTEX`，1 个来自 `RuoJi6/ARTEX`）。
 
 | 来源 | 本仓库的实现与适配边界 |

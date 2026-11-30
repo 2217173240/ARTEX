@@ -927,7 +927,7 @@ export default function TasksPage() {
                 )}
               </div>
               <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}>
-                <SelectTrigger className="w-36">
+                <SelectTrigger className="w-36" aria-label={t("按任务状态筛选")}>
                   <SelectValue placeholder={t("状态")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -942,7 +942,7 @@ export default function TasksPage() {
                 </SelectContent>
               </Select>
               <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-                <SelectTrigger className="w-40">
+                <SelectTrigger className="w-40" aria-label={t("按任务分类筛选")}>
                   <SelectValue placeholder={t("任务分类")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -1985,7 +1985,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
               setPage(1);
             }}
           >
-            <SelectTrigger className="w-36">
+            <SelectTrigger className="w-36" aria-label={t("按归档处理状态筛选")}>
               <SelectValue placeholder={t("处理状态")} />
             </SelectTrigger>
             <SelectContent>

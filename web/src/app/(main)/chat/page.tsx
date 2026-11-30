@@ -313,7 +313,7 @@ function LLMProfileRow({
   return (
     <div className="flex min-w-0 shrink-0 items-center gap-1 px-1 pt-0.5 pb-1">
       <ZapIcon className="text-muted-foreground/50 size-3 shrink-0" />
-      <span className="truncate text-muted-foreground/70 text-xs" title={label}>
+      <span className="truncate text-muted-foreground text-xs" title={label}>
         {label}
       </span>
       <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
@@ -454,7 +454,7 @@ function DraftChat({
         setAgentKey(value);
       }}
     >
-      <SelectTrigger className="w-full sm:w-40">
+      <SelectTrigger className="w-full sm:w-40" aria-label={uiText("选择 Agent")}>
         <SelectValue placeholder={uiText("选择 Agent…")} />
       </SelectTrigger>
       <SelectContent>
@@ -887,7 +887,7 @@ function ChatView({
           ) : (
             <>
               {hasMore && (
-                <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">
+                <div className="text-muted-foreground pb-2 text-center text-[11px]">
                   {uiText("向上滚动加载更早的消息…")}
                 </div>
               )}
@@ -1048,7 +1048,7 @@ const ConversationItem = React.memo(function ConversationItem({
                 minute: "2-digit",
               })}
             </span>
-            <span className="shrink-0 opacity-60">#{conv.id}</span>
+            <span className="shrink-0">#{conv.id}</span>
           </div>
         </button>
       )}
@@ -1136,7 +1136,7 @@ function AgentGroupHeader({
       {group.runningCount > 0 && (
         <Spinner className="size-3 shrink-0" aria-label={uiText("{v0} 个对话运行中", { v0: group.runningCount })} />
       )}
-      <span className="shrink-0 tabular-nums opacity-60">{group.conversations.length}</span>
+      <span className="shrink-0 tabular-nums">{group.conversations.length}</span>
     </button>
   );
 }

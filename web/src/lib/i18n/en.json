@@ -4397,5 +4397,13 @@
   "正在整理早期旁路问答…": "Organizing earlier side questions...",
   "正在压缩旁路上下文副本…": "Compacting side-question context copy...",
   "模型上下文超限，正在缩减后重试…": "Context limit exceeded, trimming and retrying...",
-  "正在回答…": "Answering..."
+  "正在回答…": "Answering...",
+  "账号菜单": "Account menu",
+  "选择 Agent": "Select Agent",
+  "按任务状态筛选": "Filter by task status",
+  "按任务分类筛选": "Filter by task category",
+  "按归档处理状态筛选": "Filter by archive status",
+  "按请求方法筛选": "Filter by HTTP method",
+  "按状态码筛选": "Filter by status code",
+  "运行日志": "Runtime logs"
 }

@@ -37,7 +37,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
@@ -1183,20 +1183,22 @@ export default function FindingsPage() {
   );
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col gap-4 md:gap-6">
+    <Tabs
+      value={view}
+      onValueChange={(v) => setView(v as FindingView)}
+      className="flex min-w-0 flex-1 flex-col gap-4 md:gap-6"
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-semibold text-2xl tracking-tight md:text-3xl">{uiText("发现")}</h1>
           <p className="text-muted-foreground text-sm">{uiText("跨任务漏洞汇总")}</p>
         </div>
-        <Tabs value={view} onValueChange={(v) => setView(v as FindingView)}>
-          <TabsList>
-            <TabsTrigger value="cases">{uiText("按漏洞")}</TabsTrigger>
-            <TabsTrigger value="flat">{uiText("原始上报")}</TabsTrigger>
-            <TabsTrigger value="grouped">{uiText("按任务分组")}</TabsTrigger>
-            <TabsTrigger value="asset">{uiText("按资产")}</TabsTrigger>
-          </TabsList>
-        </Tabs>
+        <TabsList>
+          <TabsTrigger value="cases">{uiText("按漏洞")}</TabsTrigger>
+          <TabsTrigger value="flat">{uiText("原始上报")}</TabsTrigger>
+          <TabsTrigger value="grouped">{uiText("按任务分组")}</TabsTrigger>
+          <TabsTrigger value="asset">{uiText("按资产")}</TabsTrigger>
+        </TabsList>
       </div>
       <div className="flex flex-1 flex-col gap-4 md:gap-6">
         <div className="grid grid-cols-3 gap-2 sm:gap-3 lg:grid-cols-6">
@@ -1385,9 +1387,12 @@ export default function FindingsPage() {
             ))}
           </div>
         ) : null}
-        {view === "flat" && flatListCard}
+        <TabsContent value="flat" className="mt-0">
+          {view === "flat" && flatListCard}
+        </TabsContent>
 
-        {view === "asset" && (
+        <TabsContent value="asset" className="mt-0">
+          {view === "asset" && (
           <div className="grid min-h-0 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
             <Card className="gap-0 py-3 lg:sticky lg:top-4">
               <CardContent className="flex flex-col px-3">
@@ -1468,19 +1473,23 @@ export default function FindingsPage() {
               {flatListCard}
             </div>
           </div>
-        )}
+          )}
+        </TabsContent>
 
-        {view === "cases" && (
-          <FindingCaseList
-            renderCaseRows={(caseRows) => <FindingsTable items={[]} caseRows={caseRows} {...rowProps} />}
-            onTotal={setCaseTotal}
-            refreshToken={caseRefresh}
-            query={{ severity, status, vulnclass, task, query, sort }}
-            selectedIds={selectedIds}
-            onSelect={toggleSelected}
-          />
-        )}
-        {view === "grouped" && (
+        <TabsContent value="cases" className="mt-0">
+          {view === "cases" && (
+            <FindingCaseList
+              renderCaseRows={(caseRows) => <FindingsTable items={[]} caseRows={caseRows} {...rowProps} />}
+              onTotal={setCaseTotal}
+              refreshToken={caseRefresh}
+              query={{ severity, status, vulnclass, task, query, sort }}
+              selectedIds={selectedIds}
+              onSelect={toggleSelected}
+            />
+          )}
+        </TabsContent>
+        <TabsContent value="grouped" className="mt-0">
+          {view === "grouped" && (
           <div className="flex flex-col gap-3">
             {(groupList.queryKey !== groupsQueryKey || (!groupList.loaded && !groupList.error)) && (
               <Card>
@@ -1673,7 +1682,8 @@ export default function FindingsPage() {
               />
             )}
           </div>
-        )}
+          )}
+        </TabsContent>
       </div>
 
       {retestFinding?.finding_id ? (
@@ -1843,6 +1853,6 @@ export default function FindingsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </Tabs>
   );
 }

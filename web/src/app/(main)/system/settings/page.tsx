@@ -513,7 +513,9 @@ export default function SystemSettingsPage() {
 
             {webSearch && (
               <div className="flex items-center justify-between gap-4">
-                <Label className="text-sm font-normal text-muted-foreground">{uiText("搜索来源")}</Label>
+                <Label htmlFor="web-search-backend" className="text-sm font-normal text-muted-foreground">
+                  {uiText("搜索来源")}
+                </Label>
                 <Select
                   value={backend}
                   disabled={!loaded || saving}
@@ -522,7 +524,7 @@ export default function SystemSettingsPage() {
                     saveWebSearch({ web_search_backend: v });
                   }}
                 >
-                  <SelectTrigger className="w-48 shrink-0">
+                  <SelectTrigger id="web-search-backend" aria-label={uiText("搜索来源")} className="w-48 shrink-0">
                     <SelectValue placeholder={uiText("选择来源")} />
                   </SelectTrigger>
                   <SelectContent>
@@ -761,7 +763,7 @@ export default function SystemSettingsPage() {
               {uiText("发送方式")}
             </Label>
             <Select value={sendMode} onValueChange={(v) => setChatSendMode(v as ChatSendMode)}>
-              <SelectTrigger id="chat-send-mode" className="w-72">
+              <SelectTrigger id="chat-send-mode" aria-label={uiText("发送方式")} className="w-72">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

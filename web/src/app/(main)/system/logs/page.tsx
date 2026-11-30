@@ -58,8 +58,8 @@ const MOCK_LOGS: LogLine[] = [
 
 const levelTone: Record<LogLine["level"], string> = {
   info: "text-foreground/80",
-  warn: "text-amber-600 dark:text-amber-400",
-  error: "text-red-600 dark:text-red-400",
+  warn: "text-amber-800 dark:text-amber-400",
+  error: "text-red-700 dark:text-red-400",
 };
 const levelDot: Record<LogLine["level"], string> = {
   info: "bg-muted-foreground/40",
@@ -242,11 +242,11 @@ export default function LogsPage() {
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
             {counts.total} {uiText("行 ·")}{" "}
-            <span className="text-amber-600 dark:text-amber-400">
+            <span className="text-amber-800 dark:text-amber-400">
               {counts.warn} {uiText("警告")}
             </span>{" "}
             ·{" "}
-            <span className="text-red-600 dark:text-red-400">
+            <span className="text-red-700 dark:text-red-400">
               {counts.error} {uiText("错误")}
             </span>
           </span>
@@ -254,11 +254,14 @@ export default function LogsPage() {
 
         <div
           ref={scrollContainerRef}
+          tabIndex={0}
+          role="log"
+          aria-label={uiText("运行日志")}
           onScroll={(e) => {
             const el = e.currentTarget;
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
           }}
-          className="h-[calc(100vh-14rem)] overflow-auto rounded-lg border bg-card p-2 font-mono text-xs leading-relaxed"
+          className="h-[calc(100vh-14rem)] overflow-auto rounded-lg border bg-card p-2 font-mono text-xs leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {hasMore && (
             <div className="flex justify-center py-2">
@@ -291,7 +294,7 @@ export default function LogsPage() {
                       className={cn(
                         "shrink-0 rounded px-1 text-[10px] font-semibold uppercase",
                         l.level === "warn"
-                          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
                           : "bg-red-500/15 text-red-700 dark:text-red-300",
                       )}
                     >

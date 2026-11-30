@@ -213,13 +213,16 @@ export function FindingsTable({
         <TableHeader>
           <TableRow>
             <TableHead className="w-8">
+              <span className="sr-only">{uiText("选择")}</span>
               <Checkbox
                 checked={headerChecked}
                 onCheckedChange={(checked) => onToggleSelectedPage(selectableIds, checked === true)}
                 aria-label={selectAllLabel ?? uiText("选择当前页全部")}
               />
             </TableHead>
-            <TableHead className="w-12" />
+            <TableHead className="w-12">
+              <span className="sr-only">{uiText("展开")}</span>
+            </TableHead>
             <TableHead className="w-20">{uiText("严重度")}</TableHead>
             <TableHead className="w-64">{uiText("漏洞名称")}</TableHead>
             <TableHead className="w-40">{uiText("资产")}</TableHead>
@@ -453,7 +456,7 @@ export function FindingsTable({
                               value={edit.severity}
                               onValueChange={(v) => onEditChange((s) => (s ? { ...s, severity: v as Severity } : s))}
                             >
-                              <SelectTrigger size="sm" className="w-28">
+                              <SelectTrigger size="sm" className="w-28" aria-label={uiText("严重等级")}>
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>

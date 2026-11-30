@@ -364,7 +364,13 @@ func (d *DB) ListTaskInterceptsPage(taskID string, page, size int, filter Interc
 	return d.listInterceptsPage(taskID, page, size, filter)
 }
 
+const interceptExactCountCap = 10000
+
 func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptApprovalFilter) ([]InterceptApprovalRow, int, error) {
+	return d.listInterceptsPageWithCap(taskID, page, size, filter, interceptExactCountCap)
+}
+
+func (d *DB) listInterceptsPageWithCap(taskID string, page, size int, filter InterceptApprovalFilter, exactCap int) ([]InterceptApprovalRow, int, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -373,6 +379,9 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 	}
 	if size > 100 {
 		size = 100
+	}
+	if exactCap <= 0 {
+		exactCap = interceptExactCountCap
 	}
 	offset := (page - 1) * size
 	search, err := ValidateInterceptSearch(filter.Search)
@@ -424,18 +433,14 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 	if len(conditions) > 0 {
 		where = " WHERE " + strings.Join(conditions, " AND ")
 	}
-	var total int
-	if err := d.QueryRow("SELECT COUNT(*) "+approvalRowJoins+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
 
 	limitArg := len(args) + 1
 	offsetArg := limitArg + 1
 	dataQ := approvalRowSelect + where +
 		" ORDER BY ip.created_at DESC, ip.id DESC LIMIT $" + fmt.Sprint(limitArg) +
 		" OFFSET $" + fmt.Sprint(offsetArg)
-	args = append(args, size, offset)
-	rows, err := d.Query(dataQ, args...)
+	queryArgs := append(append([]any(nil), args...), size+1, offset)
+	rows, err := d.Query(dataQ, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -448,5 +453,42 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 		}
 		out = append(out, r)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	hasMore := len(out) > size
+	if hasMore {
+		out = out[:size]
+	}
+	if !hasMore && (len(out) > 0 || offset == 0) {
+		return out, offset + len(out), nil
+	}
+
+	var total int
+	boundedCountQ := "SELECT COUNT(*) FROM (SELECT 1 " + approvalRowJoins + where + " LIMIT " + strconv.Itoa(exactCap+1) + ") sub"
+	if err := d.QueryRow(boundedCountQ, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if total <= exactCap {
+		return out, total, nil
+	}
+
+	minTotal := offset + len(out)
+	if hasMore {
+		minTotal++
+	}
+	if exactCap+1 > minTotal {
+		minTotal = exactCap + 1
+	}
+	var est int64
+	err = d.QueryRow(`SELECT COALESCE(NULLIF(pg_stat_get_live_tuples('intercept_pending'::regclass), 0), GREATEST(reltuples::bigint, 0), 0) FROM pg_class WHERE oid = 'intercept_pending'::regclass`).Scan(&est)
+	if err != nil || est < int64(minTotal) {
+		return out, minTotal, nil
+	}
+	const maxInt = int(^uint(0) >> 1)
+	if est > int64(maxInt) {
+		return out, maxInt, nil
+	}
+	return out, int(est), nil
 }

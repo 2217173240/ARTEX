@@ -12,7 +12,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -115,9 +114,10 @@ func NewWithOptions(ctx context.Context, server, url string, headers map[string]
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Timeout: 120 * time.Second, CheckRedirect: httpsecurity.SameOriginRedirect}
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	hc := &http.Client{
+		Timeout:       120 * time.Second,
+		Transport:     newSSRFTransport(url, insecure),
+		CheckRedirect: httpsecurity.SameOriginRedirect,
 	}
 	c := &Client{
 		guard:    newCircuit(options),
@@ -150,9 +150,9 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{CheckRedirect: httpsecurity.SameOriginRedirect} // the SSE stream is intentionally long-lived.
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	hc := &http.Client{
+		Transport:     newSSRFTransport(sseURL, insecure),
+		CheckRedirect: httpsecurity.SameOriginRedirect, // the SSE stream is intentionally long-lived.
 	}
 	streamCtx, cancel := context.WithCancel(context.Background())
 	setupCtx, setupCancel := context.WithTimeout(ctx, 120*time.Second)

@@ -339,7 +339,11 @@ func estimateTokens(req llm.CompletionRequest) int {
 		// cheaply — charge a flat ~120 chars per top-level property instead.
 		n += len(t.Name) + len(t.Description) + len(t.InputSchema)*120
 	}
-	return n * 2 / 7 // ≈ len/3.5
+	tokens := n * 2 / 7 // ≈ len/3.5
+	if req.MaxTokens > 0 {
+		tokens += req.MaxTokens
+	}
+	return tokens
 }
 
 func blocksLen(bs []llm.ContentBlock) int {

@@ -9,7 +9,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// 已存密钥仅复用于相同协议认证方式和完整基础路径。
+// 已存密钥仅复用于相同协议认证方式、完整基础路径与代理路由。
 func sameLLMKeyEndpoint(a, b agent.Config) bool {
 	family := func(f llm.Format) llm.Format {
 		if f == llm.FormatOpenAIResponses {
@@ -20,31 +20,58 @@ func sameLLMKeyEndpoint(a, b agent.Config) bool {
 	if family(a.Format) != family(b.Format) {
 		return false
 	}
-	canonical := func(c agent.Config) string {
-		u, err := url.Parse(llm.ResolveBaseURL(c.Format, c.BaseURL))
-		if err != nil {
-			return ""
-		}
-		u.Scheme = strings.ToLower(u.Scheme)
-		if u.Host == "" || strings.HasSuffix(u.Host, ":") || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" {
-			return ""
-		}
-		host := strings.ToLower(u.Hostname())
-		port := u.Port()
-		if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
-			port = ""
-		}
-		if strings.Contains(host, ":") {
-			host = "[" + host + "]"
-		}
-		if port != "" {
-			host += ":" + port
-		}
-		u.Host = host
-		return u.String()
+	aURL, okA := canonicalEndpointURL(llm.ResolveBaseURL(a.Format, a.BaseURL), false)
+	bURL, okB := canonicalEndpointURL(llm.ResolveBaseURL(b.Format, b.BaseURL), false)
+	if !okA || !okB || aURL != bURL {
+		return false
 	}
-	aURL, bURL := canonical(a), canonical(b)
-	return aURL != "" && aURL == bURL
+	pa, okPA := canonicalProxyEndpoint(a.Proxy)
+	pb, okPB := canonicalProxyEndpoint(b.Proxy)
+	return okPA && okPB && pa == pb
+}
+
+func canonicalProxyEndpoint(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", true
+	}
+	return canonicalEndpointURL(raw, true)
+}
+
+func canonicalEndpointURL(raw string, allowSocks5 bool) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", false
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Host == "" || strings.HasSuffix(u.Host, ":") || u.Opaque != "" {
+		return "", false
+	}
+	switch u.Scheme {
+	case "http", "https":
+	case "socks5":
+		if !allowSocks5 {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") || (u.Scheme == "socks5" && port == "1080") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	u.Host = host
+	return u.String(), true
 }
 
 func resolveLLMKey(target agent.Config, profile, global *agent.Config) (string, error) {
