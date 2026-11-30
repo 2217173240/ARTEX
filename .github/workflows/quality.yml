@@ -187,6 +187,10 @@ jobs:
           NEXT_EXPORT: "1"
           NEXT_PUBLIC_MOCK: "1"
         run: npm run build
+      - name: Audit static export invariants
+        env:
+          NEXT_PUBLIC_MOCK: "1"
+        run: node scripts/audit-static-export.mjs
       - run: npm audit --audit-level=high
       - name: Upload CI-only static mock UI for image checks
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
