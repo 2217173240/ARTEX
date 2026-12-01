@@ -338,3 +338,55 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	workflowCall(t, ctx, workflowTool(t, off, "get_finding_traffic"), map[string]any{"finding_id": f.FindingID}, false)
 	workflowTool(t, off, "update_finding_report")
 }
+
+func TestUpdateFindingReportTaskOwnership(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	pg := s.m.pg
+	ctx := context.Background()
+
+	stored, err := pg.GetFinding(f.FindingID)
+	if err != nil || stored == nil || stored.TaskID == nil {
+		t.Fatalf("get finding failed: %v %+v", err, stored)
+	}
+	ownerTID := *stored.TaskID
+
+	otherTask, err := s.m.CreateTask("other task", "unrelated task", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTID, _ := strconv.ParseInt(otherTask.ID, 10, 64)
+	t.Cleanup(func() { pg.DeleteTask(otherTID) })
+
+	childTask, err := s.m.CreateTaskWithOptions("child task", "inherited task", db.TaskCreateOptions{SourceTaskIDs: []int64{ownerTID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childTID, _ := strconv.ParseInt(childTask.ID, 10, 64)
+	t.Cleanup(func() { pg.DeleteTask(childTID) })
+
+	updateTool := s.toolUpdateFindingReport()
+
+	// Cross-task caller must be denied.
+	otherOut := workflowCall(t, agent.WithRunInfo(ctx, agent.RunInfo{TaskID: otherTID}), updateTool, map[string]any{
+		"finding_id": f.NodeID,
+		"report":     "cross-task overwrite attempt",
+	}, true)
+	if !strings.Contains(otherOut, "其他任务") {
+		t.Fatalf("unexpected cross-task error: %s", otherOut)
+	}
+
+	// Child task inheriting the finding must be denied write access.
+	childOut := workflowCall(t, agent.WithRunInfo(ctx, agent.RunInfo{TaskID: childTID}), updateTool, map[string]any{
+		"finding_id": f.NodeID,
+		"report":     "inherited overwrite attempt",
+	}, true)
+	if !strings.Contains(childOut, "只读") {
+		t.Fatalf("unexpected inherited-finding error: %s", childOut)
+	}
+
+	// Originating task caller must succeed.
+	workflowCall(t, agent.WithRunInfo(ctx, agent.RunInfo{TaskID: ownerTID}), updateTool, map[string]any{
+		"finding_id": f.NodeID,
+		"report":     "owner task report update",
+	}, false)
+}

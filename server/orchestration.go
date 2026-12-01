@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -431,8 +433,8 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 
 // toolUpdateFindingReport writes/overwrites a finding's detailed Markdown report.
 // finding_id is the id report_finding returned ("finding recorded: <id>", the
-// finding node id). The write (SetFindingReportByNodeID) is keyed by node_id and
-// task-agnostic, so this host tool needs no task_id / exploration store.
+// finding node id). Task-scoped callers may only write findings owned by their
+// originating task (inherited findings stay read-only).
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
 		"为已登记的漏洞写入/更新【详细报告】(Markdown 全文,整段覆盖旧内容)。finding_id 传 report_finding 返回的那个 id(\"finding recorded: <id>\" 里的数字)。报告建议包含:漏洞概述、影响与危害、复现步骤、证据/PoC、修复建议。",
@@ -460,6 +462,11 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				if err := s.checkCaseReviewScope(ctx, "update_finding_report", findingCaseRequest{FindingID: json.RawMessage(i64s(fid))}); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
+				if err := s.findingReportWritableByCaller(ctx, fid); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+			} else if callerTask := s.callerTaskID(ctx); callerTask > 0 {
+				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", nodeID)), nil
 			}
 			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
 			if err != nil {
@@ -470,6 +477,44 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			}
 			return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)", nodeID, len(a.Report))), nil
 		})
+}
+
+func (s *Server) callerTaskID(ctx context.Context) int64 {
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		return ri.TaskID
+	}
+	if raw := strings.TrimSpace(intercept.TaskIDFromContext(ctx)); raw != "" {
+		if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 {
+			return id
+		}
+	}
+	return 0
+}
+
+func (s *Server) findingReportWritableByCaller(ctx context.Context, findingID int64) error {
+	callerTaskID := s.callerTaskID(ctx)
+	if callerTaskID <= 0 {
+		return nil
+	}
+	task := s.m.ResolveTask(strconv.FormatInt(callerTaskID, 10))
+	if task == nil {
+		return errors.New("当前任务不可用")
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		return fmt.Errorf("%w：finding_id=%d", db.ErrFindingNotFound, findingID)
+	}
+	_, inherited, allowed := findingProvenanceInTask(task, f.TaskID)
+	if !allowed {
+		return errors.New("当前任务不可修改其他任务的漏洞报告")
+	}
+	if inherited {
+		return errors.New("继承漏洞的报告只读，请到来源任务修改")
+	}
+	return nil
 }
 
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they

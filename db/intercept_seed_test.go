@@ -44,3 +44,48 @@ func TestDeleteEndpointPathPattern(t *testing.T) {
 		}
 	}
 }
+
+func TestBuiltInDestructivePatterns(t *testing.T) {
+	rmRe := regexp.MustCompile(recursiveForceDeletePattern)
+	rmHit := []string{
+		`{"command":"rm -rf /tmp/x"}`,
+		`{"command":"/bin/rm -rf /tmp/x"}`,
+		`{"command":"rm -r -f /tmp/x"}`,
+		`{"command":"rm --force --recursive /tmp/x"}`,
+		`{"command":"rm --recursive /tmp/x"}`,
+		`{"command":"rm --no-preserve-root /"}`,
+	}
+	for _, s := range rmHit {
+		if !rmRe.MatchString(s) {
+			t.Errorf("recursiveForceDeletePattern 应命中: %s", s)
+		}
+	}
+	for _, s := range []string{`{"command":"rm /tmp/one.txt"}`, `{"command":"cat README.md"}`} {
+		if rmRe.MatchString(s) {
+			t.Errorf("recursiveForceDeletePattern 误拦: %s", s)
+		}
+	}
+
+	sysRe := regexp.MustCompile(destructiveSystemCommandsPattern)
+	sysHit := []string{
+		`{"command":"rm -rf /"}`,
+		`{"command":"/bin/rm -fr /"}`,
+		`{"command":"rm -r -f /"}`,
+		`{"command":"mkfs.ext4 /dev/sda1"}`,
+		`{"command":"wipefs -a /dev/nvme0n1"}`,
+		`{"command":"dd bs=4M if=/dev/zero of=/dev/sda"}`,
+		`{"command":":(){ :|:& };:"}`,
+		`{"command":"poweroff"}`,
+		`{"command":"cat /dev/zero >/dev/nvme0n1"}`,
+	}
+	for _, s := range sysHit {
+		if !sysRe.MatchString(s) {
+			t.Errorf("destructiveSystemCommandsPattern 应命中: %s", s)
+		}
+	}
+	for _, s := range []string{`{"command":"echo default_shutdown_hook"}`, `{"command":"curl https://example.com"}`} {
+		if sysRe.MatchString(s) {
+			t.Errorf("destructiveSystemCommandsPattern 误拦: %s", s)
+		}
+	}
+}

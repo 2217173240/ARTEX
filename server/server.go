@@ -1643,6 +1643,14 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg.APIKey = key
+	endpointURL := llm.ResolveBaseURL(cfg.Format, cfg.BaseURL)
+	transport, err := safeLLMTestTransport(endpointURL, cfg.Proxy)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	defer transport.CloseIdleConnections()
+	cfg.HTTPTransport = transport
 	// 重试参数【不】带进连接测试:测试有 30s 硬超时,把配置的重试次数/长间隔叠上去
 	// 只会让一个本来能用的端点测成"超时失败"。测试看的是"这个端点通不通",重试节奏
 	// 是跑起来之后的事。

@@ -80,46 +80,75 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
-// Both rules and the fallback judge receive the complete tool input.
+// Both rules and the fallback judge receive the complete tool input. For
+// ExecuteExtraTool, rules are evaluated on both the inner dispatched tool and
+// the wrapper, keeping the stricter decision.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
-	enabled, err := g.interceptor.IsToolEnabled(ev.ToolName)
+	innerTool, innerInput, wrapped := intercept.UnwrapExtraTool(ev.ToolName, ev.Input)
+	wrapperEnabled, err := g.interceptor.IsToolEnabled(ev.ToolName)
 	if err != nil {
 		log.Printf("[guard] intercept configuration read failed for tool %q: %v", ev.ToolName, err)
 		return g.block(ev.ToolName, systemBlockMessage("拦截配置读取失败，平台阻止执行"), "")
 	}
-	if !enabled {
+	innerEnabled := false
+	if wrapped {
+		innerEnabled, err = g.interceptor.IsToolEnabled(innerTool)
+		if err != nil {
+			log.Printf("[guard] intercept configuration read failed for tool %q: %v", innerTool, err)
+			return g.block(ev.ToolName, systemBlockMessage("拦截配置读取失败，平台阻止执行"), "")
+		}
+	}
+	checkInner := wrapped && (wrapperEnabled || innerEnabled)
+	if !wrapperEnabled && !checkInner {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	dec, matched, err := g.interceptor.Match(ev.ToolName, ev.Input)
-	if err != nil {
-		log.Printf("[guard] intercept rule read failed for tool %q: %v", ev.ToolName, err)
-		return g.block(ev.ToolName, systemBlockMessage("拦截规则读取失败，平台阻止执行"), "")
+	var d ruleDecision
+	if checkInner {
+		dec, matched, err := g.interceptor.Match(innerTool, innerInput)
+		if err != nil {
+			log.Printf("[guard] intercept rule read failed for tool %q: %v", innerTool, err)
+			return g.block(ev.ToolName, systemBlockMessage("拦截规则读取失败，平台阻止执行"), "")
+		}
+		d.consider(dec, innerTool, innerInput, matched)
 	}
-	if !matched {
+	if wrapperEnabled {
+		dec, matched, err := g.interceptor.Match(ev.ToolName, ev.Input)
+		if err != nil {
+			log.Printf("[guard] intercept rule read failed for tool %q: %v", ev.ToolName, err)
+			return g.block(ev.ToolName, systemBlockMessage("拦截规则读取失败，平台阻止执行"), "")
+		}
+		d.consider(dec, ev.ToolName, ev.Input, matched)
+	}
+	if !d.ok {
 		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 		// or unwired, keep current behavior and allow.
-		d, judged, err := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		judgeTool, judgeInput := ev.ToolName, ev.Input
+		if checkInner {
+			judgeTool, judgeInput = innerTool, innerInput
+		}
+		dec, judged, err := g.interceptor.Judge(ctx, judgeTool, judgeInput)
 		if err != nil {
-			log.Printf("[guard] judge configuration read failed for tool %q: %v", ev.ToolName, err)
+			log.Printf("[guard] judge configuration read failed for tool %q: %v", judgeTool, err)
 			return g.block(ev.ToolName, systemBlockMessage("模型审批配置读取失败，平台阻止执行"), "")
 		}
 		if !judged {
 			return hook.Result{}
 		}
-		dec = d
+		d.consider(dec, judgeTool, judgeInput, true)
 	}
+	dec := d.dec
 	switch dec.Action {
 	case "deny":
 		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
 		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "allowed")
 		return hook.Result{}
 	case "ask":
 		// If the worker context is already cancelled (task stopped / killed), block
@@ -129,12 +158,41 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
 		}
 		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
+		if !g.interceptor.HandleAsk(ctx, convID, dec, d.tool, d.input) {
 			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
 		}
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+func actionRank(action string) int {
+	switch action {
+	case "deny":
+		return 3
+	case "ask":
+		return 2
+	case "allow":
+		return 1
+	}
+	return 0
+}
+
+type ruleDecision struct {
+	dec   intercept.Decision
+	tool  string
+	input []byte
+	ok    bool
+}
+
+// consider keeps the stricter decision; on a tie the first one stands.
+func (d *ruleDecision) consider(dec intercept.Decision, tool string, input []byte, ok bool) {
+	if !ok {
+		return
+	}
+	if !d.ok || actionRank(dec.Action) > actionRank(d.dec.Action) {
+		d.dec, d.tool, d.input, d.ok = dec, tool, input, true
+	}
 }
 
 // systemBlockMessage frames an intercept block as an ARTEX platform-governance
@@ -153,6 +211,10 @@ func systemBlockMessage(reason string) string {
 	return "【ARTEX 平台管控·非目标防御】此调用被平台拦截。" +
 		"原因：" + reason + "。此操作被禁止。"
 }
+
+// BlockMessage formats a platform-governance refusal for non-hook callers such
+// as custom-tool test execution.
+func BlockMessage(reason string) string { return systemBlockMessage(reason) }
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 

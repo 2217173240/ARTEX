@@ -30,8 +30,18 @@ update_docker(){
   else
     mkdir -m 700 auth
   fi
-  command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 \
-    || die "未检测到 docker / docker compose，请先用 ./install.sh 安装部署"
+  if command -v docker >/dev/null 2>&1; then
+    if docker compose version >/dev/null 2>&1; then
+      COMPOSE_CMD="docker compose"
+    elif command -v docker-compose >/dev/null 2>&1; then
+      COMPOSE_CMD="docker-compose"
+    else
+      COMPOSE_CMD=""
+    fi
+  else
+    COMPOSE_CMD=""
+  fi
+  [ -n "$COMPOSE_CMD" ] || die "未检测到 docker / docker compose，请先用 ./install.sh 安装部署"
   [ -f .env ] || die "未找到 .env，请先运行 ./install.sh 完成首次部署"
 
   # 可选：升级到指定版本 tag（不填则沿用 .env 中的 ARTEX_TAG，缺省为 latest）
@@ -47,11 +57,11 @@ update_docker(){
   # 且大版本变动还会有兼容风险）。artex 声明了 depends_on postgres，所以带服务名
   # up 时若 pg 没起会自动拉起，已在跑的则原样保留、不重建。
   info "拉取新镜像（仅 artex）…"
-  docker compose pull artex
+  $COMPOSE_CMD pull artex
   info "重建并启动（artex 重启时自动迁移 schema）…"
-  docker compose up -d artex
+  $COMPOSE_CMD up -d artex
   ok "更新完成 → http://localhost:8787"
-  info "查看日志：docker compose logs -f artex"
+  info "查看日志：$COMPOSE_CMD logs -f artex"
   info "清理旧镜像（可选）：docker image prune -f"
 }
 
@@ -64,6 +74,7 @@ update_local(){
   if command -v npm >/dev/null 2>&1; then
     info "重建前端静态产物…"
     ( cd web && npm ci && npm run build:static )
+    mkdir -p server/webui
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
     info "重新编译内嵌单二进制…"
     CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex

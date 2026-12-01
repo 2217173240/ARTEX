@@ -1,7 +1,10 @@
 import os
 import pathlib
+import re
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 import importlib.util
 
@@ -178,6 +181,57 @@ class TestStructuralLessonsParity(unittest.TestCase):
             subprocess.run(["bash", "-n", str(script)], check=True)
             out = subprocess.run(["bash", str(script), "--help"], check=True, text=True, capture_output=True)
             self.assertIn("Usage:", out.stdout)
+
+    def test_start_sh_sigterm_interrupts_crash_backoff(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        sh_script = root / "start.sh"
+        subprocess.run(["sh", "-n", str(sh_script)], check=True)
+        parent = os.environ.get("ARTEX_CI_TEST_TMP") or os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+        with tempfile.TemporaryDirectory(dir=parent) as tmp_dir:
+            tmp_path = pathlib.Path(tmp_dir)
+            copied_sh = tmp_path / "start.sh"
+            copied_sh.write_text(sh_script.read_text(encoding="utf-8"), encoding="utf-8")
+            copied_sh.chmod(0o755)
+            dummy_bin = tmp_path / "artex"
+            dummy_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            dummy_bin.chmod(0o755)
+            proc = subprocess.Popen(
+                ["sh", str(copied_sh)],
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                time.sleep(0.35)
+                t0 = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=1.5)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(rc, 0, f"start.sh exited with {rc}")
+                self.assertLess(elapsed, 1.5, f"SIGTERM took too long during backoff sleep: {elapsed:.2f}s")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_skills_supply_chain_and_ops_scripts(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        pw_skill = (root / "skills/playwright-cli/SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("@playwright/cli@latest", pw_skill)
+        self.assertRegex(pw_skill, r"@playwright/cli@\d+\.\d+\.\d+")
+
+        api_recon = (root / "skills/api-recon/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("npm ci --ignore-scripts", api_recon)
+
+        for rel in ("install.sh", "update.sh"):
+            text = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("mkdir -p server/webui", text, f"{rel} must create server/webui before copying dist")
+            self.assertIn("docker-compose", text, f"{rel} must preserve docker-compose fallback")
+        reset_text = (root / "reset-password.sh").read_text(encoding="utf-8")
+        self.assertIn("docker-compose", reset_text)
+        subprocess.run(["bash", "-n", str(root / "install.sh")], check=True)
+        subprocess.run(["bash", "-n", str(root / "update.sh")], check=True)
+        subprocess.run(["bash", "-n", str(root / "reset-password.sh")], check=True)
 
 
 if __name__ == "__main__":

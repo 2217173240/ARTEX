@@ -158,3 +158,61 @@ func (r *guardConfigFailureRows) Next(dest []driver.Value) error {
 	r.value = ""
 	return nil
 }
+
+func TestExecuteExtraToolDenyAndStricterDecision(t *testing.T) {
+	t.Parallel()
+
+	t.Run("inner_deny_applies_when_wrapper_not_explicitly_enabled", func(t *testing.T) {
+		ic := intercept.New(nil)
+		ic.SetTestConfig([]db.InterceptRule{{
+			ID: 1, Name: "deny inner", Enabled: true, Priority: 50,
+			MatchTarget: "tool_name", MatchType: "regex", Action: "deny",
+			Pattern: `^(?:probe_deferred|mcp__scan__run)$`, Message: "inner forbidden",
+		}}, []string{"probe_deferred", "mcp__scan__run"})
+		g := NewWithInterceptor(ic)
+		for _, name := range []string{"probe_deferred", "mcp__scan__run"} {
+			in := json.RawMessage(`{"tool_name":"` + name + `","params":{"target":"203.0.113.7"}}`)
+			blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "ExecuteExtraTool", in)
+			if !blocked || !strings.Contains(msg, "inner forbidden") {
+				t.Errorf("%s: blocked=%v msg=%q, want inner deny", name, blocked, msg)
+			}
+		}
+	})
+
+	t.Run("stricter_decision_wins", func(t *testing.T) {
+		wrapperAllow := db.InterceptRule{
+			ID: 1, Name: "allow wrapper", Enabled: true, Priority: 500,
+			MatchTarget: "tool_name", MatchType: "regex", Action: "allow", Pattern: `^ExecuteExtraTool$`,
+		}
+		wrapperDeny := db.InterceptRule{
+			ID: 2, Name: "deny wrapper", Enabled: true, Priority: 500,
+			MatchTarget: "tool_name", MatchType: "regex", Action: "deny", Pattern: `^ExecuteExtraTool$`, Message: "wrapper forbidden",
+		}
+		inner := func(id int64, action, message string) db.InterceptRule {
+			return db.InterceptRule{
+				ID: id, Name: action + " inner", Enabled: true, Priority: 10,
+				MatchTarget: "tool_name", MatchType: "regex", Action: action, Pattern: `^probe_deferred$`, Message: message,
+			}
+		}
+		call := json.RawMessage(`{"tool_name":"probe_deferred","params":{}}`)
+		tests := []struct {
+			name      string
+			rules     []db.InterceptRule
+			wantBlock bool
+			wantMsg   string
+		}{
+			{"inner deny beats wrapper allow", []db.InterceptRule{wrapperAllow, inner(3, "deny", "inner forbidden")}, true, "inner forbidden"},
+			{"inner allow cannot relax wrapper deny", []db.InterceptRule{wrapperDeny, inner(4, "allow", "")}, true, "wrapper forbidden"},
+			{"wrapper deny outranks inner ask", []db.InterceptRule{wrapperDeny, inner(5, "ask", "approve inner")}, true, "wrapper forbidden"},
+			{"inner allow alone passes", []db.InterceptRule{inner(6, "allow", "")}, false, ""},
+		}
+		for _, tt := range tests {
+			ic := intercept.New(nil)
+			ic.SetTestConfig(tt.rules, []string{"ExecuteExtraTool", "probe_deferred"})
+			blocked, msg, _ := NewWithInterceptor(ic).Hooks().PreToolUse(context.Background(), "ExecuteExtraTool", call)
+			if blocked != tt.wantBlock || (tt.wantMsg != "" && !strings.Contains(msg, tt.wantMsg)) {
+				t.Errorf("%s: blocked=%v msg=%q, want blocked=%v msg=%q", tt.name, blocked, msg, tt.wantBlock, tt.wantMsg)
+			}
+		}
+	})
+}

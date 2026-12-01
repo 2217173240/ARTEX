@@ -19,14 +19,17 @@ import (
 // implementation otherwise. Resolution runs once:
 //
 //  1. an `rg` already on PATH is used as-is;
-//  2. otherwise a best-effort `npm install -g @vscode/ripgrep` runs (npm is
-//     assumed present) and the installed binary is located;
-//  3. on any failure — no npm, install error, binary not found — the pure-Go
-//     grep is used, so search always works.
+//  2. only when NORMA_RIPGREP_INSTALL=1 is set (and NORMA_RIPGREP_NO_INSTALL is
+//     unset), a best-effort pinned install runs via npm;
+//  3. on any failure or when auto-install is not opted into, the pure-Go grep
+//     is used, so search always works without unexpected network installs.
 //
 // Env controls:
 //   - NORMA_DISABLE_RIPGREP=1     force the pure-Go implementation (also used by tests)
-//   - NORMA_RIPGREP_NO_INSTALL=1  use an existing rg but never auto-install
+//   - NORMA_RIPGREP_NO_INSTALL=1  never run npm auto-install even if NORMA_RIPGREP_INSTALL=1
+//   - NORMA_RIPGREP_INSTALL=1     opt in to installing pinned ripgrepNpmPkg via npm when rg is absent
+
+const ripgrepNpmPkg = "@vscode/ripgrep@1.15.9"
 
 var (
 	rgOnce     sync.Once
@@ -53,7 +56,7 @@ func resolveRipgrep() string {
 	if p, err := exec.LookPath("rg"); err == nil {
 		return p
 	}
-	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" {
+	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" || os.Getenv("NORMA_RIPGREP_INSTALL") != "1" {
 		return ""
 	}
 	return installRipgrepViaNpm()
@@ -63,7 +66,7 @@ func installRipgrepViaNpm() string {
 	if _, err := exec.LookPath("npm"); err != nil {
 		return "" // no npm → Go fallback
 	}
-	cmd := exec.Command("npm", "install", "-g", "@vscode/ripgrep")
+	cmd := exec.Command("npm", "install", "-g", "--no-audit", "--no-fund", ripgrepNpmPkg)
 	if err := cmd.Run(); err != nil {
 		return ""
 	}

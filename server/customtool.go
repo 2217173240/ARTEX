@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/httpsecurity"
 	"github.com/Autumn-27/artex/internal/processenv"
 	"github.com/Autumn-27/artex/traffic"
@@ -137,6 +139,7 @@ func (s *Server) pgDeleteCustomTool(w http.ResponseWriter, r *http.Request) {
 // real tool call — it runs arbitrary command/script/http on the server, which the
 // custom-tool feature already allows, so no new capability is granted.
 type testToolReq struct {
+	Key    string          `json:"key"`
 	Kind   string          `json:"kind"` // command | script | http
 	Exec   json.RawMessage `json:"exec"`
 	Params map[string]any  `json:"params"`
@@ -162,6 +165,12 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
+	if field, text := testToolRendered(req.Kind, req.Exec, params); field != "" {
+		if msg, blocked := s.gateTestTool(ctx, req.Key, field, text); blocked {
+			writeJSON(w, 200, map[string]any{"output": msg, "is_error": true})
+			return
+		}
+	}
 	var res actool.Result
 	switch req.Kind {
 	case "command":
@@ -178,6 +187,55 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"output": res.Flatten(), "is_error": res.IsError})
+}
+
+func testToolRendered(kind string, execRaw json.RawMessage, params map[string]any) (field, text string) {
+	switch kind {
+	case "command":
+		var spec commandExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "command", renderCommandTemplate(spec.Command, params, shellQuoteArgv, shellQuote)
+	case "script":
+		var spec scriptExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "code", spec.Code
+	case "http":
+		var spec httpExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "url", renderTemplate(spec.URL, params, identity)
+	}
+	return "", ""
+}
+
+func (s *Server) gateTestTool(ctx context.Context, toolName, field, text string) (string, bool) {
+	if s.m == nil || s.m.interceptor == nil {
+		return "", false
+	}
+	if strings.TrimSpace(toolName) == "" {
+		toolName = "test"
+	}
+	input, _ := json.Marshal(map[string]string{field: text})
+	ic := s.m.interceptor
+	ctx = intercept.WithCall(ctx, toolName, input)
+	dec, matched, err := ic.Match(toolName, input)
+	if err != nil {
+		return guard.BlockMessage("拦截规则读取失败，平台阻止执行"), true
+	}
+	if !matched {
+		return "", false
+	}
+	switch dec.Action {
+	case "deny":
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "denied")
+		return guard.BlockMessage(dec.Message), true
+	case "ask":
+		if !ic.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input) {
+			return guard.BlockMessage("人工审批未通过（用户拒绝或审批超时）"), true
+		}
+	case "allow":
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "allowed")
+	}
+	return "", false
 }
 
 // ---------- Python 解释器(检测 + 入库 + 覆盖) ----------
@@ -336,7 +394,7 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 	if strings.TrimSpace(spec.Command) == "" {
 		return actool.Errorf("command 为空"), nil
 	}
-	cmd := renderTemplate(spec.Command, params, shellQuote)
+	cmd := renderCommandTemplate(spec.Command, params, shellQuoteArgv, shellQuote)
 	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
 	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
@@ -511,9 +569,20 @@ func identity(s string) string { return s }
 // shellQuote single-quotes a value for safe shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// renderTemplate replaces each {name} in the original template. The inserted
-// text is not scanned again, so a value that contains {other} stays literal.
-func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
+// shellQuoteArgv turns an argument array into shell words, quoting each item separately.
+func shellQuoteArgv(v any) string {
+	items, ok := v.([]any)
+	if !ok {
+		return shellQuote(valToStr(v))
+	}
+	parts := make([]string, 0, len(items))
+	for _, item := range items {
+		parts = append(parts, shellQuote(valToStr(item)))
+	}
+	return strings.Join(parts, " ")
+}
+
+func renderTemplateValues(tmpl string, params map[string]any, quote func(string, any) string) string {
 	var b strings.Builder
 	b.Grow(len(tmpl))
 	for i := 0; i < len(tmpl); {
@@ -532,7 +601,7 @@ func renderTemplate(tmpl string, params map[string]any, quote func(string) strin
 		end += start + 1
 		name := tmpl[start+1 : end]
 		if v, ok := params[name]; ok {
-			b.WriteString(quote(valToStr(v)))
+			b.WriteString(quote(name, v))
 			i = end + 1
 			continue
 		}
@@ -540,6 +609,22 @@ func renderTemplate(tmpl string, params map[string]any, quote func(string) strin
 		i = start + 1
 	}
 	return b.String()
+}
+
+// renderTemplate replaces each {name} in the original template. The inserted
+// text is not scanned again, so a value that contains {other} stays literal.
+func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
+	return renderTemplateValues(tmpl, params, func(_ string, v any) string { return quote(valToStr(v)) })
+}
+
+// renderCommandTemplate gives the reserved {argv} array one shell word per item.
+func renderCommandTemplate(tmpl string, params map[string]any, quoteArgv func(any) string, quoteOther func(string) string) string {
+	return renderTemplateValues(tmpl, params, func(name string, v any) string {
+		if name == "argv" {
+			return quoteArgv(v)
+		}
+		return quoteOther(valToStr(v))
+	})
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

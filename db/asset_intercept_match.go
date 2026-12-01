@@ -3,8 +3,11 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 // 资产拦截规则的匹配/执行层。asset_intercept.go 只负责规则存储，这里负责把
@@ -65,7 +68,42 @@ func normalizeDomainForMatch(raw string) string {
 	s = stripHostPort(s)
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = strings.TrimRight(s, ".")
+	if s == "" {
+		return ""
+	}
+	if ascii, err := idna.Lookup.ToASCII(s); err == nil && ascii != "" {
+		s = strings.ToLower(strings.TrimRight(ascii, "."))
+	}
 	return s
+}
+
+func normalizeDomainPattern(raw string) string {
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if p == "" {
+		return ""
+	}
+	if ascii, err := idna.Lookup.ToASCII(p); err == nil && ascii != "" {
+		return strings.ToLower(strings.TrimRight(ascii, "."))
+	}
+	return p
+}
+
+// CanonicalInterceptIP returns the canonical lowercase textual representation
+// of raw (unmapping IPv4-mapped IPv6 addresses and stripping ports/zones), or ""
+// if raw cannot be parsed as an IP address.
+func CanonicalInterceptIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap().WithZone("").String()
+	}
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap().WithZone("").String()
+	}
+	return ""
 }
 
 // matchOne 判断单条启用规则是否命中给定的域名/IP/URL 候选串，返回命中的具体值。
@@ -76,7 +114,7 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
-		lp := strings.TrimRight(strings.ToLower(p), ".")
+		lp := normalizeDomainPattern(p)
 		if lp == "" {
 			return "", false
 		}
@@ -86,8 +124,15 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "exact_ip":
+		cp := CanonicalInterceptIP(p)
 		for _, ip := range ips {
-			if strings.TrimSpace(ip) == p {
+			if cp != "" {
+				if CanonicalInterceptIP(ip) == cp {
+					return ip, true
+				}
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(ip), p) {
 				return ip, true
 			}
 		}
@@ -98,7 +143,7 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_domain":
-		lp := strings.TrimRight(strings.ToLower(p), ".")
+		lp := normalizeDomainPattern(p)
 		if lp == "" {
 			return "", false
 		}
@@ -117,8 +162,9 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_ip":
+		lp := strings.ToLower(p)
 		for _, ip := range ips {
-			if ip != "" && strings.Contains(ip, p) {
+			if ip != "" && strings.Contains(strings.ToLower(ip), lp) {
 				return ip, true
 			}
 		}

@@ -7,12 +7,16 @@
 package enrich
 
 import (
+	"bufio"
 	"crypto/tls"
 	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -110,6 +114,82 @@ func buildClient(proxy func() string) *http.Client {
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
 // FQDN. No-op for an empty engine.
+func resolveDNSResolvers(raw, resolvConfPath string) (resolvers []string, disabled bool) {
+	v := strings.TrimSpace(raw)
+	switch strings.ToLower(v) {
+	case "off", "none", "disabled":
+		return nil, true
+	case "", "auto":
+		return readResolvConf(resolvConfPath), false
+	}
+	seen := map[string]struct{}{}
+	for _, part := range strings.Split(v, ",") {
+		entry := normalizeResolverAddr(part)
+		if entry == "" {
+			continue
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		resolvers = append(resolvers, entry)
+	}
+	return resolvers, false
+}
+
+func readResolvConf(path string) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var out []string
+	seen := map[string]struct{}{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		entry := normalizeResolverAddr(fields[1])
+		if entry == "" {
+			continue
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func normalizeResolverAddr(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")); err == nil {
+		return net.JoinHostPort(addr.Unmap().WithZone("").String(), "53")
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return net.JoinHostPort(ap.Addr().Unmap().WithZone("").String(), strconv.Itoa(int(ap.Port())))
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+		return ""
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return ""
+	}
+	return net.JoinHostPort(strings.TrimSpace(host), strconv.Itoa(p))
+}
+
 func (e *Engine) ResolveDomain(id int64, host string) { e.enqueue(job{jobDNS, id, host}) }
 
 // ProbeSite enqueues an HTTP probe for a web-asset (site). rawURL is the site URL.
@@ -122,17 +202,24 @@ func (e *Engine) ensureStarted() bool {
 		return false
 	}
 	e.startOnce.Do(func() {
-		resolv, err := dnsx.New(dnsx.Options{
-			BaseResolvers: dnsx.DefaultResolvers,
-			MaxRetries:    3,
-			QuestionTypes: []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME},
-			Timeout:       4 * time.Second,
-		})
-		if err != nil {
-			log.Printf("[enrich] dnsx 初始化失败，DNS 解析停用：%v", err)
-			resolv = nil
+		resolvers, explicitOff := resolveDNSResolvers(os.Getenv("ARTEX_DNS_RESOLVERS"), "/etc/resolv.conf")
+		if explicitOff {
+			log.Printf("[enrich] ARTEX_DNS_RESOLVERS 已显式关闭，DNS 解析停用")
+		} else if len(resolvers) == 0 {
+			log.Printf("[enrich] 未解析到可用 DNS 解析器（ARTEX_DNS_RESOLVERS / /etc/resolv.conf），DNS 解析停用")
+		} else {
+			resolv, err := dnsx.New(dnsx.Options{
+				BaseResolvers: resolvers,
+				MaxRetries:    3,
+				QuestionTypes: []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME},
+				Timeout:       4 * time.Second,
+			})
+			if err != nil {
+				log.Printf("[enrich] dnsx 初始化失败，DNS 解析停用：%v", err)
+				resolv = nil
+			}
+			e.resolv = resolv
 		}
-		e.resolv = resolv
 		e.started = true
 		for i := 0; i < e.workers; i++ {
 			e.wg.Add(1)

@@ -321,6 +321,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -384,6 +387,13 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	return nil
 }
 
+const (
+	legacyRecursiveForceDeletePattern      = `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
+	recursiveForceDeletePattern            = `(?i)(?:^|[\s;|&("'])(?:/[^\s"']*/)?rm\b.{0,120}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|(?:-[a-z]*r\b|--recursive\b).{0,80}(?:-[a-z]*f\b|--force\b)|(?:-[a-z]*f\b|--force\b).{0,80}(?:-[a-z]*r\b|--recursive\b)|--recursive\b|--no-preserve-root)`
+	legacyDestructiveSystemCommandsPattern = `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`
+	destructiveSystemCommandsPattern       = `(?i)(?:(?:/[^\s"']*/)?rm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|(?:-[a-z]*r|--recursive).{0,40}(?:-[a-z]*f|--force)|(?:-[a-z]*f|--force).{0,40}(?:-[a-z]*r|--recursive))\s+/|\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs|blkdiscard)\b|\bdd\b.{0,40}\bif=|:\(\)\s*\{|\b(?:shutdown|reboot|halt|poweroff)\b|>\s*/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk))`
+)
+
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
 // delete, re-order) are never overwritten on subsequent restarts.
@@ -406,7 +416,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] 递归强制删除 rm -rf",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
+			pattern:  recursiveForceDeletePattern,
 			action:   "deny",
 			message:  "禁止执行递归强制删除（rm -rf / rm --recursive），可能永久损坏系统或靶机环境",
 			priority: 100,
@@ -596,7 +606,7 @@ func (d *DB) seedDefaultInterceptRulesV2() error {
 	}{
 		{
 			name:     "[内置] 破坏性系统命令",
-			pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
+			pattern:  destructiveSystemCommandsPattern,
 			action:   "deny",
 			message:  "破坏性命令被拒绝（rm -rf / / mkfs / dd / fork bomb / 关机重启 / 覆写磁盘设备）",
 			enabled:  true,
@@ -656,4 +666,30 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// seedDefaultInterceptRulesV4 upgrades untouched built-in destructive command
+// rules to catch flag-splitting, absolute rm paths, nvme/vd devices, and fork
+// bombs inside JSON without overwriting operator-customized patterns.
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	upgrades := []struct {
+		name       string
+		oldPattern string
+		newPattern string
+	}{
+		{"[内置] 递归强制删除 rm -rf", legacyRecursiveForceDeletePattern, recursiveForceDeletePattern},
+		{"[内置] 破坏性系统命令", legacyDestructiveSystemCommandsPattern, destructiveSystemCommandsPattern},
+	}
+	for _, u := range upgrades {
+		if _, err := d.Exec(
+			`UPDATE intercept_rules SET pattern = $1 WHERE name = $2 AND pattern = $3`,
+			u.newPattern, u.name, u.oldPattern,
+		); err != nil {
+			return err
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }
