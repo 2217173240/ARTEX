@@ -82,6 +82,10 @@ type Config struct {
 	// Retry 是该配置解析后的重试参数(profile 覆盖 → 全局策略 → 内置默认,由
 	// server 侧解析)。三层的含义见 RetryConfig;零值 = 完全沿用内置默认。
 	Retry RetryConfig
+	// HTTPTransport optionally overrides the cloned http.DefaultTransport used
+	// by quotaAwareHTTPClient (for instance when a test endpoint injects SSRF
+	// dial controls). Never persisted or serialized.
+	HTTPTransport *http.Transport `json:"-"`
 }
 
 // RetryConfig 是随一个 LLM 配置走的重试参数。每层的「次数」统一语义:
@@ -276,7 +280,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 // limiter, so callers must serialize construction against configuration changes.
 // A nil limiter gives this provider an independent history.
 func (c Config) NewProviderWithRequestLimiter(limiter *RequestLimiter) (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	client, err := quotaAwareHTTPClientWithTransport(c.Proxy, c.SessionHeaderKey, c.HTTPTransport)
 	if err != nil {
 		return nil, err
 	}
@@ -442,24 +446,33 @@ func requestBodySnapshot(req *http.Request) string {
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	proxy = strings.TrimSpace(proxy)
-	if proxy == "" {
-		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
+	return quotaAwareHTTPClientWithTransport(proxy, sessionHeaderKey, nil)
+}
+
+func quotaAwareHTTPClientWithTransport(proxy, sessionHeaderKey string, customTransport *http.Transport) (*http.Client, error) {
+	var transport *http.Transport
+	if customTransport != nil {
+		transport = customTransport
 	} else {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			// Parse errors may include userinfo or query values from the URL.
-			return nil, errors.New("llm: invalid proxy URL (use a valid http://, https:// or socks5:// URL)")
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+		proxy = strings.TrimSpace(proxy)
+		if proxy == "" {
+			transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
+		} else {
+			proxyURL, err := url.Parse(proxy)
+			if err != nil {
+				// Parse errors may include userinfo or query values from the URL.
+				return nil, errors.New("llm: invalid proxy URL (use a valid http://, https:// or socks5:// URL)")
+			}
+			switch proxyURL.Scheme {
+			case "http", "https", "socks5":
+			case "":
+				return nil, errors.New("llm: proxy URL missing scheme (use http://, https:// or socks5://)")
+			default:
+				return nil, errors.New("llm: unsupported proxy scheme (use http, https or socks5)")
+			}
+			transport.Proxy = http.ProxyURL(proxyURL)
 		}
-		switch proxyURL.Scheme {
-		case "http", "https", "socks5":
-		case "":
-			return nil, errors.New("llm: proxy URL missing scheme (use http://, https:// or socks5://)")
-		default:
-			return nil, errors.New("llm: unsupported proxy scheme (use http, https or socks5)")
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 	return &http.Client{
 		Transport:     quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)},

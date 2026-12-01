@@ -33,6 +33,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/lqqyt2423/go-mitmproxy/cert"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	_ "modernc.org/sqlite"
 )
@@ -197,6 +198,9 @@ type blobStamp struct {
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
+	if err := checkCATree(dir); err != nil {
+		return nil, fmt.Errorf("check the MITM CA directory: %w", err)
+	}
 	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -224,14 +228,28 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, err
 	}
 
+	if err := checkCATree(dir); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("check the MITM CA directory: %w", err)
+	}
+	ca, err := loadCA(dir)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load the MITM CA: %w", err)
+	}
+
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
 		SslInsecure: true,
-		CaRootPath:  filepath.Join(dir, "_ca"),
+		NewCaFunc:   func() (cert.CA, error) { return ca, nil },
 	})
 	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := restrictCAKey(dir); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("restrict the MITM CA key: %w", err)
 	}
 	// Upstream selection. By default (no global egress proxy set) targets are
 	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
@@ -474,6 +492,33 @@ func (s *sink) ClientDisconnected(client *mproxy.ClientConn) {
 	s.t.connsMu.Lock()
 	delete(s.t.conns, client.Conn)
 	s.t.connsMu.Unlock()
+}
+
+// Requestheaders forces plain-HTTP requests bound for a different host:port
+// onto go-mitmproxy's separate HTTP client so keep-alive proxy connections
+// cannot send one host's Cookie/Authorization headers over another host's socket.
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f.Request == nil || f.Request.URL == nil || f.ConnContext == nil || f.ConnContext.ClientConn == nil {
+		return
+	}
+	if f.Request.Method == http.MethodConnect {
+		return
+	}
+	if otherUpstream(f) {
+		f.UseSeparateClient = true
+	}
+}
+
+func otherUpstream(f *mproxy.Flow) bool {
+	cc := f.ConnContext
+	if cc.ServerConn == nil || cc.ClientConn.Tls || !strings.EqualFold(f.Request.URL.Scheme, "http") {
+		return false
+	}
+	port := f.Request.URL.Port()
+	if port == "" {
+		port = "80"
+	}
+	return !strings.EqualFold(net.JoinHostPort(f.Request.URL.Hostname(), port), cc.ServerConn.Address)
 }
 
 func (s *sink) Response(f *mproxy.Flow) {

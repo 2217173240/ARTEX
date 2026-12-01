@@ -320,3 +320,17 @@ Apache-2.0 (`52e2373e0ab621b7ca99ef3e26bec7eb2e70897c`).
 - Existing fail-closed invalid-proxy error handling (`newFetchClient`) and
   absence of direct no-proxy fallback are retained. `tool/webfetch_test.go`
   covers `ProxyFunc` dynamic proxy switching and `socks5h://` mapping.
+
+## Opt-in pinned ripgrep auto-install (2026-12-02)
+
+Adapted from klinux's PR
+[`klinux/artex-norma#1`](https://github.com/klinux/artex-norma/pull/1) and
+BaaRai's PR [`BaaRai/ARTEX#763`](https://github.com/BaaRai/ARTEX/pull/763),
+preserving the `PATCH-LICENSE` Apache-2.0 / MIT boundary.
+
+- `tool/ripgrep.go`: pins `ripgrepNpmPkg = "@vscode/ripgrep@1.15.9"` and
+  requires explicit `NORMA_RIPGREP_INSTALL=1` (while continuing to honor
+  `NORMA_RIPGREP_NO_INSTALL=1`) before invoking `npm install -g` at runtime.
+  When `rg` is absent on `PATH` and opt-in is not set, Norma falls back to its
+  pure-Go grep implementation with no network side effects.
+- `tool/ripgrep_test.go` verifies opt-in gating and pinned package metadata.

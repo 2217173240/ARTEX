@@ -76,6 +76,14 @@ type workspaceRoot struct{ handle *os.Root }
 
 func (root *workspaceRoot) Close() error { return root.handle.Close() }
 
+var workspaceDeniedPrefixes = []string{
+	"traffic/_ca",
+	"traffic/_index",
+	"traffic/_blobs",
+	"traffic/_delete_staging",
+	"archives",
+}
+
 func workspaceReserved(name string, ancestors bool) bool {
 	parts := strings.Split(filepath.ToSlash(filepath.Clean(name)), "/")
 	for i := range parts {
@@ -85,7 +93,7 @@ func workspaceReserved(name string, ancestors bool) bool {
 		parts[i] = strings.ToLower(parts[i])
 	}
 	name = strings.Join(parts, "/")
-	for _, reserved := range []string{"traffic/_ca", "traffic/_index"} {
+	for _, reserved := range workspaceDeniedPrefixes {
 		if name == reserved || strings.HasPrefix(name, reserved+"/") ||
 			(ancestors && (name == "." || strings.HasPrefix(reserved, name+"/"))) {
 			return true
@@ -105,7 +113,7 @@ func (root *workspaceRoot) resolve(name string, ancestors bool) (string, error) 
 	if ancestors {
 		// traffic itself may be a legitimate workspace symlink. Protect the
 		// backing directories' parents as well as their public path names.
-		for _, reserved := range []string{"traffic/_ca", "traffic/_index"} {
+		for _, reserved := range workspaceDeniedPrefixes {
 			internal, err := root.resolvePath(filepath.FromSlash(reserved), false)
 			if err != nil {
 				// An unavailable or out-of-root internal target cannot be
@@ -165,7 +173,7 @@ func (root *workspaceRoot) resolvePath(name string, protect bool) (string, error
 		// Filesystem identity also catches platform aliases such as Windows short
 		// directory names, without assuming a particular case-folding filesystem.
 		if protect && err == nil && info.IsDir() {
-			for _, reserved := range []string{"traffic/_ca", "traffic/_index"} {
+			for _, reserved := range workspaceDeniedPrefixes {
 				internal, statErr := root.handle.Stat(filepath.FromSlash(reserved))
 				if statErr == nil && os.SameFile(info, internal) {
 					return "", os.ErrPermission
@@ -175,6 +183,36 @@ func (root *workspaceRoot) resolvePath(name string, protect bool) (string, error
 		resolved = candidate
 	}
 	return resolved, nil
+}
+
+func (root *workspaceRoot) OpenRegular(name string) (*os.File, os.FileInfo, error) {
+	resolved, err := root.resolve(name, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Check Lstat before opening: opening a FIFO blocks until a writer appears,
+	// and a final symlink raced after resolve must not be followed.
+	fi, err := root.handle.Lstat(resolved)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() || !fi.Mode().IsRegular() {
+		return nil, fi, os.ErrInvalid
+	}
+	file, err := root.handle.Open(resolved)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err = file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		file.Close()
+		return nil, fi, os.ErrInvalid
+	}
+	return file, fi, nil
 }
 
 func (root *workspaceRoot) Open(name string) (*os.File, error) {
@@ -305,21 +343,24 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	file, err := root.Open(name)
+	file, fi, err := root.OpenRegular(name)
 	if err != nil {
+		if fi != nil && fi.IsDir() {
+			writeErr(w, 400, "是目录，不能作为文件读取")
+			return
+		}
+		if errors.Is(err, os.ErrInvalid) {
+			writeErr(w, 400, "非法路径或非常规文件")
+			return
+		}
+		if errors.Is(err, os.ErrPermission) {
+			writeErr(w, 403, "工作区路径不可访问")
+			return
+		}
 		writeErr(w, 404, "文件不存在")
 		return
 	}
 	defer file.Close()
-	fi, err := file.Stat()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if fi.IsDir() {
-		writeErr(w, 400, "是目录，不能作为文件读取")
-		return
-	}
 	if fi.Size() > maxWorkspaceRead {
 		writeJSON(w, 200, map[string]any{"path": s.wsRel(name), "size": fi.Size(), "too_large": true, "binary": true})
 		return
@@ -433,17 +474,12 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	file, err := root.Open(name)
+	file, fi, err := root.OpenRegular(name)
 	if err != nil {
 		writeErr(w, 404, "文件不存在")
 		return
 	}
 	defer file.Close()
-	fi, err := file.Stat()
-	if err != nil || fi.IsDir() {
-		writeErr(w, 404, "文件不存在")
-		return
-	}
 	filename := filepath.Base(name)
 	// RFC 5987 filename* keeps non-ASCII names intact; plain filename is the fallback.
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(filename)+"\"; filename*=UTF-8''"+url.PathEscape(filename))

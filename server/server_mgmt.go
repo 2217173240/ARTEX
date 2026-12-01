@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -2071,6 +2074,35 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
+// safeLLMTestTransport validates an LLM endpoint URL and optional proxy URL,
+// returning a dial-time SSRF-guarded transport that permits explicit loopback
+// endpoints (localhost / 127.0.0.0/8 / ::1) for local model gateways while
+// blocking metadata, link-local, multicast, unspecified, NAT64, and loopback
+// DNS-rebinding targets.
+func safeLLMTestTransport(rawBaseURL, rawProxy string) (*http.Transport, error) {
+	if _, err := httpsecurity.ValidateSafeEndpointURL("llm", rawBaseURL); err != nil {
+		return nil, err
+	}
+	var proxyURL *url.URL
+	if p := strings.TrimSpace(rawProxy); p != "" {
+		pu, err := traffic.ValidateProxyURL(p)
+		if err != nil {
+			return nil, err
+		}
+		if ip, err := netip.ParseAddr(strings.TrimSuffix(pu.Hostname(), ".")); err == nil {
+			if err := httpsecurity.CheckDialAddress("llm", net.JoinHostPort(ip.String(), "80"), true); err != nil {
+				return nil, err
+			}
+		}
+		proxyURL = pu
+	}
+	allowLoopback := httpsecurity.IsExplicitLoopbackURL(rawBaseURL)
+	if proxyURL != nil {
+		allowLoopback = httpsecurity.IsExplicitLoopbackURL(proxyURL.String())
+	}
+	return httpsecurity.NewSafeTransport("llm", allowLoopback, proxyURL, false), nil
+}
+
 // pgListModels fetches available models from the provider's API endpoint.
 // Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
 // Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
@@ -2155,17 +2187,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy (fail-closed on invalid proxy URL).
-	transport := &http.Transport{}
-	defer transport.CloseIdleConnections()
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		pu, err := traffic.ValidateProxyURL(p)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		transport.Proxy = http.ProxyURL(pu)
+	// Build SSRF-guarded HTTP client with optional validated proxy.
+	transport, err := safeLLMTestTransport(baseURL, req.Proxy)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: httpsecurity.SameOriginRedirect}
 
 	// Try each candidate; return the first that yields a non-empty model list.

@@ -123,3 +123,142 @@ func TestNoHardcodedDisabledThinkingInCompletions(t *testing.T) {
 		}
 	}
 }
+
+// TestSQLRowsCheckedForErr encodes the Round 59 structural gate: every
+// sql.Rows iteration loop (for r.Next() with r.Scan) across backend packages
+// must check r.Err() so mid-stream scan/driver truncation cannot silently look
+// like EOF.
+func TestSQLRowsCheckedForErr(t *testing.T) {
+	t.Parallel()
+	dirs := []string{".", filepath.Join("..", "db"), filepath.Join("..", "traffic"), filepath.Join("..", "agent"), filepath.Join("..", "report")}
+	fset := token.NewFileSet()
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", dir, err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", path, err)
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				var body *ast.BlockStmt
+				switch fn := n.(type) {
+				case *ast.FuncDecl:
+					body = fn.Body
+				case *ast.FuncLit:
+					body = fn.Body
+				default:
+					return true
+				}
+				if body == nil {
+					return true
+				}
+				rowsVars := map[string]int{}
+				hasMethod := func(recv, method string) bool {
+					found := false
+					ast.Inspect(body, func(inner ast.Node) bool {
+						if found {
+							return false
+						}
+						call, ok := inner.(*ast.CallExpr)
+						if !ok {
+							return true
+						}
+						sel, ok := call.Fun.(*ast.SelectorExpr)
+						if !ok || sel.Sel.Name != method {
+							return true
+						}
+						id, ok := sel.X.(*ast.Ident)
+						if ok && id.Name == recv {
+							found = true
+							return false
+						}
+						return true
+					})
+					return found
+				}
+				ast.Inspect(body, func(inner ast.Node) bool {
+					fs, ok := inner.(*ast.ForStmt)
+					if !ok || fs.Cond == nil {
+						return true
+					}
+					call, ok := fs.Cond.(*ast.CallExpr)
+					if !ok || len(call.Args) != 0 {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok || sel.Sel.Name != "Next" {
+						return true
+					}
+					id, ok := sel.X.(*ast.Ident)
+					if ok {
+						rowsVars[id.Name] = fset.Position(fs.Pos()).Line
+					}
+					return true
+				})
+				for v, line := range rowsVars {
+					if hasMethod(v, "Scan") && !hasMethod(v, "Err") {
+						t.Errorf("%s:%d iterates %s.Next() with Scan but enclosing function never checks %s.Err()", path, line, v, v)
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+// TestRemoteMCPLogErrorsQuoted ensures logMCPFailure formats hostile remote
+// error strings with %q to prevent CWE-117 log forging via CR/LF bytes.
+func TestRemoteMCPLogErrorsQuoted(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("readdir server: %v", err)
+	}
+	foundFn := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "logMCPFailure" || fn.Body == nil {
+				continue
+			}
+			foundFn = true
+			quoted := false
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				for _, arg := range call.Args {
+					lit, ok := arg.(*ast.BasicLit)
+					if ok && lit.Kind == token.STRING && strings.Contains(lit.Value, "%q") {
+						quoted = true
+					}
+				}
+				return true
+			})
+			if !quoted {
+				t.Errorf("%s: logMCPFailure must quote remote MCP errors with %%q", name)
+			}
+		}
+	}
+	if !foundFn {
+		t.Fatal("logMCPFailure definition not found in server package")
+	}
+}

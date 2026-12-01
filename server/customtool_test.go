@@ -31,6 +31,16 @@ func TestRenderTemplateCommand(t *testing.T) {
 	}
 }
 
+func TestRenderCommandTemplateArgv(t *testing.T) {
+	got := renderCommandTemplate("nxc {argv}", map[string]any{
+		"argv": []any{"smb", "dc 01", "-u", "a'b"},
+	}, shellQuoteArgv, shellQuote)
+	want := `nxc 'smb' 'dc 01' '-u' 'a'\''b'`
+	if got != want {
+		t.Fatalf("renderCommandTemplate = %q, want %q", got, want)
+	}
+}
+
 func TestRenderTemplateHTTP(t *testing.T) {
 	// http: identity (no shell quoting) — raw substitution into url/body.
 	// abc is a real param; braces inside the flag value must stay literal.

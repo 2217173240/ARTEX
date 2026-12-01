@@ -14,9 +14,20 @@ rand(){ python3 -c 'import secrets; print(secrets.token_hex(18))'; }
 require_python(){ command -v python3 >/dev/null 2>&1 || die "请先安装 Python 3（安全生成配置需要）"; }
 
 # ── docker 环境检测 / 自动安装 ───────────────────
+detect_compose(){
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD="docker compose"
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_CMD="docker-compose"
+  else
+    COMPOSE_CMD=""
+  fi
+}
+
 ensure_docker(){
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    ok "已检测到 docker 与 docker compose"; return
+  detect_compose
+  if command -v docker >/dev/null 2>&1 && [ -n "$COMPOSE_CMD" ]; then
+    ok "已检测到 docker 与 $COMPOSE_CMD"; return
   fi
   warn "未检测到 docker / docker compose"
   case "$(uname -s)" in
@@ -54,10 +65,12 @@ install_docker(){
     info "沿用已存在的 .env"
   fi
   info "拉取镜像并启动…"
-  docker compose pull
-  docker compose up -d
+  detect_compose
+  [ -n "$COMPOSE_CMD" ] || die "未检测到 docker compose / docker-compose"
+  $COMPOSE_CMD pull
+  $COMPOSE_CMD up -d
   ok "启动完成 → http://localhost:8787"
-  info "查看日志：docker compose logs -f artex"
+  info "查看日志：$COMPOSE_CMD logs -f artex"
 }
 
 # ── ② 本地编译运行 ──────────────────────────────
@@ -99,6 +112,7 @@ install_local(){
   if command -v npm >/dev/null 2>&1; then
     info "构建前端静态产物…"
     ( cd web && npm ci && npm run build:static )
+    mkdir -p server/webui
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
     info "编译内嵌单二进制…"
     CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex

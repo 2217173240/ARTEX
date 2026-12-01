@@ -481,6 +481,9 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // timeout so the existing HandleAsk consumes them unchanged.
 // Configuration storage errors are returned separately from model failures.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool, error) {
+	if i == nil || i.db == nil {
+		return Decision{}, false, nil
+	}
 	enabled, err := i.judgeEnabled()
 	if err != nil {
 		return Decision{}, false, err
@@ -684,6 +687,9 @@ func defaultMessage(action, name string) string {
 // error is swallowed so logging never changes the tool call's outcome. The pending list
 // (status='pending') is unaffected, so it still shows only asks awaiting a decision.
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
+	if i == nil || i.db == nil {
+		return
+	}
 	taskID, agentName := taskInfoFromCtx(ctx)
 	audit := auditFor(ctx, dec, input, status)
 	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
@@ -805,4 +811,35 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	}
 	i.pending.resolve(pendingID, allowed)
 	return nil
+}
+
+// ExecuteExtraToolName matches the deferred-tool wrapper registered in norma/tool.
+const ExecuteExtraToolName = "ExecuteExtraTool"
+
+// UnwrapExtraTool extracts the inner deferred tool name and params JSON when
+// toolName is ExecuteExtraTool. ok is false otherwise or when tool_name is empty.
+func UnwrapExtraTool(toolName string, input []byte) (innerTool string, innerInput []byte, ok bool) {
+	if toolName != ExecuteExtraToolName || len(input) == 0 {
+		return "", nil, false
+	}
+	var args struct {
+		ToolName string          `json:"tool_name"`
+		Params   json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(input, &args); err != nil || strings.TrimSpace(args.ToolName) == "" {
+		return "", nil, false
+	}
+	params := args.Params
+	if len(bytes.TrimSpace(params)) == 0 {
+		params = json.RawMessage("{}")
+	}
+	return args.ToolName, params, true
+}
+
+// SetTestConfig installs in-memory rules and enabled tool names for unit tests
+// without requiring a database connection.
+func (i *Interceptor) SetTestConfig(rules []db.InterceptRule, enabledTools []string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.cacheLocked(rules, enabledTools)
 }

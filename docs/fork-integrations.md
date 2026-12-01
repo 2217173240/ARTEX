@@ -416,3 +416,27 @@ Anthropic 请求使用清理过 Gemini 工具字段的副本。NOA 保留原参�
 质量、原生包、发行和 CodeQL 的 Go 任务采用同一最低工具链。Go 1.27 要求 macOS 13+，PKG 约束、应用包元信息与安装说明同步为 13.0。依赖版本、replace 路径、校验和与上游源文件原始清单保留，模块元数据调整在对应补丁说明中记录。已发布包仍按各自构建版本运行，新工具链需要重新构建交付后生效。
 
 本地通过全部根模块 package 的 race 回归，每个 package 使用独立 PostgreSQL 数据库，沿用真实模型专用用例的既有跳过条件；两个保留模块的完整 race 回归也通过。另校验三个模块实际选择 Go 1.27.3 与 v2 标准库实现、脚本语法和 macOS plist。既有完整 CI 与六平台原生生命周期保持原有校验范围。
+
+## 运行时纵深防御、供应链固定与运维可靠性：2026-12-02
+
+以本仓库 `4e99fe78`（`v0.5.0`）为基线，结合第 59 轮增量巡检与架构审查适配下列改动（AGPL-3.0 来源沿用原仓库许可，Norma 与 `go-mitmproxy` 补丁保留对应 Apache-2.0 / MIT 边界，不整体引入外部 fork 的产品配置重写、全局限流重设计或无关 UI/功能分支）：
+
+- **路径锚定与文件句柄隔离（[BaaRai/ARTEX PR #727](https://github.com/BaaRai/ARTEX/pull/727)、[PR #769](https://github.com/BaaRai/ARTEX/pull/769)，作者 BaaRai，AGPL-3.0）**：
+  - `server/task_archive_package.go`：归档打包与恢复日志补充 `dataDir`、结构化阶段/恢复日志校验（拒绝包含 `..`、空段或绝对路径片段的条目及非法 `task_id`），并在迁移与回滚阶段锚定于 `os.OpenRoot(dataDir)` 之内。
+  - `server/workspace.go`：统一 `workspaceDeniedPrefixes`（保留 `traffic/_ca`、`_index`、`_blobs`、`_delete_staging` 与 `archives` 目录拒绝），在工作区读取与下载打开文件前先以 `OpenRegular` 拒绝符号链接与非普通文件（如 FIFO），避免阻塞服务端处理器。
+  - `traffic/ca.go`、`traffic/cakey_unix.go`、`traffic/cakey_other.go`、`traffic/traffic.go`：在 `traffic.Open` 初始化与写入前校验目录和文件均非符号链接或硬链接，改为在内存生成 CA 并经由 `os.OpenRoot` 直接以 `0600` 创建私钥、以 `NewCaFunc` 注入 `go-mitmproxy`，同时通过打开文件描述符限制旧私钥权限。
+- **HTTP/LLM SSRF 与跨主机连接隔离（[BaaRai/ARTEX PR #727](https://github.com/BaaRai/ARTEX/pull/727)，作者 BaaRai，AGPL-3.0）**：
+  - `internal/httpsecurity/ssrf.go`、`mcphttp/ssrf.go`、`agent/provider.go`、`server/server.go`、`server/server_mgmt.go`：抽取共享的 `ValidateSafeEndpointURL` / `CheckDialAddress` / `NewSafeTransport` 拨号前检查，覆盖 `testLLM` 与 `pgListModels` 及可选代理，阻断云元数据（`169.254.169.254`、`168.63.129.16`、`100.100.100.200`、`fd00:ec2::254`）、链路本地、多播、未指定与 NAT64 地址以及非显式回环域名的 DNS 重绑定，同时保留本地显式 `localhost`/`127.0.0.1` 网关及 `ARTEX_MCP_ALLOW_LOCAL=1` 的受控放行和 `SameOriginRedirect` 策略。
+  - `traffic/traffic.go`（`Sink.Requestheaders` / `otherUpstream`）：对同一代理 keep-alive 客户端连接切向不同明文 HTTP `host:port` 的请求设置 `f.UseSeparateClient = true`，避免 Cookie 与认证头跨上游套接字错发。
+- **工具拦截解包、自定工具测试门禁与报告归属（[BaaRai/ARTEX PR #727](https://github.com/BaaRai/ARTEX/pull/727)、[PR #738](https://github.com/BaaRai/ARTEX/pull/738)、[PR #740](https://github.com/BaaRai/ARTEX/pull/740)、[lucas45529/ARTEX `b471126a`](https://github.com/lucas45529/ARTEX/commit/b471126a)，作者 BaaRai、lucas45529，AGPL-3.0）**：
+  - `intercept/intercept.go`、`guard/guard.go`：解包 `ExecuteExtraTool` 延迟工具调用，同时对封装层与内层目标/入参评估规则并取更严决策；为 `Interceptor.Judge`/`Log` 补充空库保护。
+  - `server/customtool.go`：`pgTestCustomTool` 执行测试前按实际渲染内容经过 `intercept` 规则与审计记录；命令行工具模板新增逐参数 shell 单引号安全转义（`{argv}`）；`server/orchestration.go` 中 `update_finding_report` 增加 `findingReportWritableByCaller`，禁止任务上下文覆盖其他任务或只读继承漏洞的报告。
+  - `db/db.go`、`db/asset_intercept_match.go`：扩充 `[内置] 递归强制删除 rm -rf` 与 `[内置] 破坏性系统命令` 模式并新增幂等 `v4` 迁移（仅升级未自定义的原规则）；新增 `CanonicalInterceptIP` 规范化 `exact_ip`、大小写无关 `fuzzy_ip` 及基于 `x/net/idna` 的 Punycode/Unicode 等价域名匹配。
+- **DNS 解析去硬编码与工具链供应链锁定（[BaaRai/ARTEX PR #760](https://github.com/BaaRai/ARTEX/pull/760)、[PR #763](https://github.com/BaaRai/ARTEX/pull/763)、[klinux/artex-norma PR #1](https://github.com/klinux/artex-norma/pull/1)，作者 BaaRai、klinux，AGPL-3.0 / Apache-2.0）**：
+  - `enrich/enrich.go`：移除对 `dnsx.DefaultResolvers` 公共 DNS 的默认外发回退，改为读取 `ARTEX_DNS_RESOLVERS`（支持 `off`/`none`/`disabled`、手动列表或默认 `auto` 解析 `/etc/resolv.conf`），无可用解析器时故障闭环停用后台 DNS。
+  - `third_party/norma/tool/ripgrep.go`（详见 [Norma 补丁说明](../third_party/norma/PATCHES.md)）与 `skills/playwright-cli/SKILL.md`、`skills/api-recon/SKILL.md`：Norma ripgrep 自动安装改为 `NORMA_RIPGREP_INSTALL=1` 显式启用并固定 `@vscode/ripgrep@1.15.9`；技能说明固定 `@playwright/cli@0.1.22` 与 `npm ci --ignore-scripts`。
+- **运维脚本与结构化门禁（[BaaRai/ARTEX PR #735](https://github.com/BaaRai/ARTEX/pull/735)、[PR #751](https://github.com/BaaRai/ARTEX/pull/751)、[RuoJi6/ARTEX PR #219](https://github.com/RuoJi6/ARTEX/pull/219)，作者 BaaRai、RuoJi6，AGPL-3.0）**：
+  - `start.sh` 改用后台 `sleep "$delay" &` + `wait`，使崩溃退避等待期间可被 `SIGTERM`/`SIGINT` 即时中断退出；`install.sh`、`update.sh`、`reset-password.sh` 统一支持 `docker compose` 与 `docker-compose` 并预先创建 `server/webui`。
+  - 结构化回归门禁：`server/structural_invariants_test.go` 新增 `TestSQLRowsCheckedForErr` 与 `TestRemoteMCPLogErrorsQuoted`；`scripts/test_ci_helpers.py` 新增 `start.sh` 退避中断、技能依赖固定与运维脚本契约测试。
+
+未吸纳项维持明确拒绝边界：`RuoJi6#213`（`goalsReady`）已由 `server/goals.go` 的 `bootstrapping` 与 `QueueMode=="bootstrap"` 覆盖；`alanfeng99/ARTEX#1` 将删除路径正则放宽为字面 `https?://` 会漏掉变量拼接路径，故不采用。以上新增隔离测试覆盖各自合成/本地夹具，不代表外部生产集群或真实大模型端到端验收。

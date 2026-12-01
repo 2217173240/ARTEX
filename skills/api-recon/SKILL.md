@@ -299,7 +299,7 @@ coverage 每轮导出：`__API_RECON_LOG__`、`__API_RECON_DETAIL__`、`__API_RE
 `package-lock.json`；按目标调整 `runtime_harvest.js` 后，用锁文件安装其运行依赖。
 
 ```bash
-cd recon && npm ci
+cd recon && npm ci --ignore-scripts
 node runtime_harvest.js config.json
 ```
 

@@ -191,9 +191,15 @@ else
   command -v docker >/dev/null 2>&1 || die "未找到 docker"
   CONTAINER="${CONTAINER:-postgres}"
 
-  # 选择 exec 方式：优先 docker compose exec（服务名），否则 docker exec（容器名）
+  # 选择 exec 方式：优先 docker compose / docker-compose exec（服务名），否则 docker exec（容器名）
+  COMPOSE_BIN=()
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_BIN=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_BIN=(docker-compose)
+  fi
   if [[ -z "$EXEC_KIND" ]]; then
-    if docker compose version >/dev/null 2>&1 && [[ -f docker-compose.yml ]]; then
+    if [[ ${#COMPOSE_BIN[@]} -gt 0 && -f docker-compose.yml ]]; then
       EXEC_KIND="compose"
     else
       EXEC_KIND="docker"
@@ -219,7 +225,8 @@ else
   # -e 只带名字不带值 → 从当前环境继承，密码不出现在 docker 命令 argv 里。
   declare -a EXEC_CMD
   if [[ "$EXEC_KIND" == "compose" ]]; then
-    EXEC_CMD=(docker compose exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    [[ ${#COMPOSE_BIN[@]} -gt 0 ]] || die "未检测到 docker compose 或 docker-compose"
+    EXEC_CMD=("${COMPOSE_BIN[@]}" exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   else
     EXEC_CMD=(docker exec -i -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"

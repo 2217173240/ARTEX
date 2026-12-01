@@ -206,4 +206,25 @@ func TestMatchAssetInterceptRulesFuzzyDomainLabelBoundary(t *testing.T) {
 			t.Fatal("bare dot exact_domain rule must not match")
 		}
 	})
+
+	t.Run("exact_ip and fuzzy_ip canonicalize IPv6 and mapped IPv4", func(t *testing.T) {
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("exact_ip", "2001:0db8:0000:0000:0000:0000:0000:0001", true)}, nil, []string{"2001:DB8::1"}, nil); !ok {
+			t.Fatal("exact_ip should canonicalize IPv6 forms")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("exact_ip", "127.0.0.1", true)}, nil, []string{"::ffff:127.0.0.1"}, nil); !ok {
+			t.Fatal("exact_ip should match IPv4-mapped IPv6")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "fe80:", true)}, nil, []string{"FE80::1"}, nil); !ok {
+			t.Fatal("fuzzy_ip should be case-insensitive")
+		}
+	})
+
+	t.Run("IDNA domain normalization matches Punycode and Unicode equivalently", func(t *testing.T) {
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("exact_domain", "xn--mxtq1m.cn", true)}, []string{"政府.cn"}, nil, nil); !ok {
+			t.Fatal("Punycode rule should match Unicode domain candidate")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_domain", ".政府.cn", true)}, []string{"www.xn--mxtq1m.cn"}, nil, nil); !ok {
+			t.Fatal("Unicode dot rule should match Punycode domain candidate")
+		}
+	})
 }
