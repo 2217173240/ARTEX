@@ -163,6 +163,14 @@ class TestStructuralLessonsParity(unittest.TestCase):
         self.assertIsNotNone(r_runner, "release.yml must pin macos-arm64-runner")
         self.assertEqual(q_runner.group(1), r_runner.group(1), "release.yml and quality.yml macos-arm64-runner drifted")
 
+        native_yml = (root / ".github/workflows/native-packages.yml").read_text(encoding="utf-8")
+        msi_diag = re.search(r"Upload Windows MSI diagnostics[\s\S]*?name:\s*(\S+)", native_yml)
+        self.assertIsNotNone(msi_diag, "native-packages.yml must define Upload Windows MSI diagnostics artifact name")
+        self.assertTrue(
+            msi_diag.group(1).startswith("diag-"),
+            f"MSI diagnostics artifact {msi_diag.group(1)!r} must not match release.yml pattern 'pkg-*'",
+        )
+
     def test_audit_shell_scripts_syntax_and_help(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         for rel in ("scripts/test-pg-local.sh", "scripts/audit-ui-browser.sh", "scripts/audit-bugx-sast.sh"):
