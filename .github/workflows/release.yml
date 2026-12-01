@@ -163,7 +163,7 @@ jobs:
       frontend-artifact: web-dist
       version: ${{ needs.prepare.outputs.version }}
       artifact-prefix: pkg-native
-      macos-arm64-runner: macos-15
+      macos-arm64-runner: macos-26
 
   # ③ 汇总全部便携包和原生安装包 → 创建 GitHub Release
   release-draft:
