@@ -256,7 +256,7 @@ jobs:
         if: always() && matrix.os == 'windows'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ inputs.artifact-prefix }}-windows-${{ matrix.arch }}-msi-logs
+          name: diag-${{ inputs.artifact-prefix }}-windows-${{ matrix.arch }}-msi-logs
           path: ${{ runner.temp }}/artex-msi-logs/*.log
           retention-days: 1
           if-no-files-found: ignore
