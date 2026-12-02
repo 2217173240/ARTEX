@@ -1271,8 +1271,9 @@ ALTER TABLE side_question_requests ADD COLUMN IF NOT EXISTS context_info JSONB N
 -- 独立于 §K 命令拦截(intercept_rules)：intercept_rules 匹配工具名/入参文本，
 -- 这张表匹配「目标资产」——全等/模糊的域名·IP·URL 以及 CIDR 网段。
 -- 仅存规则；具体的匹配/拦截逻辑在别处实现。
--- kind 七种：
+-- kind 八种：
 --   exact_domain / exact_ip / exact_url  —— 全等匹配
+--   domain_suffix                        —— 域名及子域（标签边界）
 --   fuzzy_domain / fuzzy_ip / fuzzy_url  —— 模糊匹配
 --   cidr                                 —— CIDR 网段
 -- =====================================================================
@@ -1280,7 +1281,7 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     id          BIGSERIAL PRIMARY KEY,
     enabled     BOOLEAN NOT NULL DEFAULT true,
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,
@@ -1289,6 +1290,12 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE asset_intercept_rules DROP CONSTRAINT IF EXISTS asset_intercept_rules_kind_check;
+ALTER TABLE asset_intercept_rules ADD CONSTRAINT asset_intercept_rules_kind_check
+    CHECK (kind IN (
+        'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
+        'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
+        'cidr'));
 CREATE INDEX IF NOT EXISTS idx_asset_intercept_enabled ON asset_intercept_rules(enabled);
 DROP TRIGGER IF EXISTS trg_asset_intercept_rules_upd ON asset_intercept_rules;
 CREATE TRIGGER trg_asset_intercept_rules_upd BEFORE UPDATE ON asset_intercept_rules
@@ -1308,7 +1315,7 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     enabled     BOOLEAN NOT NULL DEFAULT true,
     action      TEXT NOT NULL DEFAULT 'block' CHECK (action IN ('block','allow')),
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,
@@ -1316,6 +1323,12 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE task_intercept_rules DROP CONSTRAINT IF EXISTS task_intercept_rules_kind_check;
+ALTER TABLE task_intercept_rules ADD CONSTRAINT task_intercept_rules_kind_check
+    CHECK (kind IN (
+        'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
+        'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
+        'cidr'));
 CREATE INDEX IF NOT EXISTS idx_task_intercept_task ON task_intercept_rules(task_id);
 -- 补旧库(本会话早前建过该表、无 action 列)：加列(带 IF NOT EXISTS)。
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';

@@ -130,16 +130,33 @@ type assetInterceptRuleReq struct {
 }
 
 // validateAssetInterceptRuleReq normalizes and validates a rule. It trims the
-// pattern and, for the strictly-formatted kinds (exact_ip / cidr), rejects
-// malformed values; fuzzy kinds and domain/url patterns are left as free text
-// (the enforcement layer decides how to interpret them).
+// pattern, validates and canonicalizes domain/suffix/IP/CIDR kinds, and keeps
+// URL patterns free-form.
 func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	req.Pattern = strings.TrimSpace(req.Pattern)
 	if req.Pattern == "" {
 		return fmt.Errorf("pattern 不能为空")
 	}
 	switch req.Kind {
-	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
+	case "exact_domain":
+		d, err := db.ValidInterceptDomain(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("exact_domain 不是有效域名（%v）：%s", err, req.Pattern)
+		}
+		req.Pattern = d
+	case "domain_suffix":
+		d, err := db.ValidDomainSuffixPattern(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("domain_suffix 不是有效域名（%v）：%s", err, req.Pattern)
+		}
+		req.Pattern = d
+	case "fuzzy_domain":
+		d, err := db.ValidFuzzyDomainPattern(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("fuzzy_domain 不是有效域名模式（%v）：%s", err, req.Pattern)
+		}
+		req.Pattern = d
+	case "exact_url", "fuzzy_ip", "fuzzy_url":
 		// free-form, no format check
 	case "exact_ip":
 		if net.ParseIP(req.Pattern) == nil {

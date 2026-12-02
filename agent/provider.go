@@ -155,6 +155,10 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	}
 }
 
+// defaultOpenAIResponsesModel is used by openai-responses when no model is set.
+// OpenAI retires gpt-5 on 2026-12-11 and lists gpt-6.2-sol as its replacement.
+const defaultOpenAIResponsesModel = "gpt-6.2-sol"
+
 // FromEnv resolves the LLM provider config:
 //
 //	ARTEX_LLM_PROVIDER = anthropic|openai (default: inferred from keys)
@@ -196,7 +200,7 @@ func FromEnv() (Config, bool) {
 		c.Format = llm.FormatOpenAIResponses
 		c.APIKey = oaiKey
 		if c.Model == "" {
-			c.Model = "gpt-5"
+			c.Model = defaultOpenAIResponsesModel
 		}
 	default:
 		c.Format = llm.FormatAnthropic
@@ -236,7 +240,7 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		// provider appends "/responses"; tolerate a full endpoint URL.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
 		if c.Model == "" {
-			c.Model = "gpt-5"
+			c.Model = defaultOpenAIResponsesModel
 		}
 	default:
 		c.Format = llm.FormatAnthropic

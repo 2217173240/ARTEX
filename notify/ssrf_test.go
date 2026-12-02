@@ -69,7 +69,11 @@ func TestDialGuardAllowsLoopbackWhenOptedIn(t *testing.T) {
 func TestIsBlockedDialIP(t *testing.T) {
 	blocked := []string{
 		"127.0.0.1", "127.1.2.3", "::1",
-		"169.254.169.254", // 云元数据端点——本函数存在的主要理由
+		"169.254.169.254", // AWS/GCP 云元数据端点
+		"168.63.129.16",   // Azure WireServer
+		"100.100.100.200", // Alibaba Cloud 元数据
+		"fd00:ec2::254",   // AWS IPv6 元数据
+		"64:ff9b::169.254.169.254",
 		"169.254.1.1", "fe80::1",
 		"0.0.0.0", "::",
 		"224.0.0.1", "ff02::1",
@@ -189,5 +193,33 @@ func TestEmailDialGuardAllowsLoopbackWhenOptedIn(t *testing.T) {
 	}
 	if !f.sawCommand("EHLO") {
 		t.Fatal("未看到 EHLO——会话没真正建立")
+	}
+}
+
+func TestAllowLocalStillBlocksMetadataAndNAT64(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	for _, target := range []string{
+		"169.254.169.254:80",
+		"168.63.129.16:80",
+		"100.100.100.200:80",
+		"[fd00:ec2::254]:80",
+		"[64:ff9b::169.254.169.254]:80",
+		"[fe80::1%eth0]:80",
+		"0.0.0.0:80",
+	} {
+		if err := blockInternalDial("tcp", target, nil); err == nil {
+			t.Errorf("AllowLocalTargetsEnv=1 should still block %s", target)
+		}
+	}
+	for _, raw := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://168.63.129.16/machine/",
+		"http://100.100.100.200/latest/",
+		"http://[fd00:ec2::254]/latest/",
+		"http://[64:ff9b::169.254.169.254]/",
+	} {
+		if err := validateHTTPURL(raw); err == nil {
+			t.Errorf("AllowLocalTargetsEnv=1 should still reject %s", raw)
+		}
 	}
 }

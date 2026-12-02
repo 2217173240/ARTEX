@@ -9,11 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 )
 
 // allowLocalTargets 决定是否允许把消息投递到环回 / 链路本地地址。
@@ -38,47 +41,32 @@ func allowLocalTargets() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// isBlockedDialIP 报告目标 IP 是否属于「默认不允许投递」的地址段。
-//
-// 只拒绝环回、链路本地（含云元数据 169.254.169.254）、未指定与组播。
-// **不拒绝** RFC1918 私网：内网自建 Mattermost / SMTP 中继是很常见的合法用法，
-// 把它们一并挡掉会让功能在真实环境里直接不可用。这条取舍是刻意的——
-// 防护要挡住真正敏感的目标，同时不能把正常部署一起废掉。
+// isBlockedDialIP 报告目标 IP 是否属于默认不允许投递的地址段（委托给共享
+// httpsecurity.CheckDialAddress，覆盖环回、云元数据、链路本地、未指定、组播与 NAT64，
+// 并刻意放行 RFC1918 私网）。
 func isBlockedDialIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	// IPv4-mapped IPv6（::ffff:127.0.0.1）要还原成 IPv4 再判，否则绕过检查。
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
 	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	return httpsecurity.CheckDialAddress("notify", netip.AddrPortFrom(addr.Unmap(), 80).String(), false) != nil
 }
 
 // blockInternalDial 是 http.Transport 拨号器的 Control 钩子，在**连接建立时**
-// 检查目标地址。
-//
-// 为什么设在拨号阶段而不是只在保存配置时校验：这里才是最终生效点。
-// 它同时覆盖两种绕过配置校验的情形——DNS 重绑定（校验时解析到公网 IP、
-// 真正连接时解析到内网）与重定向（虽然我们已拒绝跨主机跳转，但同主机跳转
-// 仍可能把路径指到别处）。
+// 检查目标地址。ARTEX_NOTIFY_ALLOW_LOCAL=1 仅允许环回地址（用于本机 SMTP 中继），
+// 绝不放行云元数据、链路本地、未指定、组播或 NAT64 地址。
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
+	err := httpsecurity.CheckDialAddress("notify", address, allowLocalTargets())
+	if err == nil {
 		return nil
 	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
+	if strings.Contains(err.Error(), "loopback") {
+		return fmt.Errorf("拒绝投递到本机地址 %s（如确需投递到本机服务，设置 %s=1）", address, AllowLocalTargetsEnv)
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return fmt.Errorf("无法解析目标地址 %q", host)
-	}
-	if isBlockedDialIP(ip) {
-		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
-	}
-	return nil
+	return fmt.Errorf("拒绝投递到受限地址（%w）", err)
 }
 
 // notifyTransport 在默认 Transport 的基础上只加一个拨号守卫。
