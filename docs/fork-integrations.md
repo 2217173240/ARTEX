@@ -1,5 +1,19 @@
 # 同源功能集成
 
+2026-12-03 核查并适配了以下 7 组安全防护、正确性与可靠性改进（Round 60，来源均保留 AGPL-3.0 许可证与作者归属：`BaaRai/ARTEX` PR `#831`/`#782`、`#829`、`#853`、`#834`/`#845`、`#788`、`#857`、`#837`/`#776` 及 `seanlinmt/ARTEX` `54b0632d`；均与本仓库共享共同祖先 `ad9f14f140eb240d635c896aceb39ef40af4b2dd`，根 `LICENSE` 对象 `be3f7b28e564e7dd05eaf59d64adba1a4065ac0e`）。
+
+| 来源 | 本仓库的实现与适配边界 |
+|---|---|
+| `BaaRai/ARTEX` [畸形域名拦截规则校验 #831](https://github.com/BaaRai/ARTEX/pull/831)（`20f923cf`，作者 `BaaRai`）与 [`domain_suffix` 标签边界规则 #782](https://github.com/BaaRai/ARTEX/pull/782)（`33c24bbc`，作者 `IamLugus`） | `db/asset_intercept_match.go` 新增 `CanonicalInterceptDomain`、`DomainSuffixPattern`、`ValidInterceptDomain`、`ValidDomainSuffixPattern` 与 `ValidFuzzyDomainPattern`，在全局与任务规则接口（`server/asset_intercept.go`、`server/task_intercept.go`）拒绝空白/控制字符、空标签（含连续点与多余尾点 `example.com..`）、单标签、IP 字面量/全数字末段、通配符/URL 字符（`*`/`/`/`:`）及无效 IDNA/punycode，同时保持目标匹配的宽容性；`db/schema.sql` 幂等放宽 `asset_intercept_rules` 与 `task_intercept_rules` 的 `kind` CHECK 约束，前端（`web/src/lib/types.ts`、`assets/page.tsx`、`overview-tab.tsx`、`asset-intercept-rules-editor.tsx` 与中文键控 `en.json`）同步支持 `domain_suffix`。 |
+| `BaaRai/ARTEX` [会话 JWT `iss`/`aud` 声明校验 #829](https://github.com/BaaRai/ARTEX/pull/829)（`e38f58d4`，作者 `thecorporatetractor`） | `server.signJWT` 签发令牌时写入 `iss: "artex"` 与 `aud: ["artex-api"]`，`server.parseSessionJWT` / `verifyJWT` / `verifyAdminJWT` 在出现非空 `iss`/`aud` 时校验取值，同时保留旧令牌在过期前的平滑兼容（`HS256` 签名方法锁定已在先期轮次覆盖）。 |
+| `BaaRai/ARTEX` [任务报告排除已处置误报/重复/忽略漏洞 #853](https://github.com/BaaRai/ARTEX/pull/853)（作者 `chaitanya0305`） | `db.IsExcludedTriageStatus` 统一判定 `false_positive`/`duplicate`/`ignored`；`server.getReport` 通过 `FindingMetaByNodeID` 读取 `findings.status`（因 `SetFindingStatusTx` 仅更新 `findings` 表而不回写 `exploration_nodes.payload`）并传入 `report.Input.FindingStatuses`，在摘要计数与明细中排除已处置无效漏洞；严重度排序继续与 `db/findings.go` 精确小写语义及 `TestExportSeverityOrder` 保持一致，未引入 `#855` 大小写折叠片段。 |
+| `BaaRai/ARTEX` [IPv6 主机端口括号格式化 #834](https://github.com/BaaRai/ARTEX/pull/834) / [#845](https://github.com/BaaRai/ARTEX/pull/845)（作者 `hakarrr`） | `config.Database.buildDSN` 与 `server.assetLabel` 统一改用 `net.JoinHostPort`（`buildDSN` 预先剥离人工输入的方括号），避免 IPv6 字面量拼接端口后产生非法 authority/标签。 |
+| `BaaRai/ARTEX` [更新 OpenAI Responses 默认模型 #788](https://github.com/BaaRai/ARTEX/pull/788)（`7455d7f7`，作者 `leninworld`） | `agent/provider.go` 将 `openai-responses` 未显式指定模型时的默认值由 `gpt-5`（将于 2026-12-11 下线）切换为 `gpt-6.2-sol`，保留环境变量与配置中的显式模型覆盖。 |
+| `BaaRai/ARTEX` [任务复活后重触发超时回调 #857](https://github.com/BaaRai/ARTEX/pull/857)（作者 `chaitanya0305`）与 `seanlinmt/ARTEX` [`dev.sh` 信号与退出码修复 `54b0632d`](https://github.com/seanlinmt/ARTEX/commit/54b0632d)（作者 `seanlinmt`） | `server.Scheduler.newTaskTimeouts` 每次重建当前超时集合并裁剪已恢复运行的任务，使其再次超时时可重新触发 `on_task_timeout`；`dev.sh` 在 `cleanup` 中先屏蔽 `TERM`/`INT` 再 `kill 0` 防止递归信号崩溃，并采用兼容 macOS Bash 3.2 与 Linux 的子进程轮询退出码传播（未引入仅支持 Bash 4.3+ 的 `wait -n`）。 |
+| `BaaRai/ARTEX` [Compose 日志轮转 #837](https://github.com/BaaRai/ARTEX/pull/837)（`f962c254`，作者 `Haniubub`）与 [`web/package.json` `prepare` 路径修复 #776](https://github.com/BaaRai/ARTEX/pull/776)（`de633984`，作者 `amshivang`） | `docker-compose.yml` 为 `postgres` 与 `artex` 服务配置 `json-file` 日志轮转（`max-size: 10m`、`max-file: 3`）；`web/package.json` 将 `prepare` 修正为 `cd .. && husky web/.husky` 以从仓库根目录挂载钩子。 |
+
+同轮结构化演进（Route 1）将 `notify` 的出网 SSRF 校验统一收口到共享 `internal/httpsecurity.CheckDialAddress`（补齐 Azure WireServer `168.63.129.16`、阿里云 `100.100.100.200`、AWS IPv6 `fd00:ec2::254` 与 NAT64 拦截，并确保 `ARTEX_NOTIFY_ALLOW_LOCAL=1` 仅放行环回而不放行云元数据），并在 `server/structural_invariants_test.go` 与 `scripts/test_ci_helpers.py` 中固化了 `notify` SSRF 委托、JWT `WithValidMethods`、CodeQL 文档路径对齐、`package-timings.json` 全包覆盖以及 `dev.sh` 信号安全检查。
+
 2026-12-01 核查并适配了以下 8 项安全防护、稳定性与性能优化改进（Round 58，来源均保留原始许可证与作者归属：`BaaRai/ARTEX` PR `#696`/`#701`/`#706`、`RuoJi6/ARTEX` PR `#210`、`200210xsb/artex-full` `4ecf7e0c`/`c0d9ceba`、`rllvusgnzm98/ARTEX` `230d720e` 与 `lin9527ya/Norma` `53e2c5f9`）。
 
 | 来源 | 本仓库的实现与适配边界 |

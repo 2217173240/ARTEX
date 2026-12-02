@@ -4211,6 +4211,15 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	meta, err := s.m.pg.FindingMetaByNodeID(taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	statuses := make(map[int64]string, len(meta))
+	for nodeID, m := range meta {
+		statuses[nodeID] = m.Status
+	}
 	assetCounts, err := s.m.Assets().CountsByTypeForTask(taskID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -4224,7 +4233,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings,
+		AssetCounts: counts, Findings: findings, FindingStatuses: statuses,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

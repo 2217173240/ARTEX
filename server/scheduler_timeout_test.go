@@ -59,3 +59,53 @@ func TestSchedulerTaskTimeoutsFireOutOfIDOrder(t *testing.T) {
 		t.Fatalf("second scan fired %v again, want nothing", got)
 	}
 }
+
+func TestSchedulerTaskTimeoutFiresAgainAfterRevive(t *testing.T) {
+	if os.Getenv("ARTEX_PG_DSN") == "" {
+		t.Skip("explicit isolated ARTEX_PG_DSN required")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	sc := &Scheduler{pg: m.pg}
+	sc.newTaskTimeouts()
+
+	task, err := m.pg.CreateTaskWithOptions("timeout revive", "goal", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.pg.DeleteTask(task.ID) })
+	setStatus := func(status string) {
+		t.Helper()
+		if _, err := m.pg.Exec(`UPDATE tasks SET status=$1 WHERE id=$2`, status, task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fired := func() int {
+		n := 0
+		for _, e := range sc.newTaskTimeouts() {
+			if e.TaskID == task.ID {
+				n++
+			}
+		}
+		return n
+	}
+
+	setStatus("timeout")
+	if got := fired(); got != 1 {
+		t.Fatalf("first timeout fired %d times, want 1", got)
+	}
+	if got := fired(); got != 0 {
+		t.Fatalf("scan while still timed out fired %d times, want 0", got)
+	}
+	setStatus("running")
+	if got := fired(); got != 0 {
+		t.Fatalf("scan while running fired %d times, want 0", got)
+	}
+	setStatus("timeout")
+	if got := fired(); got != 1 {
+		t.Fatalf("timeout after a revive fired %d times, want 1", got)
+	}
+}

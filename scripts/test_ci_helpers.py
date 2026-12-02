@@ -233,6 +233,35 @@ class TestStructuralLessonsParity(unittest.TestCase):
         subprocess.run(["bash", "-n", str(root / "update.sh")], check=True)
         subprocess.run(["bash", "-n", str(root / "reset-password.sh")], check=True)
 
+    def test_codeql_docs_filter_aligned_with_ci_changes(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        codeql = (root / ".github/workflows/codeql.yml").read_text(encoding="utf-8")
+        for doc in ("README.md", "AGENTS.md", "CONTRIBUTING.md", "docs/**/*.md"):
+            self.assertIn(f"- {doc}", codeql)
+            if doc != "docs/**/*.md":
+                self.assertTrue(changes.is_docs_only(f"M\0{doc}\0".encode()))
+        self.assertTrue(changes.is_docs_only(b"M\0docs/nested/guide.md\0"))
+        self.assertNotIn("SECURITY.md", codeql)
+
+    def test_package_timings_covers_all_go_packages(self):
+        import json
+
+        timings, default_est = backend.load_timings()
+        self.assertGreater(default_est, 0)
+        pkgs = backend.packages()
+        missing = [p for p in pkgs if p not in timings]
+        self.assertEqual(missing, [], f"scripts/package-timings.json missing packages: {missing}")
+        for pkg, val in timings.items():
+            self.assertGreater(val, 0, f"non-positive timing for {pkg}: {val}")
+
+    def test_dev_sh_syntax_and_non_recursive_trap(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        dev_sh = root / "dev.sh"
+        text = dev_sh.read_text(encoding="utf-8")
+        subprocess.run(["bash", "-n", str(dev_sh)], check=True)
+        self.assertIn("trap '' TERM INT", text)
+        self.assertNotIn("wait -n", text, "dev.sh must stay compatible with macOS Bash 3.2")
+
 
 if __name__ == "__main__":
     unittest.main()

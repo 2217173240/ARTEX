@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 )
 
 // dingTalkChannel 实现钉钉自定义机器人。
@@ -153,8 +156,13 @@ func validateHTTPURL(raw string) error {
 	if u.Host == "" {
 		return errors.New("缺少主机名")
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && isBlockedDialIP(ip) && !allowLocalTargets() {
-		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
+		if checkErr := httpsecurity.CheckDialAddress("notify", netip.AddrPortFrom(addr, 80).String(), allowLocalTargets()); checkErr != nil {
+			if strings.Contains(checkErr.Error(), "loopback") {
+				return fmt.Errorf("拒绝投递到本机地址 %s（如确需投递到本机服务，设置 %s=1）", addr.Unmap(), AllowLocalTargetsEnv)
+			}
+			return fmt.Errorf("拒绝投递到受限地址（%w）", checkErr)
+		}
 	}
 	return nil
 }

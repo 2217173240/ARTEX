@@ -237,3 +237,44 @@ func TestEvidenceStaysInsideCodeFence(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownLeavesOutTriagedFindings(t *testing.T) {
+	node := func(id int64, sev, name, status string) *db.Node {
+		m := map[string]string{"name": name, "severity": sev}
+		if status != "" {
+			m["status"] = status
+		}
+		payload, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &db.Node{ID: id, Payload: payload}
+	}
+	findings := []*db.Node{
+		node(1, "high", "real-idor", ""),
+		node(2, "high", "fp-sqli", db.FindingFalsePositive),
+		node(3, "high", "dup-xss", db.FindingDuplicate),
+		node(4, "medium", "ignored-by-row", ""),
+		node(5, "low", "fixed-ssrf", db.FindingFixed),
+	}
+	md := Markdown(Input{
+		Title:           "t",
+		Findings:        findings,
+		FindingStatuses: map[int64]string{4: db.FindingIgnored},
+	})
+	for _, want := range []string{"确认发现：**2** 个", "real-idor", "fixed-ssrf", "研判已排除（误报/重复/忽略）：3 个"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("missing %q in\n%s", want, md)
+		}
+	}
+	for _, gone := range []string{"fp-sqli", "dup-xss", "ignored-by-row"} {
+		if strings.Contains(md, gone) {
+			t.Errorf("triaged finding %q leaked into report:\n%s", gone, md)
+		}
+	}
+
+	allTriaged := Markdown(Input{Title: "t", Findings: []*db.Node{node(2, "high", "fp-sqli", db.FindingFalsePositive)}})
+	if !strings.Contains(allTriaged, "确认发现：**0** 个") || !strings.Contains(allTriaged, "_本次未确认漏洞。_") {
+		t.Errorf("all-triaged report still claims findings:\n%s", allTriaged)
+	}
+}

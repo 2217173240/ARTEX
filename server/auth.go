@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -134,21 +135,48 @@ func loadOrCreateJWTKey(keyDir, dataDir string, legacyKeyDirs ...string) ([]byte
 	return readKey()
 }
 
+// jwtIssuer and jwtAudience go into every new session token. Tokens issued
+// before they were added carry neither claim and remain valid until expiry.
+const (
+	jwtIssuer   = "artex"
+	jwtAudience = "artex-api"
+)
+
 // signJWT issues a 7-day HS256 token for user ARTEX.
 func signJWT(key []byte) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		Issuer:    jwtIssuer,
+		Audience:  jwt.ClaimStrings{jwtAudience},
 		Subject:   "ARTEX",
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
 	}).SignedString(key)
 }
 
+// parseSessionJWT validates signature, HS256 algorithm, expiry, and optional
+// iss/aud claims (legacy tokens lacking iss/aud stay valid until expiry).
+func parseSessionJWT(tokenStr string, key []byte, opts ...jwt.ParserOption) (*jwt.RegisteredClaims, bool) {
+	claims := &jwt.RegisteredClaims{}
+	parserOpts := append([]jwt.ParserOption{jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()})}, opts...)
+	t, err := jwt.ParseWithClaims(tokenStr, claims, func(*jwt.Token) (any, error) {
+		return key, nil
+	}, parserOpts...)
+	if err != nil || !t.Valid {
+		return nil, false
+	}
+	if claims.Issuer != "" && claims.Issuer != jwtIssuer {
+		return nil, false
+	}
+	if len(claims.Audience) > 0 && !slices.Contains(claims.Audience, jwtAudience) {
+		return nil, false
+	}
+	return claims, true
+}
+
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
 func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(*jwt.Token) (any, error) {
-		return key, nil
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
-	return err == nil && t.Valid
+	_, ok := parseSessionJWT(tokenStr, key)
+	return ok
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,

@@ -262,3 +262,107 @@ func TestRemoteMCPLogErrorsQuoted(t *testing.T) {
 		t.Fatal("logMCPFailure definition not found in server package")
 	}
 }
+
+// TestNotifySSRFDelegatesToHTTPSecurity encodes the Round 60 structural gate:
+// notify's dial guard and literal-IP validation must delegate to shared
+// internal/httpsecurity.CheckDialAddress instead of drifting with a duplicate
+// IP allow/block implementation that omits Azure/Alibaba/NAT64 checks or
+// bypasses metadata protection when ARTEX_NOTIFY_ALLOW_LOCAL=1 is set.
+func TestNotifySSRFDelegatesToHTTPSecurity(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join("..", "notify")
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir notify: %v", err)
+	}
+	var dialChecks int
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "CheckDialAddress" {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok && id.Name == "httpsecurity" {
+				dialChecks++
+			}
+			return true
+		})
+	}
+	if dialChecks < 2 {
+		t.Fatalf("expected notify dial guard and URL validator to delegate to httpsecurity.CheckDialAddress (>=2 sites), found %d", dialChecks)
+	}
+}
+
+// TestJWTVerifyEnforcesValidMethods ensures every jwt.Parse / jwt.ParseWithClaims
+// call in the server package explicitly restricts signing methods via
+// jwt.WithValidMethods so algorithm confusion or HS384/HS512 downgrade is impossible.
+func TestJWTVerifyEnforcesValidMethods(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("readdir server: %v", err)
+	}
+	parsedSites := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			var hasJWTParse, hasValidMethods bool
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				id, ok := sel.X.(*ast.Ident)
+				if !ok || id.Name != "jwt" {
+					return true
+				}
+				if sel.Sel.Name == "Parse" || sel.Sel.Name == "ParseWithClaims" {
+					hasJWTParse = true
+				}
+				if sel.Sel.Name == "WithValidMethods" {
+					hasValidMethods = true
+				}
+				return true
+			})
+			if hasJWTParse {
+				parsedSites++
+				if !hasValidMethods {
+					t.Errorf("%s:%s parses JWT without jwt.WithValidMethods", name, fn.Name.Name)
+				}
+			}
+		}
+	}
+	if parsedSites == 0 {
+		t.Fatal("expected to inspect at least one jwt.Parse/ParseWithClaims caller")
+	}
+}

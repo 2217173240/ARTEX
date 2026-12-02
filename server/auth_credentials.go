@@ -173,10 +173,9 @@ func (s *Server) verifyAdminJWT(token, hash string) bool {
 	if len(s.jwtKey) < 32 || hash == "" || token == "" {
 		return false
 	}
-	_, err := jwt.ParseWithClaims(token, &jwt.RegisteredClaims{}, func(*jwt.Token) (any, error) {
-		return adminSigningKey(s.jwtKey, hash), nil
-	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(), jwt.WithSubject("ARTEX"))
-	return err == nil
+	_, ok := parseSessionJWT(token, adminSigningKey(s.jwtKey, hash),
+		jwt.WithExpirationRequired(), jwt.WithSubject("ARTEX"))
+	return ok
 }
 
 // authenticatedAdminHash reads the current credential for every protected

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/idna"
 )
@@ -23,6 +24,8 @@ func AssetInterceptKindLabel(kind string) string {
 		return "IP(全等)"
 	case "exact_url":
 		return "URL(全等)"
+	case "domain_suffix":
+		return "域名(后缀)"
 	case "fuzzy_domain":
 		return "域名(模糊)"
 	case "fuzzy_ip":
@@ -77,15 +80,117 @@ func normalizeDomainForMatch(raw string) string {
 	return s
 }
 
+// CanonicalInterceptDomain lowercases a domain name, strips at most one
+// trailing dot, and maps valid IDNA names to ASCII punycode. It never refuses
+// malformed targets so target matching stays lenient; pattern validation on
+// write lives in ValidInterceptDomain.
+func CanonicalInterceptDomain(s string) string {
+	d, _ := canonicalInterceptDomain(s)
+	return d
+}
+
+func canonicalInterceptDomain(s string) (d string, mapped bool) {
+	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	if d == "" {
+		return "", false
+	}
+	if ascii, err := idna.Lookup.ToASCII(d); err == nil && ascii != "" {
+		return strings.ToLower(ascii), true
+	}
+	return d, false
+}
+
 func normalizeDomainPattern(raw string) string {
-	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), ".")
-	if p == "" {
-		return ""
+	return CanonicalInterceptDomain(raw)
+}
+
+func domainSuffixDomain(s string) string {
+	d := strings.TrimSpace(s)
+	if rest, ok := strings.CutPrefix(d, "*."); ok {
+		return rest
 	}
-	if ascii, err := idna.Lookup.ToASCII(p); err == nil && ascii != "" {
-		return strings.ToLower(strings.TrimRight(ascii, "."))
+	return strings.TrimPrefix(d, ".")
+}
+
+// DomainSuffixPattern canonicalizes a domain_suffix pattern by dropping at most
+// one leading "*." or "." prefix so "*.Example.COM." and ".example.com" normalize
+// to "example.com".
+func DomainSuffixPattern(s string) string {
+	return CanonicalInterceptDomain(domainSuffixDomain(s))
+}
+
+// ValidInterceptDomain validates an exact_domain rule pattern before storage
+// and returns its CanonicalInterceptDomain spelling.
+func ValidInterceptDomain(s string) (string, error) {
+	for _, r := range strings.TrimSpace(s) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("不能包含空白或控制字符")
+		}
 	}
-	return p
+	d, mapped := canonicalInterceptDomain(s)
+	if d == "" {
+		return "", fmt.Errorf("域名不能为空")
+	}
+	if _, err := netip.ParseAddr(d); err == nil {
+		return "", fmt.Errorf("不能填写 IP 地址（请使用 exact_ip 或 cidr）")
+	}
+	labels := strings.Split(d, ".")
+	for _, l := range labels {
+		if l == "" {
+			return "", fmt.Errorf("包含空标签（如前导点、连续点或多余尾点）")
+		}
+	}
+	if len(labels) < 2 {
+		return "", fmt.Errorf("不能仅填写单个标签（请填写完整域名，如 example.com）")
+	}
+	if strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return "", fmt.Errorf("末级标签不能全为数字（请使用 exact_ip 或 cidr）")
+	}
+	if strings.ContainsAny(d, "*/:") {
+		return "", fmt.Errorf("不能包含 URL 或通配符字符（*、/、:）")
+	}
+	if !mapped {
+		for _, r := range d {
+			if r > unicode.MaxASCII {
+				return "", fmt.Errorf("不是有效的国际化域名")
+			}
+		}
+		for _, l := range labels {
+			if strings.HasPrefix(l, "xn--") {
+				return "", fmt.Errorf("包含无效的 punycode 标签：%s", l)
+			}
+		}
+	}
+	return d, nil
+}
+
+// ValidDomainSuffixPattern validates a domain_suffix rule pattern after stripping
+// one leading "*." or "." prefix.
+func ValidDomainSuffixPattern(s string) (string, error) {
+	return ValidInterceptDomain(domainSuffixDomain(s))
+}
+
+// ValidFuzzyDomainPattern validates a fuzzy_domain rule pattern (allowing
+// leading/trailing dots and single labels like ".gov" while rejecting whitespace,
+// controls, and empty internal labels such as "..").
+func ValidFuzzyDomainPattern(s string) (string, error) {
+	t := strings.TrimSpace(s)
+	for _, r := range t {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("不能包含空白或控制字符")
+		}
+	}
+	if strings.Contains(t, "..") {
+		return "", fmt.Errorf("包含空标签（连续点 ..）")
+	}
+	d := CanonicalInterceptDomain(t)
+	if d == "" {
+		return "", fmt.Errorf("域名不能为空")
+	}
+	if strings.Contains(d, "..") {
+		return "", fmt.Errorf("包含空标签（连续点 ..）")
+	}
+	return d, nil
 }
 
 // CanonicalInterceptIP returns the canonical lowercase textual representation
@@ -140,6 +245,16 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 		for _, u := range urls {
 			if strings.TrimSpace(u) == p {
 				return u, true
+			}
+		}
+	case "domain_suffix":
+		want := DomainSuffixPattern(p)
+		if want == "" {
+			return "", false
+		}
+		for _, d := range domains {
+			if nd := normalizeDomainForMatch(d); nd != "" && (nd == want || strings.HasSuffix(nd, "."+want)) {
+				return d, true
 			}
 		}
 	case "fuzzy_domain":

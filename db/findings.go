@@ -65,6 +65,16 @@ func ValidFindingStatus(s string) bool {
 	return false
 }
 
+// IsExcludedTriageStatus reports whether a triaged status marks the finding as
+// non-applicable for deliverables (false positive, duplicate, or ignored).
+func IsExcludedTriageStatus(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case FindingFalsePositive, FindingDuplicate, FindingIgnored:
+		return true
+	}
+	return false
+}
+
 // Finding severity levels (findings.severity).
 const (
 	SeverityCritical = "critical" // 严重

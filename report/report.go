@@ -14,11 +14,12 @@ import (
 
 // Input bundles what the report needs.
 type Input struct {
-	Title       string
-	Goal        string
-	GeneratedAt time.Time
-	AssetCounts map[string]int
-	Findings    []*db.Node
+	Title           string
+	Goal            string
+	GeneratedAt     time.Time
+	AssetCounts     map[string]int
+	Findings        []*db.Node
+	FindingStatuses map[int64]string // optional node_id -> findings.status triage state
 }
 
 type findingView struct {
@@ -27,6 +28,7 @@ type findingView struct {
 	Severity  string
 	Summary   string
 	PoC       string
+	Status    string
 }
 
 func parseFinding(n *db.Node) findingView {
@@ -35,12 +37,13 @@ func parseFinding(n *db.Node) findingView {
 		Name      string `json:"name"`
 		Severity  string `json:"severity"`
 		Summary   string `json:"summary"`
+		Status    string `json:"status"`
 		Evidence  struct {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
-	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
+	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC, p.Status}
 }
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
@@ -60,9 +63,27 @@ func Markdown(in Input) string {
 	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
 	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
+	fs := make([]findingView, 0, len(in.Findings))
+	excluded := 0
+	for _, n := range in.Findings {
+		v := parseFinding(n)
+		status := v.Status
+		if s, ok := in.FindingStatuses[n.ID]; ok && strings.TrimSpace(s) != "" {
+			status = s
+		}
+		if db.IsExcludedTriageStatus(status) {
+			excluded++
+			continue
+		}
+		fs = append(fs, v)
+	}
+
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")
-	fmt.Fprintf(&b, "- 确认发现：**%d** 个\n", len(in.Findings))
+	fmt.Fprintf(&b, "- 确认发现：**%d** 个\n", len(fs))
+	if excluded > 0 {
+		fmt.Fprintf(&b, "- 研判已排除（误报/重复/忽略）：%d 个\n", excluded)
+	}
 	fmt.Fprintf(&b, "- 资产：")
 	var types []string
 	for t := range in.AssetCounts {
@@ -79,13 +100,9 @@ func Markdown(in Input) string {
 
 	// findings
 	fmt.Fprintf(&b, "## 发现\n\n")
-	if len(in.Findings) == 0 {
+	if len(fs) == 0 {
 		b.WriteString("_本次未确认漏洞。_\n\n")
 	} else {
-		fs := make([]findingView, 0, len(in.Findings))
-		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n))
-		}
 		sort.SliceStable(fs, func(i, j int) bool { return severityRank(fs[i].Severity) < severityRank(fs[j].Severity) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
