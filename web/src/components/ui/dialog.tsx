@@ -3,7 +3,7 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
-import { cn, radixOverlayWasOpenAtPointerDown } from "@/lib/utils"
+import { cn, preventDismissUnlessOverlayClick } from "@/lib/utils"
 import { useI18n } from "@/lib/i18n"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
@@ -70,9 +70,7 @@ function DialogContent({
         //  · 弹层收起时焦点移动被 Radix 误判为焦点移出 → target 不是遮罩 → 挡。
         // (onInteractOutside 在指针/焦点两条路径都会触发。)调用方仍可追加逻辑。
         onInteractOutside={(e) => {
-          const target = e.detail.originalEvent.target as Element | null
-          const onOverlay = !!target?.closest?.("[data-slot='dialog-overlay']")
-          if (!onOverlay || radixOverlayWasOpenAtPointerDown()) e.preventDefault()
+          preventDismissUnlessOverlayClick(e, "dialog-overlay")
           onInteractOutside?.(e)
         }}
         className={cn(

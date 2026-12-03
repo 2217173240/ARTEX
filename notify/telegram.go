@@ -203,9 +203,9 @@ func telegramHTML(m Message) (string, int) {
 			telegramEscape(StatusLabel(it.FromStatus)), telegramEscape(StatusLabel(it.ToStatus))))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
-		b.WriteString("\n<b>类型</b>：" + telegramEscape(it.VulnClass))
+		b.WriteString("\n<b>类型</b>：" + telegramEscape(OneLine(it.VulnClass, 0)))
 	}
-	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
+	if a := OneLine(assetLine(it.Assets, maxAssetsShown), 0); a != "" {
 		b.WriteString("\n<b>资产</b>：" + telegramEscape(a))
 	}
 	if s := OneLine(it.Summary, maxSummaryRunes); s != "" {
@@ -221,7 +221,12 @@ func telegramHTML(m Message) (string, int) {
 const telegramReservedRunes = 160
 
 // telegramBatchLine 渲染汇总里的一条（未转义，由调用方统一转义）。
+// 统一拍平成单行，防止不可信的标题或资产包含换行符伪造多条汇总条目。
 func telegramBatchLine(it Item, idx int) string {
+	return OneLine(telegramBatchLineRaw(it, idx), 0)
+}
+
+func telegramBatchLineRaw(it Item, idx int) string {
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
 		return fmt.Sprintf("%d. %s · %s — %s", idx, SeverityLabel(it.Severity), it.Title(), a)
 	}

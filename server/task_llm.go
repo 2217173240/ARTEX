@@ -241,7 +241,7 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 			if profileID == 0 || err == nil || r.s == nil || r.s.llmHealth == nil {
 				return
 			}
-			if !llmpool.ShouldFailover(ctx, err) {
+			if !llmpool.ShouldFailover(ctx, err) || llmpool.IsContentPolicyRefusal(err) {
 				return
 			}
 			hard := llmpool.IsHardFailure(err)

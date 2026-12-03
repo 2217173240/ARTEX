@@ -72,8 +72,9 @@ type scheduleMutation struct {
 	TaskIDs   *[]string `json:"task_ids"`
 }
 
-func decodeScheduleRequest(r *http.Request, item *db.TaskSchedule) error {
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+func decodeScheduleRequest(w http.ResponseWriter, r *http.Request, item *db.TaskSchedule) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	var patch scheduleMutation
 	if err := decoder.Decode(&patch); err != nil {
@@ -127,7 +128,7 @@ func (s *Server) saveSchedule(w http.ResponseWriter, r *http.Request, create boo
 	}
 	id := item.ID
 	previous := *item
-	if err := decodeScheduleRequest(r, item); err != nil {
+	if err := decodeScheduleRequest(w, r, item); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}

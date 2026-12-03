@@ -1014,6 +1014,17 @@ func TestTaskLLMStreamHooksWiredToBreakerRegistry(t *testing.T) {
 		t.Fatalf("transient failure must only degrade: %+v", st)
 	}
 
+	// 内容/安全策略拒绝：允许单池/多池故障转移，但对单 profile 熔断健康度保持中性
+	// （既不累加失败计数也不清除既有失败）。
+	hooks.recordFailure(context.Background(), 11, errors.New(`openai: status 400: {"error":{"code":"cyber_policy"}}`))
+	if st := registry.Get(11); st.Open() || st.Fails != 1 {
+		t.Fatalf("content policy refusal must leave health state untouched: %+v", st)
+	}
+	hooks.recordFailure(context.Background(), 12, errors.New(`azure: status 400: {"code":"content_filter"}`))
+	if st := registry.Get(12); st.Fails != 0 || st.Trips != 0 || st.Open() {
+		t.Fatalf("content policy refusal must not trip healthy profile: %+v", st)
+	}
+
 	// 守卫路径:profileID==0、nil error、ctx 取消都不写状态。
 	empty := llmpool.NewRegistry(nil, nil)
 	guarded := (&taskLLMRuntime{s: &Server{llmHealth: empty}}).streamHooks()

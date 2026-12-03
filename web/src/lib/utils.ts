@@ -23,7 +23,11 @@ function isRadixOverlayOpenNow(): boolean {
       "[data-slot='select-content'][data-state='open']",
       "[role='listbox'][data-state='open']",
       "[data-radix-popper-content-wrapper]",
-      "[aria-expanded='true'][data-state='open']",
+      // Base UI Combobox popup (e.g. New task sheet): open state uses data-open, not data-state.
+      "[data-slot='combobox-content'][data-open]",
+      // Only triggers that announce a popup count; sheet/dialog triggers (aria-haspopup="dialog")
+      // and expanded Collapsible/Accordion controls must not block closing their own overlay.
+      "[aria-haspopup]:not([aria-haspopup='dialog'])[aria-expanded='true'][data-state='open']",
     ].join(","),
   );
 }
@@ -39,10 +43,19 @@ if (typeof document !== "undefined") {
   );
 }
 
-// radixOverlayWasOpenAtPointerDown 返回"最近一次 pointerdown 发生时是否有 Radix 弹层
-// 开着"。抽屉/对话框据此:开着弹层时点遮罩 → 只收弹层、不关自身。
-export function radixOverlayWasOpenAtPointerDown(): boolean {
-  return overlayOpenAtLastPointerDown;
+// The event Radix passes to a Dialog/Sheet onInteractOutside handler (pointer-down-outside or focus-outside).
+type InteractOutsideEvent = { detail: { originalEvent: Event }; preventDefault(): void };
+
+// preventDismissUnlessOverlayClick is the shared onInteractOutside guard of SheetContent and DialogContent.
+// It lets outside interactions close the sheet/dialog only when clicking its own overlay while no
+// popover/combobox was open at that pointerdown.
+export function preventDismissUnlessOverlayClick(
+  e: InteractOutsideEvent,
+  overlaySlot: "sheet-overlay" | "dialog-overlay",
+): void {
+  const target = e.detail.originalEvent.target as Element | null;
+  const onOverlay = !!target?.closest?.(`[data-slot='${overlaySlot}']`);
+  if (!onOverlay || overlayOpenAtLastPointerDown) e.preventDefault();
 }
 
 // copyText 把文本写入剪贴板,返回是否成功。

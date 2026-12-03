@@ -6,10 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,7 +55,7 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req customToolReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -68,6 +71,12 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
 		return
+	}
+	if req.Kind == "http" {
+		if err := validateHTTPToolExec(req.Exec); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	if exist, _ := pg.GetTool(req.Key); exist != nil {
 		writeErr(w, 409, "该 key 已存在(内置或自定义工具)")
@@ -99,7 +108,7 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req customToolReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -110,6 +119,12 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
 		return
+	}
+	if req.Kind == "http" {
+		if err := validateHTTPToolExec(req.Exec); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	if err := pg.UpdateCustomTool(&db.Tool{
 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
@@ -154,7 +169,7 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req testToolReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, "无效的请求体")
 		return
 	}
@@ -494,6 +509,12 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url 为空"), nil
 	}
+	// 带有存储请求头或正文的 HTTP 工具只能向配置时锁定的固定 Origin 发送数据，
+	// 防止模板参数化的主机/端口或跨源重定向将密钥或固定正文转发给第三方。
+	secretOrigin, originErr := httpToolSecretOrigin(spec, rawURL)
+	if originErr != nil {
+		return actool.Errorf(originErr.Error()), nil
+	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
 		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
@@ -508,6 +529,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000), CheckRedirect: httpsecurity.SameOriginRedirect}
+	if secretOrigin != "" {
+		client.CheckRedirect = secretOriginRedirectCheck(secretOrigin, client.CheckRedirect)
+	}
 	tr, err := s.httpProxyTransport(spec)
 	if err != nil {
 		return actool.Errorf("代理配置无效: " + err.Error()), nil
@@ -525,6 +549,115 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}
 	b, _ := json.Marshal(out)
 	return actool.Text(actool.Capture(tc, string(b))), nil
+}
+
+// httpToolHasSecrets reports whether an HTTP tool carries stored header values or
+// body content that must remain bound to a fixed origin.
+func httpToolHasSecrets(spec httpExec) bool {
+	for _, v := range spec.Headers {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return strings.TrimSpace(spec.Body) != ""
+}
+
+// validateHTTPToolExec refuses a secret-bearing HTTP tool whose url authority is
+// parameterized. Stored headers and body would otherwise follow the rendered
+// host to any third party.
+func validateHTTPToolExec(raw json.RawMessage) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var spec httpExec
+	if json.Unmarshal(raw, &spec) != nil {
+		return errors.New("无效的 HTTP 工具配置")
+	}
+	if !httpToolHasSecrets(spec) {
+		return nil
+	}
+	if _, ok := fixedHTTPOrigin(spec.URL); !ok {
+		return errors.New("带有请求头或请求体的 HTTP 工具必须使用固定 Origin：URL 协议、主机与端口不能包含模板参数")
+	}
+	return nil
+}
+
+// httpToolSecretOrigin returns the origin a secret-bearing HTTP tool must stay
+// on, or "" when the tool carries no stored header or body.
+func httpToolSecretOrigin(spec httpExec, rawURL string) (string, error) {
+	if !httpToolHasSecrets(spec) {
+		return "", nil
+	}
+	fixed, ok := fixedHTTPOrigin(spec.URL)
+	if !ok {
+		return "", errors.New("带有请求头或请求体的 HTTP 工具必须使用固定协议、主机与端口（不能包含参数）")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", errors.New("http url 无效")
+	}
+	rendered, err := canonicalOrigin(u)
+	if err != nil || rendered != fixed {
+		return "", fmt.Errorf("带有请求头或请求体的 HTTP 工具渲染后的 URL 必须保持在固定 Origin %s", fixed)
+	}
+	return fixed, nil
+}
+
+// fixedHTTPOrigin returns the canonical origin of a url template whose scheme,
+// host and port are literal.
+func fixedHTTPOrigin(template string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(template))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", false
+	}
+	if strings.ContainsAny(u.Scheme, "{}") || strings.ContainsAny(u.Host, "{}") ||
+		(u.User != nil && strings.ContainsAny(u.User.String(), "{}")) {
+		return "", false
+	}
+	origin, err := canonicalOrigin(u)
+	if err != nil {
+		return "", false
+	}
+	return origin, true
+}
+
+// canonicalOrigin normalizes scheme, host case and default port, so a redirect
+// is same-origin only when it keeps all three.
+func canonicalOrigin(u *url.URL) (string, error) {
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("不支持的协议 %q，仅支持 http 或 https", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return "", errors.New("url 缺少主机名")
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port), nil
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]", nil
+	}
+	return scheme + "://" + host, nil
+}
+
+// secretOriginRedirectCheck refuses a redirect hop that leaves the origin the
+// tool's stored headers and body were configured for.
+func secretOriginRedirectCheck(origin string, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		next, err := canonicalOrigin(req.URL)
+		if err != nil || next != origin {
+			return errors.New("拒绝重定向到不同 Origin：带有请求头或请求体的 HTTP 工具不允许跨源跳转")
+		}
+		if check != nil {
+			return check(req, via)
+		}
+		return nil
+	}
 }
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil

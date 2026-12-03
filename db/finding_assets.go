@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,7 +83,8 @@ func (a *assetRow) coverageNode() CoverageGraphNode {
 func (a *assetRow) label() string {
 	if a.kind == "service" && a.url == "" {
 		if host, port := a.hostPort(); host != "" && port > 0 {
-			return host + ":" + strconv.Itoa(port)
+			host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+			return net.JoinHostPort(host, strconv.Itoa(port))
 		}
 	}
 	n := a.coverageNode()

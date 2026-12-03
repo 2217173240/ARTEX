@@ -1,9 +1,12 @@
 package server
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,24 +127,48 @@ func TestNoHardcodedDisabledThinkingInCompletions(t *testing.T) {
 	}
 }
 
-// TestSQLRowsCheckedForErr encodes the Round 59 structural gate: every
-// sql.Rows iteration loop (for r.Next() with r.Scan) across backend packages
-// must check r.Err() so mid-stream scan/driver truncation cannot silently look
-// like EOF.
+// TestSQLRowsCheckedForErr encodes the Round 59/61 structural gate: every
+// sql.Rows iteration loop (for r.Next() with r.Scan) across all root-module
+// backend Go packages (including evidence, db, server, traffic, agent, report,
+// etc.) must check r.Err() so mid-stream scan/driver truncation cannot silently
+// look like EOF.
 func TestSQLRowsCheckedForErr(t *testing.T) {
 	t.Parallel()
-	dirs := []string{".", filepath.Join("..", "db"), filepath.Join("..", "traffic"), filepath.Join("..", "agent"), filepath.Join("..", "report")}
+	rootDir := ".."
+	rootEntries, err := os.ReadDir(rootDir)
+	if err != nil {
+		t.Fatalf("readdir repo root: %v", err)
+	}
+	skipDirs := map[string]bool{
+		".git": true, ".github": true, "docs": true, "packaging": true,
+		"screenshots": true, "scripts": true, "skills": true,
+		"third_party": true, "web": true,
+	}
+	var dirs []string
+	for _, e := range rootEntries {
+		if !e.IsDir() || skipDirs[e.Name()] || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if e.Name() == "server" {
+			dirs = append(dirs, ".")
+		} else {
+			dirs = append(dirs, filepath.Join(rootDir, e.Name()))
+		}
+	}
 	fset := token.NewFileSet()
+	checkedDirs := 0
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatalf("readdir %s: %v", dir, err)
 		}
+		hasGo := false
 		for _, entry := range entries {
 			name := entry.Name()
 			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 				continue
 			}
+			hasGo = true
 			path := filepath.Join(dir, name)
 			file, err := parser.ParseFile(fset, path, nil, 0)
 			if err != nil {
@@ -211,6 +238,12 @@ func TestSQLRowsCheckedForErr(t *testing.T) {
 				return true
 			})
 		}
+		if hasGo {
+			checkedDirs++
+		}
+	}
+	if checkedDirs < 6 {
+		t.Fatalf("expected dynamic Go package discovery to scan >=6 packages, scanned %d", checkedDirs)
 	}
 }
 
@@ -364,5 +397,150 @@ func TestJWTVerifyEnforcesValidMethods(t *testing.T) {
 	}
 	if parsedSites == 0 {
 		t.Fatal("expected to inspect at least one jwt.Parse/ParseWithClaims caller")
+	}
+}
+
+// TestServerJSONDecodeBoundsBody encodes the Round 61 structural gate: every
+// JSON request-body decoder in server/ must bound r.Body with http.MaxBytesReader
+// (directly or via the bounded decode(w, r, v) helper), preventing unbounded
+// memory allocation on malformed or oversized payloads.
+func TestServerJSONDecodeBoundsBody(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("readdir server: %v", err)
+	}
+	foundDecodeHelper := false
+	isBodyExpr := func(expr ast.Expr) bool {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Body" {
+			return false
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "r" {
+			return true
+		}
+		if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "r" {
+			return true
+		}
+		return false
+	}
+	isMaxBytesCall := func(call *ast.CallExpr) bool {
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "MaxBytesReader" {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == "http"
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		fileHasNewAuthBodyMaxBytes := false
+		if name == "auth_body.go" {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil || fn.Name.Name != "newAuthBody" {
+					continue
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok && isMaxBytesCall(call) {
+						fileHasNewAuthBodyMaxBytes = true
+					}
+					return true
+				})
+			}
+			if !fileHasNewAuthBodyMaxBytes {
+				t.Errorf("auth_body.go: newAuthBody must bound r.Body with http.MaxBytesReader")
+			}
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if fn.Recv == nil && fn.Name.Name == "decode" {
+				foundDecodeHelper = true
+				hasMax := false
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok && isMaxBytesCall(call) {
+						hasMax = true
+					}
+					return true
+				})
+				if !hasMax {
+					t.Errorf("%s: decode helper must bound r.Body with http.MaxBytesReader", name)
+				}
+				continue
+			}
+			var hasMaxBytes bool
+			if name == "auth_body.go" && fn.Recv != nil && fn.Name.Name == "decode" && fileHasNewAuthBodyMaxBytes {
+				hasMaxBytes = true
+			}
+			var unboundedLines []int
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if isMaxBytesCall(call) {
+					hasMaxBytes = true
+					return true
+				}
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "newAuthBody" {
+					hasMaxBytes = true
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "json" && sel.Sel.Name == "NewDecoder" && len(call.Args) == 1 {
+					arg := call.Args[0]
+					if isBodyExpr(arg) {
+						unboundedLines = append(unboundedLines, fset.Position(call.Pos()).Line)
+					} else if innerCall, ok := arg.(*ast.CallExpr); ok {
+						if innerSel, ok := innerCall.Fun.(*ast.SelectorExpr); ok {
+							if innerID, ok := innerSel.X.(*ast.Ident); ok && innerID.Name == "io" && innerSel.Sel.Name == "LimitReader" {
+								unboundedLines = append(unboundedLines, fset.Position(call.Pos()).Line)
+							}
+						}
+					}
+				}
+				return true
+			})
+			if len(unboundedLines) > 0 && !hasMaxBytes {
+				for _, line := range unboundedLines {
+					t.Errorf("%s:%d calls json.NewDecoder on r.Body without http.MaxBytesReader", name, line)
+				}
+			}
+		}
+	}
+	if !foundDecodeHelper {
+		t.Fatal("decode helper not found in server package")
+	}
+}
+
+func TestDecodeBoundsOversizedJSONBody(t *testing.T) {
+	t.Parallel()
+	oversized := strings.NewReader(`{"name":"` + strings.Repeat("a", defaultMaxJSONBodyBytes+1024) + `"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/test", oversized)
+	rec := httptest.NewRecorder()
+	var dst struct {
+		Name string `json:"name"`
+	}
+	err := decode(rec, req, &dst)
+	var maxErr *http.MaxBytesError
+	if !errors.As(err, &maxErr) {
+		t.Fatalf("expected *http.MaxBytesError for oversized JSON body, got %v", err)
+	}
+	if maxErr.Limit != defaultMaxJSONBodyBytes {
+		t.Fatalf("MaxBytesError.Limit = %d, want %d", maxErr.Limit, defaultMaxJSONBodyBytes)
 	}
 }
