@@ -544,3 +544,61 @@ func TestDecodeBoundsOversizedJSONBody(t *testing.T) {
 		t.Fatalf("MaxBytesError.Limit = %d, want %d", maxErr.Limit, defaultMaxJSONBodyBytes)
 	}
 }
+
+// TestLLMRuntimePathsUseSafeTransport encodes the Round 62 structural gate:
+// every production caller in server/ that constructs an LLM provider via
+// NewProvider or NewProviderWithRequestLimiter must pass a config produced by
+// guardModelConfig so runtime completions and profile validation inherit dial-time
+// SSRF controls.
+func TestLLMRuntimePathsUseSafeTransport(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("readdir server: %v", err)
+	}
+	checked := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			var buildsProvider, guardsConfig bool
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				switch sel.Sel.Name {
+				case "NewProvider", "NewProviderWithRequestLimiter":
+					buildsProvider = true
+				case "guardModelConfig":
+					guardsConfig = true
+				}
+				return true
+			})
+			if buildsProvider {
+				checked++
+				if !guardsConfig {
+					t.Errorf("%s:%s builds an LLM provider without guardModelConfig", name, fn.Name.Name)
+				}
+			}
+		}
+	}
+	if checked < 3 {
+		t.Fatalf("expected >=3 server functions building LLM providers, checked %d", checked)
+	}
+}

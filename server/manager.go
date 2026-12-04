@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -391,6 +392,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	// Load the global egress proxy before starting listeners so a read error
+	// fails closed instead of silently falling back to direct egress.
+	if err := m.loadGlobalProxy(pg); err != nil {
+		_ = pg.Close()
+		return nil, err
+	}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -445,15 +452,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
-	// Global egress proxy (default: direct). When capture is on, feed it to the
-	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
-	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
-		m.globalProxy = strings.TrimSpace(v)
-	}
 	if m.traffic != nil {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
+			// Never log raw globalProxy or err (which may quote user:pass).
+			log.Printf("[proxy] 全局代理 %q 无效，已忽略（已剥离凭据，无法解析时为空）", proxyWithoutCredentials(m.globalProxy))
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
@@ -784,6 +786,47 @@ func (m *Manager) ProxyCACert() string {
 		return ""
 	}
 	return m.traffic.CACertPath()
+}
+
+// proxyWithoutCredentials strips any userinfo from a proxy URL for logs and
+// read-only traffic status displays, returning "" if raw cannot be parsed so
+// embedded credentials never leak.
+func proxyWithoutCredentials(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	return u.String()
+}
+
+type globalProxyReader interface {
+	GetSetting(key string) (value string, ok bool, err error)
+}
+
+// loadGlobalProxy reads settingGlobalProxy from g and updates m.globalProxy.
+// An absent setting clears m.globalProxy to direct egress; a read error leaves
+// m.globalProxy untouched and fails closed so startup never falls back to direct.
+func (m *Manager) loadGlobalProxy(g globalProxyReader) error {
+	if g == nil {
+		return fmt.Errorf("read %s: nil settings store", settingGlobalProxy)
+	}
+	v, ok, err := g.GetSetting(settingGlobalProxy)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", settingGlobalProxy, err)
+	}
+	m.mu.Lock()
+	if ok {
+		m.globalProxy = strings.TrimSpace(v)
+	} else {
+		m.globalProxy = ""
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).

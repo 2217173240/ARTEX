@@ -548,7 +548,12 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 			s.provCacheMu.Unlock()
 			return errors.New("llm configuration changed while building provider")
 		}
-		prov, err = cfg.NewProviderWithRequestLimiter(s.requestLimiterForProfileLocked(0))
+		guardedCfg, guardErr := s.guardModelConfig(cfg)
+		if guardErr != nil {
+			s.provCacheMu.Unlock()
+			return guardErr
+		}
+		prov, err = guardedCfg.NewProviderWithRequestLimiter(s.requestLimiterForProfileLocked(0))
 		s.provCacheMu.Unlock()
 		if err != nil {
 			return err
@@ -709,7 +714,11 @@ func (s *Server) installProfileProvider(id int64, generation uint64, cfg agent.C
 	if e := s.provByProfile[id]; e != nil { // lost the race → keep the winner
 		return e.prov, e.cfg, true, nil
 	}
-	prov, err := cfg.NewProviderWithRequestLimiter(s.requestLimiterForProfileLocked(id))
+	guardedCfg, err := s.guardModelConfig(cfg)
+	if err != nil {
+		return nil, agent.Config{}, true, err
+	}
+	prov, err := guardedCfg.NewProviderWithRequestLimiter(s.requestLimiterForProfileLocked(id))
 	if err != nil {
 		return nil, agent.Config{}, true, err
 	}
@@ -1113,8 +1122,8 @@ func (s *Server) Handler() http.Handler {
 	root.Handle("/api/", api)
 	webui := s.webuiHandler()
 	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// Keep the operator console out of cross-origin frames and referrers.
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+		// Keep the operator console out of cross-origin frames, referrers, and off-origin images.
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'; img-src 'self' data: blob:")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		webui.ServeHTTP(w, r)
@@ -1546,8 +1555,16 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
-	// Validate provider construction before persisting it as the active profile.
-	if _, err := cfg.NewProvider(); err != nil {
+	// Validate endpoint, proxy, and provider construction before persisting as active.
+	guardedCfg, err := s.guardModelConfig(cfg)
+	if err != nil {
+		writeErr(w, 400, "provider init failed: "+err.Error())
+		return
+	}
+	if guardedCfg.HTTPTransport != nil {
+		defer guardedCfg.HTTPTransport.CloseIdleConnections()
+	}
+	if _, err := guardedCfg.NewProvider(); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
@@ -3468,9 +3485,16 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	enabled := s.m.TrafficEnabled()
+	// Strip userinfo from globalProxy when capture is off so credentials never
+	// leak in GET /api/traffic while keeping non-credential proxy host display.
+	proxy := proxyWithoutCredentials(s.m.GlobalProxy())
+	if enabled {
+		proxy = tr.ProxyAddr()
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"enabled":   enabled, // reflect the capture toggle
+		"proxy":     proxy,
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,

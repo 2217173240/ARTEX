@@ -97,6 +97,18 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+// applyHeaders attaches configured headers to req. Go's http.Transport ignores
+// Header["Host"], so Host overrides must be assigned to req.Host directly.
+func applyHeaders(req *http.Request, headers map[string]string) {
+	for key, value := range headers {
+		if strings.EqualFold(key, "Host") {
+			req.Host = value
+			continue
+		}
+		req.Header.Set(key, value)
+	}
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
@@ -165,9 +177,7 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 		return nil, errors.New("mcp: invalid SSE URL")
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	for k, v := range cleanHeaders {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, cleanHeaders)
 	resp, err := hc.Do(req)
 	if err != nil {
 		cancel()
@@ -476,9 +486,7 @@ func (c *Client) closeTransport() error {
 		return nil
 	}
 	req.Header.Set("Mcp-Session-Id", sid)
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	c.applyProtocolHeader(req)
 	if resp, err := c.http.Do(req); err == nil {
 		resp.Body.Close()
@@ -575,9 +583,7 @@ func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	c.applyProtocolHeader(req)
 	c.mu.Lock()
 	sid := c.sessionID
@@ -643,9 +649,7 @@ func (c *Client) legacyRoundTrip(ctx context.Context, reqID int, data []byte, ex
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err

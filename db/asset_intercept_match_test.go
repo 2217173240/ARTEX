@@ -126,6 +126,21 @@ func TestAssetInterceptCandidates(t *testing.T) {
 	if r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "10.0.0.0/8", true)}, nil, ips, nil); !ok {
 		t.Fatalf("URL 中的 IP 应被 CIDR 命中, ips=%v rule=%+v", ips, r)
 	}
+
+	// Zone-qualified and expanded IPv6 URL hosts are IPs too, not domains.
+	for _, u := range []string{"http://[fe80::1%25eth0]:8080/x", "http://[FE80:0:0:0:0:0:0:1]/"} {
+		c := &Asset{Type: "service", URL: u}
+		_, cips, _ := c.interceptCandidates()
+		for _, r := range []AssetInterceptRule{
+			rule("exact_ip", "fe80::1", true),
+			rule("fuzzy_ip", "fe80::1", true),
+			rule("cidr", "fe80::/10", true),
+		} {
+			if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{r}, nil, cips, nil); !ok {
+				t.Fatalf("URL %s: %s rule %s missed, ips=%v", u, r.Kind, r.Pattern, cips)
+			}
+		}
+	}
 }
 
 func TestMatchAssetInterceptRulesFuzzyDomainLabelBoundary(t *testing.T) {
@@ -216,6 +231,30 @@ func TestMatchAssetInterceptRulesFuzzyDomainLabelBoundary(t *testing.T) {
 		}
 		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "fe80:", true)}, nil, []string{"FE80::1"}, nil); !ok {
 			t.Fatal("fuzzy_ip should be case-insensitive")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "::1", true)}, nil, []string{"0:0:0:0:0:0:0:1"}, nil); !ok {
+			t.Fatal("fuzzy_ip should match expanded IPv6 spelling")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "::1", true)}, nil, []string{"::0001"}, nil); !ok {
+			t.Fatal("fuzzy_ip should match zero-padded IPv6 spelling")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "0:0:0:0:0:0:0:1", true)}, nil, []string{"::1"}, nil); !ok {
+			t.Fatal("fuzzy_ip should canonicalize whole-address IPv6 rules")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "203.0.113.5", true)}, nil, []string{"::ffff:cb00:7105"}, nil); !ok {
+			t.Fatal("fuzzy_ip should match mapped IPv4")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "fe80::1", true)}, nil, []string{"FE80:0:0:0:0:0:0:1%eth0"}, nil); !ok {
+			t.Fatal("fuzzy_ip should match zone-qualified IPv6")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "10.0.", true)}, nil, []string{"10.0.0.0/8"}, nil); !ok {
+			t.Fatal("fuzzy_ip should preserve partial prefix matching")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_ip", "::1", true)}, nil, []string{"0:0:0:0:0:0:0:2"}, nil); ok {
+			t.Fatal("fuzzy_ip ::1 must not match ::2")
+		}
+		if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "fe80::/10", true)}, nil, []string{"fe80::1%eth0"}, nil); !ok {
+			t.Fatal("cidr should match zone-qualified IPv6")
 		}
 	})
 

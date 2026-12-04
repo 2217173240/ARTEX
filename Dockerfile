@@ -27,7 +27,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 这样容器内 MCP/CLI 首次启动即可用，不再联网下载浏览器。
 # MCP 与 CLI 都依赖此精确 Playwright 版本；浏览器安装器必须使用同一版本，
 # 否则其下载的 Chromium revision 与工具查找的 revision 不一致。
-RUN npm install -g @playwright/mcp@0.0.83 @playwright/cli@0.1.22 playwright@1.64.0-alpha-1790635538000 \
+# 固定版本必须捆绑 Chromium 157.0.8103.50 及以上（以下版本均捆绑 Chromium 159），
+# 并由 server/playwright_pins_test.go 守卫版本下限与 skill 引脚一致性。
+ARG PLAYWRIGHT_MCP_VERSION=0.0.86
+ARG PLAYWRIGHT_CLI_VERSION=0.1.25
+ARG PLAYWRIGHT_VERSION=1.65.1
+RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
