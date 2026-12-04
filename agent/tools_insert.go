@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -31,7 +30,8 @@ func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string)
 	if item.URL != "" {
 		if u, err := url.Parse(item.URL); err == nil {
 			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
+				// Zone-qualified IPv6 literals (e.g. [fe80::1%25eth0]) are IPs, not domains.
+				if db.CanonicalInterceptIP(h) != "" {
 					add(&ips, h)
 				} else {
 					add(&domains, h)

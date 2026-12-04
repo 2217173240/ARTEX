@@ -64,6 +64,9 @@ test("MWG-H4: service asset links enforce http/https allowlist and target=_blank
 
   const md = readWeb("components/markdown.tsx");
   assert.match(md, /rel="noopener noreferrer"/);
+  assert.match(md, /sameOriginImageSrc/);
+  assert.match(md, /httpHref/);
+  assert.match(md, /img:\s*\(/);
 
   const updateCard = readWeb("app/(main)/system/settings/_components/update-card.tsx");
   assert.doesNotMatch(updateCard, /target="_blank"[^>]*rel="noreferrer"/);

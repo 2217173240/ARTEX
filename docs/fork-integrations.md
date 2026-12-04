@@ -1,5 +1,19 @@
 # 同源功能集成
 
+2026-12-05 核查并适配了以下 7 组安全防护、供应链引脚与可靠性改进（Round 62，来源均保留 AGPL-3.0 许可证与作者归属：`BaaRai/ARTEX` PR `#961`、`#959`、`#957`、`#979`、`#988`、`#954`、`#986` 及 `failsafe-security/artex` PR `#28`；均与本仓库共享共同祖先 `ad9f14f140eb240d635c896aceb39ef40af4b2dd`，根 `LICENSE` 对象 `be3f7b28e564e7dd05eaf59d64adba1a4065ac0e`）。
+
+| 来源 | 本仓库的实现与适配边界 |
+|---|---|
+| `BaaRai/ARTEX` [Markdown 图片同源渲染与 CSP 限制 #961](https://github.com/BaaRai/ARTEX/pull/961)（作者 `BaaRai`） | 在 `web/src/lib/markdown-url.ts` 实现 `sameOriginImageSrc`（仅允许同源规范化 `/api/` 与 `/uploads/` 路径，阻断协议相对路径、反斜杠、凭据及编码分隔符）与 `httpHref`，并在 `web/src/components/markdown.tsx` 将外源图片降级为带 `ImageOff` 图标的可点击 `rel="noopener noreferrer"` 链接/标签（保留既有 `MWG-H4` 锚点关系属性）；`server/server.go` 为控制台响应头补充 `img-src 'self' data: blob:`（同步更新 `server/webui_headers_test.go`、`web/src/lib/markdown-url.test.mjs` 与 `modern-web-fixes.test.mjs`）。 |
+| `BaaRai/ARTEX` [LLM 配置保存与运行时 URL/SSRF 护栏 #959](https://github.com/BaaRai/ARTEX/pull/959)（作者 `BaaRai`） | `server/server_mgmt.go` 新增 `guardModelConfig` 并复用既有 `safeLLMTestTransport`，在 `pgSaveProfile`、`setLLM` 保存入口与 `applyLLM`、`installProfileProvider` 运行时构造路径统一执行端点/代理 URL 校验及拨号期 `httpsecurity.NewSafeTransport` 控制（配合 `agent/provider.go` 既有的 `httpsecurity.SameOriginRedirect`）；保留 ARTEX 既有的显式回环本地模型（`localhost`/`127.0.0.1`/`::1`）许可语义，同时拦截云元数据、链路本地、NAT64、未指定/组播地址与非回环域名的 DNS 重绑定回环访问。 |
+| `BaaRai/ARTEX` [`GET /api/traffic` 全局代理凭据脱敏 #957](https://github.com/BaaRai/ARTEX/pull/957)（作者 `BaaRai`） | `server/server.go`（`getTraffic`）在关闭流量录制时改用 `proxyWithoutCredentials(s.m.GlobalProxy())` 剥离 URL `userinfo`（不可解析时回落空串），防止明文口令随看板接口暴露，同时保留 `GET /api/settings` 既有编辑回显契约及无凭据代理主机展示；`traffic.ValidateProxyURL` 错误文本脱敏已由先期轮次覆盖。 |
+| `BaaRai/ARTEX` [`global_proxy` 启动加载 fail-closed 与日志脱敏 #979](https://github.com/BaaRai/ARTEX/pull/979)（作者 `Henglie`） | `server/manager.go` 提取 `globalProxyReader` 与 `loadGlobalProxy`，在 `NewManager` 启动监听器前读取 `global_proxy`，遇到数据库读取错误直接 fail-closed 返回错误而非静默回退直连；`SetUpstreamProxy` 失败警告改用 `proxyWithoutCredentials(m.globalProxy)` 脱敏输出并移除原始 `err`。 |
+| `BaaRai/ARTEX` [升级 Playwright 镜像与 Skill 引脚修复 CVE-2026-125350 #988](https://github.com/BaaRai/ARTEX/pull/988)（作者 `BaaRai`） | `Dockerfile` 改用 `ARG PLAYWRIGHT_MCP_VERSION=0.0.86`、`PLAYWRIGHT_CLI_VERSION=0.1.25`、`PLAYWRIGHT_VERSION=1.65.1`（捆绑 Chromium 159 >= 157.0.8103.50）；同步将 `skills/playwright-cli/SKILL.md` 与 `references/test-generation.md` 锁定至相同精确版本（移除 `npm init playwright@latest`）。 |
+| `BaaRai/ARTEX` [`fuzzy_ip`/CIDR 与带 zone IPv6 URL 主机规范化 #954](https://github.com/BaaRai/ARTEX/pull/954)（作者 `BaaRai`） | `db/asset_intercept_match.go` 在 `fuzzy_ip` 匹配中规范化完整 IP 规则并同时匹配原始串与 `CanonicalInterceptIP(ip)`（保留 `10.0.` 等前缀子串语义），并在 `cidr` 匹配及 `Asset.interceptCandidates`、`agent/tools_insert.go`（`assetInterceptCandidates`）统一改用 `CanonicalInterceptIP` 识别带 zone 的 IPv6 字面量（如 `http://[fe80::1%25eth0]/`）。 |
+| `BaaRai/ARTEX` [#986](https://github.com/BaaRai/ARTEX/pull/986) 与 `failsafe-security/artex` [远端 MCP `Host` 头覆盖修复 #28](https://github.com/failsafe-security/artex/pull/28)（作者 `P4wnda`） | `mcphttp/client.go` 提取 `applyHeaders(req, headers)`，在 `Host`（大小写无关）出现时直接赋值给 `req.Host` 而非被 Go `net/http` 忽略的 `req.Header.Set("Host", ...)`，统一覆盖 `NewSSEWithOptions`、`Close`、`transportRoundTrip` 与 `legacyRoundTrip`。 |
+
+同轮结构化演进（Route 1）在 `server/structural_invariants_test.go` 新增 `TestLLMRuntimePathsUseSafeTransport`（Go AST 守卫 `server/` 中所有 `NewProvider` / `NewProviderWithRequestLimiter` 生产调用经由 `guardModelConfig`），新增 `server/playwright_pins_test.go`（校验 `Dockerfile` Playwright 版本下限与 `skills/**/*.md` 引脚完全一致），并在 `web/src/lib/markdown-url.test.mjs` 与 `modern-web-fixes.test.mjs` 固化 Markdown 外源图片拦截与 CSP 门禁。
+
 2026-12-04 核查并适配了以下 7 组安全防护、可靠性与 UI 交互改进（Round 61，来源均保留 AGPL-3.0 许可证与作者归属：`BaaRai/ARTEX` PR `#939`、`#944`、`#938`、`#918`、`#896`、`#886`、`#882` 及 `callacat/ARTEX` `aebddf06`；均与本仓库共享共同祖先 `ad9f14f140eb240d635c896aceb39ef40af4b2dd`，根 `LICENSE` 对象 `be3f7b28e564e7dd05eaf59d64adba1a4065ac0e`）。
 
 | 来源 | 本仓库的实现与适配边界 |

@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -18,7 +19,7 @@ import (
 func TestConsoleBrowserProtections(t *testing.T) {
 	handler := (&Server{}).Handler()
 	headers := map[string]string{
-		"Content-Security-Policy": "frame-ancestors 'self'",
+		"Content-Security-Policy": "frame-ancestors 'self'; img-src 'self' data: blob:",
 		"X-Frame-Options":         "SAMEORIGIN",
 		"Referrer-Policy":         "same-origin",
 	}
@@ -43,6 +44,29 @@ func TestConsoleBrowserProtections(t *testing.T) {
 	for name := range headers {
 		if got := sent.Get(name); got != "" {
 			t.Errorf("health: unexpected %s = %q", name, got)
+		}
+	}
+}
+
+// TestConsoleCSPImgSrc ensures the operator console sends img-src 'self' data: blob:
+// alongside frame-ancestors 'self' so off-origin Markdown images cannot beacon out.
+func TestConsoleCSPImgSrc(t *testing.T) {
+	handler := (&Server{}).Handler()
+	for _, path := range []string{"/", "/settings/", "/function/findings/detail/"} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+		csp := res.Result().Header.Get("Content-Security-Policy")
+		directives := map[string]string{}
+		for _, d := range strings.Split(csp, ";") {
+			d = strings.TrimSpace(d)
+			name, _, _ := strings.Cut(d, " ")
+			directives[name] = d
+		}
+		if got, want := directives["img-src"], "img-src 'self' data: blob:"; got != want {
+			t.Errorf("%s: CSP img-src = %q, want %q (full policy %q)", path, got, want, csp)
+		}
+		if got, want := directives["frame-ancestors"], "frame-ancestors 'self'"; got != want {
+			t.Errorf("%s: CSP frame-ancestors = %q, want %q (full policy %q)", path, got, want, csp)
 		}
 	}
 }

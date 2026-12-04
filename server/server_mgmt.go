@@ -1925,6 +1925,13 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	routeCfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)
+	if tr, err := safeLLMTestTransport(llm.ResolveBaseURL(routeCfg.Format, routeCfg.BaseURL), routeCfg.Proxy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	} else if tr != nil {
+		tr.CloseIdleConnections()
+	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2106,6 +2113,23 @@ func safeLLMTestTransport(rawBaseURL, rawProxy string) (*http.Transport, error) 
 		allowLoopback = httpsecurity.IsExplicitLoopbackURL(proxyURL.String())
 	}
 	return httpsecurity.NewSafeTransport("llm", allowLoopback, proxyURL, false), nil
+}
+
+// guardModelConfig equips cfg with a dial-time SSRF-guarded HTTPTransport via
+// safeLLMTestTransport (preserving explicit loopback model servers while
+// blocking metadata, link-local, multicast, unspecified, NAT64, and DNS
+// rebinding loopback targets).
+func (s *Server) guardModelConfig(cfg agent.Config) (agent.Config, error) {
+	if cfg.HTTPTransport != nil {
+		return cfg, nil
+	}
+	endpointURL := llm.ResolveBaseURL(cfg.Format, cfg.BaseURL)
+	tr, err := safeLLMTestTransport(endpointURL, cfg.Proxy)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.HTTPTransport = tr
+	return cfg, nil
 }
 
 // pgListModels fetches available models from the provider's API endpoint.

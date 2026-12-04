@@ -277,9 +277,22 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_ip":
+		// Match both the raw written spelling and its canonical IP form (e.g. ::1
+		// matches 0:0:0:0:0:0:0:1 and ::0001). Whole-address rules are canonicalized;
+		// partial prefix rules such as 10.0. keep raw substring matching.
 		lp := strings.ToLower(p)
+		if cp := CanonicalInterceptIP(p); cp != "" {
+			lp = cp
+		}
 		for _, ip := range ips {
-			if ip != "" && strings.Contains(strings.ToLower(ip), lp) {
+			raw := strings.ToLower(strings.TrimSpace(ip))
+			if raw == "" {
+				continue
+			}
+			if strings.Contains(raw, lp) {
+				return ip, true
+			}
+			if cip := CanonicalInterceptIP(raw); cip != "" && strings.Contains(cip, lp) {
 				return ip, true
 			}
 		}
@@ -296,8 +309,11 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			return "", false
 		}
 		for _, ip := range ips {
-			if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
-				return ip, true
+			// Canonical first: net.ParseIP rejects zone-qualified IPv6 literals.
+			if cip := CanonicalInterceptIP(ip); cip != "" {
+				if pip := net.ParseIP(cip); pip != nil && ipnet.Contains(pip) {
+					return ip, true
+				}
 			}
 		}
 	}
@@ -336,7 +352,7 @@ func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
 	if a.URL != "" {
 		if u, err := url.Parse(a.URL); err == nil {
 			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
+				if CanonicalInterceptIP(h) != "" {
 					add(&ips, h)
 				} else {
 					add(&domains, h)
