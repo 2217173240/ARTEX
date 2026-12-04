@@ -3,7 +3,7 @@
 import * as React from "react"
 import { Dialog as SheetPrimitive } from "radix-ui"
 
-import { cn, radixOverlayWasOpenAtPointerDown } from "@/lib/utils"
+import { cn, preventDismissUnlessOverlayClick } from "@/lib/utils"
 import { useI18n } from "@/lib/i18n"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
@@ -65,9 +65,7 @@ function SheetContent({
         data-slot="sheet-content"
         data-side={side}
         onInteractOutside={(e) => {
-          const target = e.detail.originalEvent.target as Element | null
-          const onOverlay = !!target?.closest?.("[data-slot='sheet-overlay']")
-          if (!onOverlay || radixOverlayWasOpenAtPointerDown()) e.preventDefault()
+          preventDismissUnlessOverlayClick(e, "sheet-overlay")
           onInteractOutside?.(e)
         }}
         className={cn(

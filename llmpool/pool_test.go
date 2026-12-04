@@ -440,6 +440,7 @@ func TestShouldFailoverByStatus(t *testing.T) {
 		want   bool
 	}{
 		{400, false}, // bad/over-long request fails identically everywhere
+		{422, true},  // "model not found" from a gateway is profile-specific; handled as transient
 		{401, true}, {402, true}, {403, true}, {404, true},
 		{408, true}, {429, true}, {500, true}, {503, true},
 		{200, false},
@@ -589,8 +590,10 @@ func TestExportedFailureClassifiers(t *testing.T) {
 		{errors.New("anthropic: status 402: credit balance is too low"), true, true},
 		{errors.New("openai: status 401: invalid api key"), true, true},
 		{errors.New("openai: status 404: model not found"), true, true},
+		{errors.New("openai: status 422: invalid_model_error"), true, false},
 		{errors.New("openai: status 429: rate limit exceeded"), true, false},
 		{errors.New("openai: status 500: internal server error"), true, false},
+		{errors.New(`openai: status 400: {"error":{"code":"cyber_policy"}}`), true, false},
 		{errors.New("openai: status 400: invalid request"), false, false},
 		{errors.New("dial tcp: connection reset by peer"), true, false},
 	}
@@ -701,5 +704,81 @@ func TestWindowFilterIncludesMaxTokens(t *testing.T) {
 	got, err = drain(p.Stream(context.Background(), reqNoMax))
 	if err != nil || got != "from-small" {
 		t.Fatalf("without MaxTokens: got=%q err=%v, want from-small", got, err)
+	}
+}
+
+func TestShouldFailoverContentPolicy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"openai cyber_policy", fmt.Errorf(`openai: status 400: {"error":{"code":"cyber_policy"}}`), true},
+		{"openai moderation", fmt.Errorf("openai: status 400: content_policy_violation"), true},
+		{"openai invalid_prompt", fmt.Errorf(`openai: status 400: {"code":"invalid_prompt"}`), true},
+		{"azure content_filter", fmt.Errorf(`azure: status 400: {"code":"content_filter"}`), true},
+		{"openai safety_identifier param", fmt.Errorf("openai: status 400: Unknown parameter: 'safety_identifier'"), false},
+		{"gemini safety_settings param", fmt.Errorf("gemini: status 400: invalid safety_settings"), false},
+		{"plain malformed 400", fmt.Errorf("openai: status 400: bad request"), false},
+		{"gateway 422 invalid_model_error", fmt.Errorf(`openai: status 422: {"error":{"code":"invalid_model_error"}}`), true},
+	}
+	for _, c := range cases {
+		if got := shouldFailover(ctx, c.err); got != c.want {
+			t.Errorf("%s: shouldFailover=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestPoolContentPolicyRefusalFailoverIsHealthNeutral(t *testing.T) {
+	t.Parallel()
+	reg := NewRegistry(nil, nil)
+	refusalProv := &fakeProv{
+		name: "refuser",
+		errs: []error{fmt.Errorf(`openai: status 400: {"error":{"code":"cyber_policy","message":"flagged"}}`)},
+	}
+	fallbackProv := okProv("fallback", "accepted")
+	p := New([]*Member{member(1, "refuser", 10, refusalProv), member(2, "fallback", 5, fallbackProv)}, reg)
+
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil || got != "accepted" {
+		t.Fatalf("Stream failover got=%q err=%v, want accepted", got, err)
+	}
+	if st := reg.Get(1); st.Fails != 0 || st.Trips != 0 || st.Open() {
+		t.Fatalf("Stream refusal modified health state: %+v", st)
+	}
+
+	msg, _, _, cerr := p.Complete(context.Background(), llm.CompletionRequest{})
+	if cerr != nil || len(msg.Content) == 0 || msg.Content[0].Text != "accepted" {
+		t.Fatalf("Complete failover got=%+v err=%v, want accepted", msg, cerr)
+	}
+	if st := reg.Get(1); st.Fails != 0 || st.Trips != 0 || st.Open() {
+		t.Fatalf("Complete refusal modified health state: %+v", st)
+	}
+
+	// Refusal must not clear a prior real failure on record.
+	reg.Trip(1, "openai: status 500: down", false)
+	if _, err := drain(p.Stream(context.Background(), llm.CompletionRequest{})); err != nil {
+		t.Fatalf("Stream after prior fail: %v", err)
+	}
+	if st := reg.Get(1); st.Fails != 1 {
+		t.Fatalf("refusal cleared existing fail counter: %+v", st)
+	}
+}
+
+func TestPool422FailsOverAndTripsTransiently(t *testing.T) {
+	t.Parallel()
+	reg := NewRegistry(nil, nil)
+	badModel := failProv("gw", 422)
+	backup := okProv("backup", "ok")
+	p := New([]*Member{member(1, "gw", 10, badModel), member(2, "backup", 5, backup)}, reg)
+
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil || got != "ok" {
+		t.Fatalf("422 failover got=%q err=%v, want ok", got, err)
+	}
+	if st := reg.Get(1); st.Open() || st.Fails != 1 {
+		t.Fatalf("422 must fail over as transient (1 fail, not immediately open): %+v", st)
 	}
 }

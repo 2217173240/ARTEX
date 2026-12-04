@@ -43,11 +43,16 @@ test("MWG-H2: login terms scroll container is keyboard-focusable and auth layout
   assert.doesNotMatch(setup, /\/logo\.png/);
 });
 
-test("MWG-H3: SheetContent wires radixOverlayWasOpenAtPointerDown guard against accidental drawer close", () => {
+test("MWG-H3: SheetContent and DialogContent wire preventDismissUnlessOverlayClick guard against accidental close", () => {
   const sheet = readWeb("components/ui/sheet.tsx");
-  assert.match(sheet, /radixOverlayWasOpenAtPointerDown/);
+  assert.match(sheet, /preventDismissUnlessOverlayClick/);
   assert.match(sheet, /onInteractOutside/);
-  assert.match(sheet, /data-slot='sheet-overlay'|data-slot="sheet-overlay"/);
+  assert.match(sheet, /"sheet-overlay"/);
+
+  const dialog = readWeb("components/ui/dialog.tsx");
+  assert.match(dialog, /preventDismissUnlessOverlayClick/);
+  assert.match(dialog, /onInteractOutside/);
+  assert.match(dialog, /"dialog-overlay"/);
 });
 
 test("MWG-H4: service asset links enforce http/https allowlist and target=_blank uses noopener noreferrer", () => {
