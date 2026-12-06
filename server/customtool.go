@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -453,6 +454,17 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	return actool.Text(actool.Capture(tc, body)), nil
 }
 
+var pythonSafePathFlagCache sync.Map
+
+func pythonSupportsSafePathFlag(interp string) bool {
+	if v, ok := pythonSafePathFlagCache.Load(interp); ok {
+		return v.(bool)
+	}
+	ok := exec.Command(interp, "-P", "-c", "import sys; assert sys.version_info >= (3, 11)").Run() == nil
+	pythonSafePathFlagCache.Store(interp, ok)
+	return ok
+}
+
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
 // with the params JSON on stdin + scalar params mirrored to TOOL_<NAME> env, and
 // returns combined stdout+stderr (with a timeout/exit note). Standalone + testable.
@@ -475,11 +487,18 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
+	args := []string{tmp}
+	if pythonSupportsSafePathFlag(interp) {
+		args = []string{"-P", tmp}
+	}
+	c := exec.CommandContext(runCtx, interp, args...)
 	configurePythonProcess(c)
 	c.Dir = workDir
 	c.Env = append(processenv.Inherited(os.Environ()), sessionEnv...) // 明确会话配置优先
-	for k, v := range params {                                        // 标量参数镜像成 TOOL_<NAME>
+	// PYTHONSAFEPATH=1 reinforces -P on Python 3.11+ so workspace/.tools files
+	// cannot shadow stdlib imports even if sessionEnv tries to alter PYTHONPATH.
+	c.Env = append(c.Env, "PYTHONSAFEPATH=1")
+	for k, v := range params { // 标量参数镜像成 TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
 			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}

@@ -702,3 +702,42 @@ func TestProxySaveAndTestPathsValidateURL(t *testing.T) {
 		}
 	}
 }
+
+// TestExecPythonSetsSafePath encodes the Round 64 lesson: execPython runs inside
+// an agent-writable workspace and must enforce PYTHONSAFEPATH=1 plus -P safe-path
+// probing so workspace/.tools modules cannot shadow Python stdlib imports.
+func TestExecPythonSetsSafePath(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "customtool.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse customtool.go: %v", err)
+	}
+	foundFn := false
+	hasSafeEnv := false
+	hasFlagProbe := false
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "execPython" || fn.Body == nil {
+			continue
+		}
+		foundFn = true
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && lit.Value == `"PYTHONSAFEPATH=1"` {
+				hasSafeEnv = true
+			}
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "pythonSupportsSafePathFlag" {
+					hasFlagProbe = true
+				}
+			}
+			return true
+		})
+	}
+	if !foundFn {
+		t.Fatal("execPython not found in server/customtool.go")
+	}
+	if !hasSafeEnv || !hasFlagProbe {
+		t.Fatalf("execPython must enforce PYTHONSAFEPATH=1 (got %v) and pythonSupportsSafePathFlag (got %v)", hasSafeEnv, hasFlagProbe)
+	}
+}

@@ -131,15 +131,17 @@ type Client struct {
 	sessionID string
 
 	// legacySSE is the pre-2025 MCP SSE transport used by servers such as GSL5.
-	legacySSE    bool
-	messageURL   string
-	streamBody   io.ReadCloser
-	streamCancel context.CancelFunc
-	streamDone   chan struct{}
-	pendingMu    sync.Mutex
-	pending      map[int]chan rpcResult
-	protocol     string
-	initialized  bool
+	legacySSE     bool
+	messageURL    string
+	streamBody    io.ReadCloser
+	streamCancel  context.CancelFunc
+	streamDone    chan struct{}
+	pendingMu     sync.Mutex
+	pending       map[int]chan rpcResult
+	outputSchemas map[string]map[string]any // tool -> advertised outputSchema, from the last Tools()
+	listTimeout   time.Duration
+	protocol      string
+	initialized   bool
 }
 
 func normalizeHeaders(headers map[string]string) (map[string]string, error) {
@@ -437,29 +439,104 @@ func (c *Client) applyProtocolHeader(req *http.Request) {
 	}
 }
 
-// Tools lists the server's tools and adapts them to CoreTools.
+// Discovery bounds for tools/list paging (variables only so tests can use small values).
+var (
+	maxToolPages    = 100
+	maxToolEntries  = 5000
+	maxCursorBytes  = 4096
+	defaultListWait = 120 * time.Second
+)
+
+// Tools lists every page of the server's tools and adapts them to CoreTools. The catalog is
+// all-or-nothing: it is returned only after every page validated (opaque nextCursor followed
+// to completion, pages, entries and total time bounded, repeated cursors and duplicate tool
+// names rejected). On any failure the error is returned and no partial catalog, so callers keep
+// their previous complete snapshot and can surface the refresh error.
 func (c *Client) Tools(ctx context.Context) ([]actool.CoreTool, error) {
-	raw, err := c.call(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return nil, err
+	ctx, cancel := context.WithTimeout(ctx, c.listBudget())
+	defer cancel()
+	var all []remoteTool
+	names := map[string]bool{}
+	seenCursors := map[string]bool{}
+	cursor := ""
+	for page := 1; ; page++ {
+		if page > maxToolPages {
+			return nil, fmt.Errorf("mcp: tools/list has more than %d pages", maxToolPages)
+		}
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		raw, err := c.call(ctx, "tools/list", params)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: tools/list page %d: %w", page, err)
+		}
+		var res struct {
+			Tools      []remoteTool    `json:"tools"`
+			NextCursor json.RawMessage `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return nil, fmt.Errorf("mcp: tools/list page %d: invalid result: %w", page, err)
+		}
+		for _, rt := range res.Tools {
+			if rt.Name == "" {
+				return nil, fmt.Errorf("mcp: tools/list page %d: tool without a name", page)
+			}
+			if names[rt.Name] {
+				return nil, fmt.Errorf("mcp: tools/list page %d: duplicate tool name %q", page, rt.Name)
+			}
+			if len(all) >= maxToolEntries {
+				return nil, fmt.Errorf("mcp: tools/list has more than %d tools", maxToolEntries)
+			}
+			names[rt.Name] = true
+			all = append(all, rt)
+		}
+		next := ""
+		if jsonFieldPresent(res.NextCursor) {
+			if err := json.Unmarshal(res.NextCursor, &next); err != nil {
+				return nil, fmt.Errorf("mcp: tools/list page %d: nextCursor is not a string", page)
+			}
+		}
+		if next == "" {
+			break // last page
+		}
+		if len(next) > maxCursorBytes {
+			return nil, fmt.Errorf("mcp: tools/list page %d: nextCursor exceeds %d bytes", page, maxCursorBytes)
+		}
+		if seenCursors[next] || next == cursor {
+			return nil, fmt.Errorf("mcp: tools/list page %d: server repeated a cursor", page)
+		}
+		seenCursors[next] = true
+		cursor = next
 	}
-	var res struct {
-		Tools []remoteTool `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, err
-	}
-	out := make([]actool.CoreTool, 0, len(res.Tools))
-	for _, rt := range res.Tools {
+	out := make([]actool.CoreTool, 0, len(all))
+	schemas := map[string]map[string]any{}
+	for _, rt := range all {
 		out = append(out, c.wrap(rt))
+		if rt.OutputSchema != nil {
+			schemas[rt.Name] = rt.OutputSchema
+		}
 	}
+	c.mu.Lock()
+	c.outputSchemas = schemas
+	c.mu.Unlock()
 	return out, nil
+}
+
+// listBudget is the total time allowed for one full tools/list discovery.
+func (c *Client) listBudget() time.Duration {
+	if c.listTimeout > 0 {
+		return c.listTimeout
+	}
+	return defaultListWait
 }
 
 type remoteTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+	// OutputSchema, when advertised, is what a result's structuredContent is validated against.
+	OutputSchema map[string]any `json:"outputSchema"`
 }
 
 func (c *Client) wrap(rt remoteTool) actool.CoreTool {
@@ -476,27 +553,22 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			return permission.AskUser("call MCP tool " + full + "?")
 		},
 		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-			var args any
-			if len(in) > 0 {
-				_ = json.Unmarshal(in, &args)
+			// Malformed input is refused before anything is sent to the remote tool.
+			args, err := outboundArguments(in)
+			if err != nil {
+				return actool.Errorf("Error: " + err.Error()), nil
 			}
 			raw, err := c.call(ctx, "tools/call", map[string]any{"name": rt.Name, "arguments": args})
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
-			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				IsError bool `json:"isError"`
+			res, err := decodeResult(raw, rt.OutputSchema)
+			if err != nil {
+				return actool.Errorf("Error: " + err.Error()), nil
 			}
-			if err := json.Unmarshal(raw, &res); err != nil {
-				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
-			}
-			var text string
-			for _, blk := range res.Content {
-				text += blk.Text
+			text := res.agentText()
+			if text == "" {
+				return actool.Result{IsError: res.IsError}, nil
 			}
 			// 与内置/自定义工具一致：超长输出走 Capture——按会话 MaxOutputChars（默认
 			// 30000）截断，配了 ToolOutputDir 时全量溢写到磁盘只留 head + 指针，避免大
@@ -506,33 +578,51 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 	})
 }
 
-// Call invokes one tool and returns the concatenated text of its content blocks
-// (ScopeSentry answers with a single JSON text block). Unlike the CoreTool wrapper
-// from Tools(), this bypasses the agent permission (AskUser) layer — it is meant
-// for backend batch jobs (e.g. asset sync) that call MCP tools programmatically.
+// Call invokes one tool and returns its text (ScopeSentry answers with a single JSON text
+// block): the concatenated text blocks, or, when there are none, the compact structuredContent
+// JSON. A result with only unsupported content is an error, not an empty success; isError
+// becomes an error carrying the text. Unlike the CoreTool wrapper from Tools(), this bypasses
+// the agent permission (AskUser) layer - it is meant for backend batch jobs (e.g. asset sync)
+// that call MCP tools programmatically. Use CallResult for the full decoded result.
 func (c *Client) Call(ctx context.Context, tool string, args any) (string, error) {
-	raw, err := c.call(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
+	res, err := c.CallResult(ctx, tool, args)
 	if err != nil {
 		return "", err
 	}
-	var res struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		IsError bool `json:"isError"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return "", fmt.Errorf("bad MCP response: %w", err)
-	}
-	var text strings.Builder
-	for _, blk := range res.Content {
-		text.WriteString(blk.Text)
-	}
+	text, terr := res.callText()
 	if res.IsError {
-		return text.String(), fmt.Errorf("mcp tool %q error: %s", tool, text.String())
+		if text == "" {
+			text = strings.Join(res.Segments, "\n")
+		}
+		return text, fmt.Errorf("mcp tool %q error: %s", tool, text)
 	}
-	return text.String(), nil
+	if terr != nil {
+		return "", terr
+	}
+	return text, nil
+}
+
+// CallResult invokes one tool and returns the decoded result (see Result). args must marshal to
+// a JSON object (nil means none); structuredContent is validated against the outputSchema the
+// last successful Tools() advertised for the tool, if any. An isError result is returned with
+// IsError set, not as an error.
+func (c *Client) CallResult(ctx context.Context, tool string, args any) (*Result, error) {
+	data, err := json.Marshal(args)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: encode arguments: %w", err)
+	}
+	arguments, err := outboundArguments(data)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: %w", err)
+	}
+	raw, err := c.call(ctx, "tools/call", map[string]any{"name": tool, "arguments": arguments})
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	schema := c.outputSchemas[tool]
+	c.mu.Unlock()
+	return decodeResult(raw, schema)
 }
 
 // Close terminates the MCP session best-effort (DELETE with the session id, per the

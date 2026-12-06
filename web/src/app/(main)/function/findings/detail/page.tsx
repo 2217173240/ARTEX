@@ -210,13 +210,13 @@ function FindingDetailInner() {
         <TabsContent value="overview" className="mt-0">
           <div className="grid gap-4 lg:grid-cols-3">
             {/* 左栏 */}
-            <div className="flex flex-col gap-4 lg:col-span-2">
+            <div className="flex min-w-0 flex-col gap-4 lg:col-span-2">
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">{uiText("摘要")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <p className="whitespace-pre-wrap text-sm leading-relaxed">
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed [overflow-wrap:anywhere]">
                     {finding.summary || uiText("（无摘要）")}
                   </p>
                 </CardContent>
