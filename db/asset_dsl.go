@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Expr is one leaf DSL clause.
@@ -87,9 +88,14 @@ type tok struct {
 func tokenize(s string) ([]tok, error) {
 	var tokens []tok
 	i := 0
+	leaves := 0
 	for i < len(s) {
-		for i < len(s) && unicode.IsSpace(rune(s[i])) {
-			i++
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
 		}
 		if i >= len(s) {
 			break
@@ -102,25 +108,46 @@ func tokenize(s string) ([]tok, error) {
 			tokens = append(tokens, tok{kind: tkRP})
 			i++
 		default:
-			if expr, end, ok := tryParseFieldExpr(s, i); ok {
+			expr, end, ok, err := tryParseFieldExpr(s, i)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				leaves++
+				if leaves > dslMaxLeaves {
+					return nil, fmt.Errorf("DSL 语法错误：条件数量不能超过 %d 个", dslMaxLeaves)
+				}
 				tokens = append(tokens, tok{kind: tkField, expr: &expr})
 				i = end
 				continue
 			}
-			word, end := readToken(s, i)
-			if word == "" {
-				i++
+			word, end, quoted, err := readToken(s, i)
+			if err != nil {
+				return nil, err
+			}
+			if end <= i {
+				_, size := utf8.DecodeRuneInString(s[i:])
+				i += size
 				continue
 			}
-			switch strings.ToUpper(word) {
-			case "AND":
-				tokens = append(tokens, tok{kind: tkAnd})
-			case "OR":
-				tokens = append(tokens, tok{kind: tkOr})
-			default:
-				e := Expr{Field: "", Op: "=", Value: word}
-				tokens = append(tokens, tok{kind: tkBare, expr: &e})
+			if !quoted {
+				switch strings.ToUpper(word) {
+				case "AND":
+					tokens = append(tokens, tok{kind: tkAnd})
+					i = end
+					continue
+				case "OR":
+					tokens = append(tokens, tok{kind: tkOr})
+					i = end
+					continue
+				}
 			}
+			leaves++
+			if leaves > dslMaxLeaves {
+				return nil, fmt.Errorf("DSL 语法错误：条件数量不能超过 %d 个", dslMaxLeaves)
+			}
+			e := Expr{Field: "", Op: "=", Value: word}
+			tokens = append(tokens, tok{kind: tkBare, expr: &e})
 			i = end
 		}
 	}
@@ -143,8 +170,9 @@ type dslParser struct {
 }
 
 const (
-	dslMaxLen   = 4096
-	dslMaxDepth = 32
+	dslMaxLen    = 4096
+	dslMaxDepth  = 32
+	dslMaxLeaves = 256
 )
 
 func (p *dslParser) peek() tok {
@@ -435,20 +463,20 @@ func buildDSLWhereBase(node *astNode, base int) (string, []any, error) {
 // ── helpers (shared with parser) ─────────────────────────────────────────────
 
 // tryParseFieldExpr tries to parse "field op value" at pos.
-func tryParseFieldExpr(s string, pos int) (Expr, int, bool) {
+func tryParseFieldExpr(s string, pos int) (Expr, int, bool, error) {
 	i := pos
 	if i >= len(s) || !isIdentStart(s[i]) {
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
 	for i < len(s) && isIdentChar(s[i]) {
 		i++
 	}
 	field := strings.ToLower(s[pos:i])
 	if !isKnownField(field) {
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
 	if i >= len(s) {
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
 	var op string
 	switch {
@@ -459,36 +487,50 @@ func tryParseFieldExpr(s string, pos int) (Expr, int, bool) {
 		op = string(s[i])
 		i++
 	default:
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
-	value, end := readToken(s, i)
+	value, end, _, err := readToken(s, i)
+	if err != nil {
+		return Expr{}, pos, false, err
+	}
 	if end == i {
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
-	return Expr{Field: field, Op: op, Value: value}, end, true
+	return Expr{Field: field, Op: op, Value: value}, end, true, nil
 }
 
 // readToken reads a quoted or unquoted token starting at pos.
-func readToken(s string, pos int) (string, int) {
+func readToken(s string, pos int) (string, int, bool, error) {
 	if pos >= len(s) {
-		return "", pos
+		return "", pos, false, nil
 	}
 	if s[pos] == '"' {
+		var buf strings.Builder
 		i := pos + 1
-		for i < len(s) && s[i] != '"' {
-			i++
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				buf.WriteByte(s[i+1])
+				i += 2
+				continue
+			}
+			if s[i] == '"' {
+				return buf.String(), i + 1, true, nil
+			}
+			_, size := utf8.DecodeRuneInString(s[i:])
+			buf.WriteString(s[i : i+size])
+			i += size
 		}
-		val := s[pos+1 : i]
-		if i < len(s) {
-			i++
-		}
-		return val, i
+		return "", pos, true, fmt.Errorf("DSL 语法错误：缺少闭合双引号 '\"'")
 	}
 	i := pos
-	for i < len(s) && !unicode.IsSpace(rune(s[i])) && s[i] != '(' && s[i] != ')' {
-		i++
+	for i < len(s) {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) || r == '(' || r == ')' || r == '"' {
+			break
+		}
+		i += size
 	}
-	return s[pos:i], i
+	return s[pos:i], i, false, nil
 }
 
 func isIdentStart(c byte) bool {
