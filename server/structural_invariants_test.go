@@ -741,3 +741,25 @@ func TestExecPythonSetsSafePath(t *testing.T) {
 		t.Fatalf("execPython must enforce PYTHONSAFEPATH=1 (got %v) and pythonSupportsSafePathFlag (got %v)", hasSafeEnv, hasFlagProbe)
 	}
 }
+
+// TestWindowsPythonBootstrapPreservesSafePath encodes the Round 64 cross-platform
+// lesson: Windows pythonCombinedOutput must resolve the script from the last
+// argument (preserving leading flags like -P) and must not unconditionally
+// overwrite sys.path[0] when Python safe_path is active.
+func TestWindowsPythonBootstrapPreservesSafePath(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("customtool_process_windows.go")
+	if err != nil {
+		t.Fatalf("read customtool_process_windows.go: %v", err)
+	}
+	src := string(raw)
+	if strings.Contains(src, "c.Args[1])") {
+		t.Errorf("customtool_process_windows.go must read script path from c.Args[len(c.Args)-1], not c.Args[1]")
+	}
+	if !strings.Contains(src, "c.Args[len(c.Args)-1]") {
+		t.Errorf("customtool_process_windows.go must extract script path from c.Args[len(c.Args)-1]")
+	}
+	if !strings.Contains(src, "safe_path") {
+		t.Errorf("customtool_process_windows.go pythonJobBootstrap must guard sys.path[0] assignment on safe_path")
+	}
+}

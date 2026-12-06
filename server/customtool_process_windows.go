@@ -20,7 +20,8 @@ const pythonJobBootstrap = `import sys,runpy,os
 sys.stdin.buffer.read(1)
 p=sys.argv[1]
 sys.argv=[p]
-sys.path[0]=os.path.dirname(p)
+if not getattr(sys.flags,'safe_path',False):
+    sys.path[0]=os.path.dirname(p)
 runpy.run_path(p,run_name="__main__")`
 
 type pythonGateReader struct {
@@ -42,11 +43,16 @@ func pythonCombinedOutput(ctx context.Context, c *exec.Cmd) ([]byte, error) {
 		}
 		return windows.TerminateJobObject(job, 1)
 	}
-	script, err := filepath.Abs(c.Args[1])
+	script, err := filepath.Abs(c.Args[len(c.Args)-1])
 	if err != nil {
 		return nil, err
 	}
-	c.Args = []string{c.Args[0], "-c", pythonJobBootstrap, script}
+	flags := c.Args[1 : len(c.Args)-1]
+	newArgs := make([]string, 0, 1+len(flags)+3)
+	newArgs = append(newArgs, c.Args[0])
+	newArgs = append(newArgs, flags...)
+	newArgs = append(newArgs, "-c", pythonJobBootstrap, script)
+	c.Args = newArgs
 	ready := make(chan struct{})
 	c.Stdin = pythonGateReader{ready, io.MultiReader(bytes.NewReader([]byte{1}), c.Stdin)}
 	var output bytes.Buffer
