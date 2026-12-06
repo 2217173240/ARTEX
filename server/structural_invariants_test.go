@@ -602,3 +602,103 @@ func TestLLMRuntimePathsUseSafeTransport(t *testing.T) {
 		t.Fatalf("expected >=3 server functions building LLM providers, checked %d", checked)
 	}
 }
+
+// TestAssetDSLUsesUTF8RuneDecoding encodes Round 63 lesson: db/asset_dsl.go must
+// decode UTF-8 runes rather than casting single bytes into unicode.IsSpace,
+// which corrupts multi-byte CJK/UTF-8 tokens whose trailing byte equals 0x85/0xA0.
+func TestAssetDSLUsesUTF8RuneDecoding(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	path := filepath.Join("..", "db", "asset_dsl.go")
+	f, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	usesDecodeRune := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkg, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if pkg.Name == "utf8" && sel.Sel.Name == "DecodeRuneInString" {
+			usesDecodeRune = true
+		}
+		if pkg.Name == "unicode" && sel.Sel.Name == "IsSpace" && len(call.Args) == 1 {
+			if conv, ok := call.Args[0].(*ast.CallExpr); ok {
+				if id, ok := conv.Fun.(*ast.Ident); ok && id.Name == "rune" {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d calls unicode.IsSpace(rune(...)) on a raw byte; decode runes with utf8.DecodeRuneInString", pos.Filename, pos.Line)
+				}
+			}
+		}
+		return true
+	})
+	if !usesDecodeRune {
+		t.Fatalf("expected %s to use utf8.DecodeRuneInString", path)
+	}
+}
+
+// TestProxySaveAndTestPathsValidateURL encodes Round 63 lesson: custom HTTP tools
+// and WebSearch settings/probe paths must validate explicit proxy URLs upfront
+// via traffic.ValidateProxyURL rather than allowing broken URLs to fail late or
+// silently fall back to direct egress.
+func TestProxySaveAndTestPathsValidateURL(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("readdir server: %v", err)
+	}
+	required := map[string]bool{
+		"validateHTTPToolExec": false,
+		"SetWebSearch":         false,
+		"testWebSearch":        false,
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if _, tracked := required[fn.Name.Name]; !tracked {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				pkg, ok := sel.X.(*ast.Ident)
+				if ok && pkg.Name == "traffic" && sel.Sel.Name == "ValidateProxyURL" {
+					required[fn.Name.Name] = true
+				}
+				return true
+			})
+		}
+	}
+	for fnName, ok := range required {
+		if !ok {
+			t.Errorf("server function %s must validate proxy URLs via traffic.ValidateProxyURL", fnName)
+		}
+	}
+}

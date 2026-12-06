@@ -562,9 +562,12 @@ func httpToolHasSecrets(spec httpExec) bool {
 	return strings.TrimSpace(spec.Body) != ""
 }
 
+const errCustomToolInvalidProxy = "http 工具的代理 URL 无效，请使用 http://、https:// 或 socks5:// 并包含主机名"
+
 // validateHTTPToolExec refuses a secret-bearing HTTP tool whose url authority is
-// parameterized. Stored headers and body would otherwise follow the rendered
-// host to any third party.
+// parameterized, as well as any HTTP tool carrying an invalid proxy URL. Stored
+// headers and body would otherwise follow the rendered host to any third party,
+// and an invalid proxy URL would fail or misroute at execution time.
 func validateHTTPToolExec(raw json.RawMessage) error {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
@@ -572,6 +575,12 @@ func validateHTTPToolExec(raw json.RawMessage) error {
 	var spec httpExec
 	if json.Unmarshal(raw, &spec) != nil {
 		return errors.New("无效的 HTTP 工具配置")
+	}
+	if p := strings.TrimSpace(spec.Proxy); p != "" {
+		if _, err := traffic.ValidateProxyURL(p); err != nil {
+			// Do not quote the raw proxy URL, which may carry user:pass credentials.
+			return errors.New(errCustomToolInvalidProxy)
+		}
 	}
 	if !httpToolHasSecrets(spec) {
 		return nil

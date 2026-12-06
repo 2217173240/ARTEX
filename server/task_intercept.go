@@ -1,6 +1,8 @@
 package server
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -182,6 +184,10 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "rule not found")
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}

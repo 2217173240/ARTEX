@@ -3913,6 +3913,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			backend = *req.WebSearchBackend
 		}
 		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
+			if errors.Is(err, errInvalidWebSearchProxy) {
+				writeErr(w, 400, err.Error())
+				return
+			}
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -3957,6 +3961,12 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
 	// what's shown — including an intentional "clear proxy to test direct" before saving.
 	proxy := strings.TrimSpace(req.Proxy)
+	if proxy != "" {
+		if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": errInvalidWebSearchProxy.Error(), "backend": backend})
+			return
+		}
+	}
 	// API keys are secrets the form omits when already saved, so fall back to stored.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {

@@ -567,15 +567,27 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
 }
 
+// proxyAddrUnusable reports whether a non-empty proxy address cannot be
+// parsed with a host; Norma's fetch client falls back to direct egress on an
+// unparsable proxy URL, so callers must fail closed before handing it off.
+func proxyAddrUnusable(raw string) bool {
+	u, err := url.Parse(raw)
+	return err != nil || u.Host == ""
+}
+
 // WebSearchOpts returns the config as the agent-package struct the server pushes
-// into each agent. Disabled when off, or when a keyed backend is selected without
-// its key (so a half-configured backend never silently drops the tool at session build).
+// into each agent. Disabled when off, when a keyed backend is selected without
+// its key, or when a legacy saved search proxy cannot be parsed (avoiding a
+// silent direct-egress fallback).
 func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	on, backend, braveKey, tavilyKey, proxy := m.WebSearch()
 	if on && backend == "brave-free" && strings.TrimSpace(braveKey) == "" {
 		on = false
 	}
 	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
+		on = false
+	}
+	if on && proxy != "" && proxyAddrUnusable(proxy) {
 		on = false
 	}
 	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
@@ -600,6 +612,9 @@ func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
 	return p.BaseURL, p.APIKey, p.Model
 }
 
+// errInvalidWebSearchProxy avoids quoting the raw proxy URL, which may contain credentials.
+var errInvalidWebSearchProxy = errors.New("搜索代理 URL 无效，请使用 http://、https:// 或 socks5:// 并包含主机名（留空表示直连）")
+
 // SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
 // proxy are each left untouched when nil (so toggling the switch doesn't wipe a saved
 // key/proxy; pass a pointer to "" to clear). Callers must rebuild agents (applyLLM)
@@ -608,6 +623,11 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	backend = strings.TrimSpace(backend)
 	if backend == "" {
 		backend = defaultWebSearchBackend
+	}
+	if proxy != nil && strings.TrimSpace(*proxy) != "" {
+		if _, err := traffic.ValidateProxyURL(*proxy); err != nil {
+			return errInvalidWebSearchProxy
+		}
 	}
 	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
 		return err

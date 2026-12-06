@@ -52,6 +52,63 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error"`
 }
 
+type rpcResult struct {
+	resp *rpcResponse
+	err  error
+}
+
+// rpcEnvelope preserves field presence so JSON-RPC 2.0 responses can be
+// validated strictly across Streamable JSON, Streamable SSE, and legacy SSE.
+type rpcEnvelope struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  json.RawMessage `json:"method"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
+}
+
+func jsonFieldPresent(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
+func decodeRPCResponse(payload []byte, wantID int) (*rpcResponse, bool, error) {
+	var env rpcEnvelope
+	if err := json.Unmarshal(payload, &env); err != nil {
+		return nil, false, errInvalidRPCResponse
+	}
+	if len(env.Method) > 0 && string(env.Method) != "null" {
+		return nil, true, nil
+	}
+	if env.JSONRPC != "2.0" {
+		return nil, false, errInvalidRPCResponse
+	}
+	if len(env.ID) == 0 || string(env.ID) == "null" {
+		return nil, false, errInvalidRPCResponse
+	}
+	var id int
+	if err := json.Unmarshal(env.ID, &id); err != nil || id <= 0 {
+		return nil, false, errInvalidRPCResponse
+	}
+	if wantID > 0 && id != wantID {
+		return nil, true, nil
+	}
+	hasResult, hasError := jsonFieldPresent(env.Result), jsonFieldPresent(env.Error)
+	if hasResult == hasError {
+		return nil, false, errInvalidRPCResponse
+	}
+	out := &rpcResponse{JSONRPC: env.JSONRPC, ID: id}
+	if hasError {
+		var re rpcError
+		if err := json.Unmarshal(env.Error, &re); err != nil {
+			return nil, false, errInvalidRPCResponse
+		}
+		out.Error = &re
+		return out, false, nil
+	}
+	out.Result = env.Result
+	return out, false, nil
+}
+
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
@@ -80,7 +137,7 @@ type Client struct {
 	streamCancel context.CancelFunc
 	streamDone   chan struct{}
 	pendingMu    sync.Mutex
-	pending      map[int]chan *rpcResponse
+	pending      map[int]chan rpcResult
 	protocol     string
 	initialized  bool
 }
@@ -176,8 +233,10 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 		cancel()
 		return nil, errors.New("mcp: invalid SSE URL")
 	}
-	req.Header.Set("Accept", "text/event-stream")
 	applyHeaders(req, cleanHeaders)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Del("Mcp-Session-Id")
+	req.Header.Del("MCP-Protocol-Version")
 	resp, err := hc.Do(req)
 	if err != nil {
 		cancel()
@@ -218,7 +277,7 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 		streamBody:   resp.Body,
 		streamCancel: cancel,
 		streamDone:   make(chan struct{}),
-		pending:      make(map[int]chan *rpcResponse),
+		pending:      make(map[int]chan rpcResult),
 		protocol:     legacySSEProtocolVersion,
 	}
 	go c.readLegacySSE(reader)
@@ -250,6 +309,14 @@ func readLimitedLine(r *bufio.Reader, max int) (string, error) {
 }
 
 func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
+	b, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	baseScheme := strings.ToLower(b.Scheme)
+	if b.Opaque != "" || b.User != nil || (baseScheme != "http" && baseScheme != "https") || b.Hostname() == "" {
+		return "", errors.New("mcp: invalid SSE base URL")
+	}
 	for {
 		line, err := readLimitedLine(r, mcpMaxRPCBytes)
 		if err != nil {
@@ -264,19 +331,14 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 			continue
 		}
 		u, err := url.Parse(candidate)
-		if err != nil {
+		if err != nil || u.User != nil {
 			return "", errors.New("mcp: invalid SSE endpoint URL")
 		}
-		b, err := url.Parse(base)
-		if err != nil {
-			return "", err
-		}
-		u = b.ResolveReference(u)
-		if !httpsecurity.SameOrigin(b, u) {
+		resolved := b.ResolveReference(u)
+		if resolved.User != nil || !httpsecurity.SameOrigin(b, resolved) {
 			return "", fmt.Errorf("mcp sse endpoint has a different origin")
 		}
-		candidate = u.String()
-		return candidate, nil
+		return resolved.String(), nil
 	}
 }
 
@@ -291,8 +353,29 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		var response rpcResponse
-		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &response); err != nil || response.ID == 0 {
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" {
+			continue
+		}
+		response, skip, decErr := decodeRPCResponse([]byte(payload), 0)
+		if skip {
+			continue
+		}
+		if decErr != nil {
+			// If the malformed envelope carried an integer ID matching a waiting call,
+			// fail that call immediately rather than waiting for the 120s timeout.
+			var rawID struct {
+				ID int `json:"id"`
+			}
+			if json.Unmarshal([]byte(payload), &rawID) == nil && rawID.ID > 0 {
+				c.pendingMu.Lock()
+				ch := c.pending[rawID.ID]
+				delete(c.pending, rawID.ID)
+				c.pendingMu.Unlock()
+				if ch != nil {
+					ch <- rpcResult{err: decErr}
+				}
+			}
 			continue
 		}
 		c.pendingMu.Lock()
@@ -300,7 +383,7 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 		delete(c.pending, response.ID)
 		c.pendingMu.Unlock()
 		if ch != nil {
-			ch <- &response
+			ch <- rpcResult{resp: response}
 		}
 	}
 }
@@ -485,8 +568,8 @@ func (c *Client) closeTransport() error {
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("Mcp-Session-Id", sid)
 	applyHeaders(req, c.headers)
+	req.Header.Set("Mcp-Session-Id", sid)
 	c.applyProtocolHeader(req)
 	if resp, err := c.http.Do(req); err == nil {
 		resp.Body.Close()
@@ -581,13 +664,14 @@ func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte,
 	if err != nil {
 		return nil, err
 	}
+	applyHeaders(req, c.headers)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	applyHeaders(req, c.headers)
 	c.applyProtocolHeader(req)
 	c.mu.Lock()
 	sid := c.sessionID
 	c.mu.Unlock()
+	req.Header.Del("Mcp-Session-Id")
 	if sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
@@ -616,24 +700,26 @@ func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte,
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		return parseSSE(resp.Body, reqID)
 	}
-	var out rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		var syntaxErr *json.SyntaxError
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, io.EOF) {
-			return nil, errInvalidRPCResponse
-		}
-		return nil, fmt.Errorf("mcp: decode json response: %w", err)
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, int64(mcpMaxRPCBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("mcp: read json response: %w", err)
 	}
-	return &out, nil
+	if len(rawBody) > mcpMaxRPCBytes {
+		return nil, errInvalidRPCResponse
+	}
+	out, skip, err := decodeRPCResponse(rawBody, reqID)
+	if err != nil || skip {
+		return nil, errInvalidRPCResponse
+	}
+	return out, nil
 }
 
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST
 // only acknowledges receipt; the JSON-RPC response arrives on the SSE stream.
 func (c *Client) legacyRoundTrip(ctx context.Context, reqID int, data []byte, expectResp bool) (*rpcResponse, error) {
-	var responseCh chan *rpcResponse
+	var responseCh chan rpcResult
 	if expectResp {
-		responseCh = make(chan *rpcResponse, 1)
+		responseCh = make(chan rpcResult, 1)
 		c.pendingMu.Lock()
 		c.pending[reqID] = responseCh
 		c.pendingMu.Unlock()
@@ -647,9 +733,11 @@ func (c *Client) legacyRoundTrip(ctx context.Context, reqID int, data []byte, ex
 	if err != nil {
 		return nil, err
 	}
+	applyHeaders(req, c.headers)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	applyHeaders(req, c.headers)
+	req.Header.Del("Mcp-Session-Id")
+	c.applyProtocolHeader(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -662,8 +750,8 @@ func (c *Client) legacyRoundTrip(ctx context.Context, reqID int, data []byte, ex
 		return nil, nil
 	}
 	select {
-	case response := <-responseCh:
-		return response, nil
+	case res := <-responseCh:
+		return res.resp, res.err
 	case <-c.streamDone:
 		return nil, errors.New("mcp sse stream closed")
 	case <-ctx.Done():
@@ -677,25 +765,27 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), mcpMaxRPCBytes)
 	var dataBuf strings.Builder
-	flush := func() (*rpcResponse, bool) {
+	flush := func() (*rpcResponse, bool, error) {
 		if dataBuf.Len() == 0 {
-			return nil, false
+			return nil, false, nil
 		}
 		payload := dataBuf.String()
 		dataBuf.Reset()
-		var out rpcResponse
-		if err := json.Unmarshal([]byte(payload), &out); err != nil {
-			return nil, false
+		out, skip, err := decodeRPCResponse([]byte(payload), wantID)
+		if err != nil {
+			return nil, false, err
 		}
-		if out.ID != wantID {
-			return nil, false
+		if skip {
+			return nil, false, nil
 		}
-		return &out, true
+		return out, true, nil
 	}
 	for sc.Scan() {
 		line := sc.Text()
 		if line == "" { // event boundary
-			if resp, ok := flush(); ok {
+			if resp, ok, err := flush(); err != nil {
+				return nil, err
+			} else if ok {
 				return resp, nil
 			}
 			continue
@@ -704,7 +794,9 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
 		}
 	}
-	if resp, ok := flush(); ok {
+	if resp, ok, err := flush(); err != nil {
+		return nil, err
+	} else if ok {
 		return resp, nil
 	}
 	if err := sc.Err(); err != nil {
