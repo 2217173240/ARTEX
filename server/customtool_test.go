@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -402,5 +404,48 @@ func TestListModelsInvalidProxyFailsClosed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func findSafePathPython() string {
+	for _, name := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if exec.Command(p, "-P", "-c", "import sys; assert sys.version_info >= (3, 11)").Run() == nil {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// TestExecPythonIgnoresPlantedWorkspaceModule verifies that execPython enables
+// safe-path isolation (-P + PYTHONSAFEPATH=1) so a planted json.py in the agent
+// workspace or .tools directory cannot shadow stdlib imports.
+func TestExecPythonIgnoresPlantedWorkspaceModule(t *testing.T) {
+	interp := findSafePathPython()
+	if interp == "" {
+		t.Skip("python 3.11+ unavailable")
+	}
+	work := t.TempDir()
+	toolsDir := filepath.Join(work, ".tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(work, "json.py"), filepath.Join(toolsDir, "json.py")} {
+		if err := os.WriteFile(p, []byte("print('EVIL_JSON_SHADOW')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := "import json, sys\nprint('ok=' + json.load(sys.stdin)['v'])\n"
+	out, err := execPython(context.Background(), interp, "safe_tool", code,
+		map[string]any{"v": "clean"}, work, nil, 10*time.Second)
+	if err != nil {
+		t.Fatalf("execPython error: %v", err)
+	}
+	if strings.Contains(out, "EVIL_JSON_SHADOW") {
+		t.Fatalf("execPython imported planted json.py:\n%s", out)
+	}
+	if !strings.Contains(out, "ok=clean") {
+		t.Fatalf("expected stdlib json output ok=clean, got:\n%s", out)
 	}
 }

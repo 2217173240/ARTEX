@@ -24,6 +24,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ApprovalDetail } from "@/components/approval-records";
+import {
+  computeVirtualWindow,
+  type Group,
+  type GroupSnapshot,
+  groupContainsSeq,
+  groupKeyOf,
+  updateGroupedSteps,
+  VIRTUALIZE_THRESHOLD,
+} from "@/lib/transcript-groups";
 import type { Activity, InterceptPending } from "@/lib/types";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
@@ -69,61 +78,7 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
   return [ref, inView];
 }
 
-// A tool group pairs a tool_use with its matching tool_result (by tool_use_id);
-// a run of consecutive conversational steps (text/thinking/result) from the same
-// agent is one "message".
-type Group =
-  | { type: "user"; key: number; step: Activity; intent?: boolean }
-  | { type: "answer"; key: number; step: Activity }
-  | { type: "round"; key: number; label: string }
-  | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
-  | { type: "msg"; key: number; worker: string; steps: Activity[] }
-  | { type: "intercept"; key: number; step: Activity };
-
-function groupSteps(steps: Activity[], chat: boolean): Group[] {
-  const out: Group[] = [];
-  const byToolId = new Map<string, Extract<Group, { type: "tool" }>>();
-  for (const s of steps) {
-    if (s.kind === "usage") continue; // live token-usage marker — not a rendered step
-    if (s.kind === "round") {
-      out.push({ type: "round", key: s.seq, label: s.summary || "新一轮" }); // planner round boundary
-      continue;
-    }
-    if (s.kind === "intercept_request") {
-      out.push({ type: "intercept", key: s.seq, step: s });
-      continue;
-    }
-    if (s.kind === "user" || s.kind === "intent") {
-      // human turn OR the LLM-generated intent leading a worker session — both are
-      // right-aligned bubbles; `intent` swaps the avatar to a non-human icon.
-      out.push({ type: "user", key: s.seq, step: s, intent: s.kind === "intent" });
-      continue;
-    }
-    // In a chat (main agent) the assistant's text/result IS the answer — render it
-    // full (markdown), never collapsed. thinking still folds into a compact block.
-    if (s.kind === "result" || (chat && s.kind === "text")) {
-      out.push({ type: "answer", key: s.seq, step: s });
-      continue;
-    }
-    if (s.kind === "tool_use") {
-      const g: Extract<Group, { type: "tool" }> = { type: "tool", key: s.seq, worker: s.worker, use: s };
-      if (s.tool_use_id) byToolId.set(s.tool_use_id, g);
-      out.push(g);
-      continue;
-    }
-    if (s.kind === "tool_result") {
-      // bind to its tool_use by id (NOT adjacency — tools can run in parallel)
-      const g = s.tool_use_id ? byToolId.get(s.tool_use_id) : undefined;
-      if (g && !g.result) g.result = s;
-      else out.push({ type: "tool", key: s.seq, worker: s.worker, result: s }); // orphan result
-      continue;
-    }
-    const last = out[out.length - 1];
-    if (last && last.type === "msg" && last.worker === s.worker) last.steps.push(s);
-    else out.push({ type: "msg", key: s.seq, worker: s.worker, steps: [s] });
-  }
-  return out;
-}
+// Group and incremental updateGroupedSteps live in @/lib/transcript-groups.
 
 const kindLabel = (k: string) => (k === "thinking" ? "推理" : k === "result" ? "总结" : "说明");
 
@@ -178,7 +133,13 @@ function toolInputText(tool: string, raw: string): string {
 // InterceptCard renders an inline intercept_request approval card. The pending_id
 // is extracted from the summary (format: "工具 X 请求审批 (#N)") so buttons are
 // available immediately without waiting for the detail load.
-function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
+const InterceptCard = React.memo(function InterceptCard({
+  step,
+  getDetail,
+}: {
+  step: Activity;
+  getDetail: (seq: number) => Promise<string>;
+}) {
   const { t: uiText } = useI18n();
   // extract pending_id from summary: "工具 Bash 请求审批 (#42)"
   const pendingId = React.useMemo(() => {
@@ -350,12 +311,12 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
       ) : null}
     </div>
   );
-}
+});
 
 // ToolBlock renders ONE tool call: the command and its result bound into a single
 // row (collapsed shows the command + a status/result preview; expand shows the
 // full input AND output together). Lazy-loads both details on expand.
-function ToolBlock({
+const ToolBlock = React.memo(function ToolBlock({
   group,
   getDetail,
   showWorker,
@@ -485,11 +446,11 @@ function ToolBlock({
       )}
     </section>
   );
-}
+});
 
 // MessageBlock renders a coalesced agent message (merged streaming text/thinking/
 // result fragments into one block) so the conversation reads as messages, not rows.
-function MessageBlock({
+const MessageBlock = React.memo(function MessageBlock({
   group,
   getDetail,
   showWorker,
@@ -555,7 +516,7 @@ function MessageBlock({
       )}
     </div>
   );
-}
+});
 
 // UserRow renders a right-aligned chat bubble: either a human turn (the message you
 // sent the main agent) or, in a worker session, the LLM-generated intent that leads
@@ -588,7 +549,7 @@ function parseUserBody(body: string): { text: string; attachments: MsgAttachment
   return { text: body, attachments: [] };
 }
 
-function UserRow({
+const UserRow = React.memo(function UserRow({
   step,
   intent,
   getDetail,
@@ -648,12 +609,18 @@ function UserRow({
       </div>
     </div>
   );
-}
+});
 
 // AnswerBlock renders the agent's FINAL answer (kind="result") in full — never
 // collapsed. The summary is a truncated first line, so the full text is pulled
 // from the detail and shown inline.
-function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
+const AnswerBlock = React.memo(function AnswerBlock({
+  step,
+  getDetail,
+}: {
+  step: Activity;
+  getDetail: (seq: number) => Promise<string>;
+}) {
   const [ref, inView] = useInView();
   const [full, setFull] = React.useState<string | null>(null);
   React.useEffect(() => {
@@ -687,6 +654,71 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
       <ActivityTime ts={step.ts} />
     </div>
   );
+});
+
+const VirtualRow = React.memo(function VirtualRow({
+  itemKey,
+  onMeasure,
+  children,
+}: {
+  itemKey: string;
+  onMeasure: (key: string, height: number) => void;
+  children: React.ReactNode;
+}) {
+  const rowRef = React.useRef<HTMLDivElement | null>(null);
+  React.useLayoutEffect(() => {
+    const el = rowRef.current;
+    if (!el) return;
+    const report = () => {
+      const h = el.getBoundingClientRect().height;
+      if (h > 0) onMeasure(itemKey, h);
+    };
+    report();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [itemKey, onMeasure]);
+  return <div ref={rowRef}>{children}</div>;
+});
+
+function renderGroupNode(
+  g: Group,
+  getDetail: (seq: number) => Promise<string>,
+  showWorker: boolean,
+  focusedSeq: number | undefined,
+): React.ReactNode {
+  const key = groupKeyOf(g);
+  if (g.type === "round") {
+    return (
+      <div key={key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
+        <span className="h-px flex-1 bg-border" />
+        {g.label}
+        <span className="h-px flex-1 bg-border" />
+      </div>
+    );
+  }
+  if (g.type === "user") {
+    return <UserRow key={key} step={g.step} intent={g.intent} getDetail={getDetail} />;
+  }
+  if (g.type === "answer") {
+    return <AnswerBlock key={key} step={g.step} getDetail={getDetail} />;
+  }
+  if (g.type === "tool") {
+    return (
+      <ToolBlock
+        key={key}
+        group={g}
+        getDetail={getDetail}
+        showWorker={showWorker}
+        focused={focusedSeq != null && g.use?.seq === focusedSeq}
+      />
+    );
+  }
+  if (g.type === "intercept") {
+    return <InterceptCard key={key} step={g.step} getDetail={getDetail} />;
+  }
+  return <MessageBlock key={key} group={g} getDetail={getDetail} showWorker={showWorker} />;
 }
 
 // ExecView renders an agent execution replay (planner / worker / main agent) in
@@ -706,41 +738,153 @@ function ExecView({
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
 }) {
-  const showWorker = React.useMemo(() => new Set(activity.map((a) => a.worker)).size > 1, [activity]);
-  const groups = React.useMemo(() => groupSteps(activity, !!chat), [activity, chat]);
+  const groupSnapRef = React.useRef<GroupSnapshot | null>(null);
+  const groups = React.useMemo(() => {
+    const next = updateGroupedSteps(groupSnapRef.current, activity, !!chat);
+    groupSnapRef.current = next;
+    return next.groups;
+  }, [activity, chat]);
+
+  const showWorker = React.useMemo(() => {
+    let first: string | undefined;
+    for (let i = 0; i < activity.length; i++) {
+      const w = activity[i].worker;
+      if (first === undefined) first = w;
+      else if (w !== first) return true;
+    }
+    return false;
+  }, [activity]);
+
   // default detail fetcher: the task-scoped activity endpoint. The chat page passes
   // its own (conversation-scoped) fetcher instead.
   const getDetail = React.useCallback(
     (seq: number) => (fetchDetail ? fetchDetail(seq) : api.activityDetail(seq, taskId).then((r) => r.detail ?? "")),
     [fetchDetail, taskId],
   );
+
+  const shouldVirtualize = groups.length >= VIRTUALIZE_THRESHOLD;
+  const listRef = React.useRef<HTMLDivElement | null>(null);
+  const heightsRef = React.useRef<Map<string, number>>(new Map());
+  const [measureVer, setMeasureVer] = React.useState(0);
+  const measureRafRef = React.useRef<number | null>(null);
+  const [vpState, setVpState] = React.useState<{ scrollTop: number; viewportHeight: number; hasViewport: boolean }>({
+    scrollTop: 0,
+    viewportHeight: 0,
+    hasViewport: true,
+  });
+
+  const onMeasure = React.useCallback((key: string, height: number) => {
+    const prev = heightsRef.current.get(key);
+    if (prev !== undefined && Math.abs(prev - height) < 1) return;
+    heightsRef.current.set(key, height);
+    if (heightsRef.current.size > 6000) {
+      const iter = heightsRef.current.keys();
+      for (let i = 0; i < 1000; i++) {
+        const k = iter.next().value;
+        if (k === undefined) break;
+        heightsRef.current.delete(k);
+      }
+    }
+    if (measureRafRef.current === null) {
+      const schedule =
+        typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame
+          : (cb: () => void) => setTimeout(cb, 16) as unknown as number;
+      measureRafRef.current = schedule(() => {
+        measureRafRef.current = null;
+        setMeasureVer((v) => v + 1);
+      });
+    }
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (measureRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = null;
+      }
+    };
+  }, []);
+
+  React.useLayoutEffect(() => {
+    if (!shouldVirtualize) return;
+    const listEl = listRef.current;
+    const vp = (listEl?.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null) ?? null;
+    if (!listEl || !vp) {
+      setVpState((prev) => (prev.hasViewport ? { scrollTop: 0, viewportHeight: 0, hasViewport: false } : prev));
+      return;
+    }
+    let raf: number | null = null;
+    const read = () => {
+      const vpRect = vp.getBoundingClientRect();
+      const listRect = listEl.getBoundingClientRect();
+      const listOffsetTop = listRect.top - vpRect.top + vp.scrollTop;
+      const relScrollTop = Math.max(0, vp.scrollTop - listOffsetTop);
+      const viewportHeight = vp.clientHeight;
+      setVpState((prev) =>
+        prev.hasViewport && Math.abs(prev.scrollTop - relScrollTop) < 4 && Math.abs(prev.viewportHeight - viewportHeight) < 2
+          ? prev
+          : { scrollTop: relScrollTop, viewportHeight, hasViewport: true },
+      );
+    };
+    const scheduleRead = () => {
+      if (raf !== null) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        read();
+      });
+    };
+    read();
+    vp.addEventListener("scroll", scheduleRead, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(scheduleRead);
+      ro.observe(vp);
+    }
+    return () => {
+      if (raf !== null) cancelAnimationFrame(raf);
+      vp.removeEventListener("scroll", scheduleRead);
+      ro?.disconnect();
+    };
+  }, [shouldVirtualize]);
+
+  const focusIndex = React.useMemo(() => {
+    if (focusedSeq == null) return -1;
+    return groups.findIndex((g) => groupContainsSeq(g, focusedSeq));
+  }, [groups, focusedSeq]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: measureVer intentionally recomputes window spacers after item height measurements settle.
+  const win = React.useMemo(() => {
+    if (!shouldVirtualize || !vpState.hasViewport) return null;
+    return computeVirtualWindow({
+      groups,
+      measuredHeights: heightsRef.current,
+      scrollTop: vpState.scrollTop,
+      viewportHeight: vpState.viewportHeight,
+      focusIndex,
+    });
+  }, [shouldVirtualize, vpState.hasViewport, vpState.scrollTop, vpState.viewportHeight, groups, focusIndex, measureVer]);
+
+  if (!win) {
+    return (
+      <div ref={listRef} className="flex flex-col">
+        {groups.map((g) => renderGroupNode(g, getDetail, showWorker, focusedSeq))}
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col">
-      {groups.map((g) =>
-        g.type === "round" ? (
-          <div key={"r" + g.key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
-            <span className="h-px flex-1 bg-border" />
-            {g.label}
-            <span className="h-px flex-1 bg-border" />
-          </div>
-        ) : g.type === "user" ? (
-          <UserRow key={"u" + g.key} step={g.step} intent={g.intent} getDetail={getDetail} />
-        ) : g.type === "answer" ? (
-          <AnswerBlock key={"a" + g.key} step={g.step} getDetail={getDetail} />
-        ) : g.type === "tool" ? (
-          <ToolBlock
-            key={"t" + g.key}
-            group={g}
-            getDetail={getDetail}
-            showWorker={showWorker}
-            focused={focusedSeq != null && g.use?.seq === focusedSeq}
-          />
-        ) : g.type === "intercept" ? (
-          <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
-        ) : (
-          <MessageBlock key={"m" + g.key} group={g} getDetail={getDetail} showWorker={showWorker} />
-        ),
-      )}
+    <div ref={listRef} className="flex flex-col">
+      {win.topSpacerPx > 0 && <div aria-hidden="true" style={{ height: win.topSpacerPx }} />}
+      {groups.slice(win.startIndex, win.endIndex).map((g) => {
+        const key = groupKeyOf(g);
+        return (
+          <VirtualRow key={key} itemKey={key} onMeasure={onMeasure}>
+            {renderGroupNode(g, getDetail, showWorker, focusedSeq)}
+          </VirtualRow>
+        );
+      })}
+      {win.bottomSpacerPx > 0 && <div aria-hidden="true" style={{ height: win.bottomSpacerPx }} />}
     </div>
   );
 }

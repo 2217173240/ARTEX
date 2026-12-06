@@ -702,3 +702,64 @@ func TestProxySaveAndTestPathsValidateURL(t *testing.T) {
 		}
 	}
 }
+
+// TestExecPythonSetsSafePath encodes the Round 64 lesson: execPython runs inside
+// an agent-writable workspace and must enforce PYTHONSAFEPATH=1 plus -P safe-path
+// probing so workspace/.tools modules cannot shadow Python stdlib imports.
+func TestExecPythonSetsSafePath(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "customtool.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse customtool.go: %v", err)
+	}
+	foundFn := false
+	hasSafeEnv := false
+	hasFlagProbe := false
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "execPython" || fn.Body == nil {
+			continue
+		}
+		foundFn = true
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && lit.Value == `"PYTHONSAFEPATH=1"` {
+				hasSafeEnv = true
+			}
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "pythonSupportsSafePathFlag" {
+					hasFlagProbe = true
+				}
+			}
+			return true
+		})
+	}
+	if !foundFn {
+		t.Fatal("execPython not found in server/customtool.go")
+	}
+	if !hasSafeEnv || !hasFlagProbe {
+		t.Fatalf("execPython must enforce PYTHONSAFEPATH=1 (got %v) and pythonSupportsSafePathFlag (got %v)", hasSafeEnv, hasFlagProbe)
+	}
+}
+
+// TestWindowsPythonBootstrapPreservesSafePath encodes the Round 64 cross-platform
+// lesson: Windows pythonCombinedOutput must resolve the script from the last
+// argument (preserving leading flags like -P) and must not unconditionally
+// overwrite sys.path[0] when Python safe_path is active.
+func TestWindowsPythonBootstrapPreservesSafePath(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("customtool_process_windows.go")
+	if err != nil {
+		t.Fatalf("read customtool_process_windows.go: %v", err)
+	}
+	src := string(raw)
+	if strings.Contains(src, "c.Args[1])") {
+		t.Errorf("customtool_process_windows.go must read script path from c.Args[len(c.Args)-1], not c.Args[1]")
+	}
+	if !strings.Contains(src, "c.Args[len(c.Args)-1]") {
+		t.Errorf("customtool_process_windows.go must extract script path from c.Args[len(c.Args)-1]")
+	}
+	if !strings.Contains(src, "safe_path") {
+		t.Errorf("customtool_process_windows.go pythonJobBootstrap must guard sys.path[0] assignment on safe_path")
+	}
+}

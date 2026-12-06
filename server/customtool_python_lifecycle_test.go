@@ -35,7 +35,8 @@ func TestPythonLifecycleNormalAndStartFailure(t *testing.T) {
 	body, err := execPython(context.Background(), p, "normal", `import json,os,sys
 p=json.load(sys.stdin)
 print(p['value'],os.environ['TOOL_VALUE'],os.environ['FIXTURE_ENV'],os.getcwd())
-print(len(sys.argv)==1,sys.argv[0]==__file__,os.path.realpath(sys.path[0])==os.path.realpath(os.path.dirname(__file__)))
+safe_ok=(not sys.flags.safe_path if sys.version_info < (3, 11) else bool(getattr(sys.flags, 'safe_path', False)) and os.path.realpath(os.path.dirname(__file__)) not in [os.path.realpath(x) for x in sys.path]) if hasattr(sys.flags, 'safe_path') else os.path.realpath(sys.path[0])==os.path.realpath(os.path.dirname(__file__))
+print(len(sys.argv)==1,sys.argv[0]==__file__,safe_ok)
 print(p['unicode'])`, map[string]any{"value": "fixture", "unicode": "参数-é"}, t.TempDir(), []string{"FIXTURE_ENV=isolated", "PYTHONIOENCODING=utf-8"}, time.Second*5)
 	if err != nil || !strings.Contains(body, "fixture fixture isolated") || !strings.Contains(body, "True True True") || !strings.Contains(body, "参数-é") || strings.Contains(body, "[exit:") {
 		t.Fatalf("normal output %q, err %v", body, err)

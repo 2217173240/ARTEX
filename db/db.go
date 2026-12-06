@@ -324,6 +324,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV4(); err != nil {
 		return fmt.Errorf("seed intercept rules v4: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		return fmt.Errorf("seed intercept rules v5: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -391,7 +394,23 @@ const (
 	legacyRecursiveForceDeletePattern      = `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
 	recursiveForceDeletePattern            = `(?i)(?:^|[\s;|&("'])(?:/[^\s"']*/)?rm\b.{0,120}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|(?:-[a-z]*r\b|--recursive\b).{0,80}(?:-[a-z]*f\b|--force\b)|(?:-[a-z]*f\b|--force\b).{0,80}(?:-[a-z]*r\b|--recursive\b)|--recursive\b|--no-preserve-root)`
 	legacyDestructiveSystemCommandsPattern = `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`
-	destructiveSystemCommandsPattern       = `(?i)(?:(?:/[^\s"']*/)?rm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|(?:-[a-z]*r|--recursive).{0,40}(?:-[a-z]*f|--force)|(?:-[a-z]*f|--force).{0,40}(?:-[a-z]*r|--recursive))\s+/|\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs|blkdiscard)\b|\bdd\b.{0,40}\bif=|:\(\)\s*\{|\b(?:shutdown|reboot|halt|poweroff)\b|>\s*/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk))`
+	v4DestructiveSystemCommandsPattern     = `(?i)(?:(?:/[^\s"']*/)?rm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|(?:-[a-z]*r|--recursive).{0,40}(?:-[a-z]*f|--force)|(?:-[a-z]*f|--force).{0,40}(?:-[a-z]*r|--recursive))\s+/|\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs|blkdiscard)\b|\bdd\b.{0,40}\bif=|:\(\)\s*\{|\b(?:shutdown|reboot|halt|poweroff)\b|>\s*/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk))`
+	destructiveSystemCommandsPattern       = `(?i)(?:(?:/[^\s"']*/)?rm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|(?:-[a-z]*r|--recursive).{0,40}(?:-[a-z]*f|--force)|(?:-[a-z]*f|--force).{0,40}(?:-[a-z]*r|--recursive))\s+/|\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs|blkdiscard)\b|\bdd\b.{0,40}\bif=|:\(\)\s*\{|\b(?:shutdown|reboot|halt|poweroff)\b|>[|&]?\s*(?:\\?"|')?/dev/(?:(?:sd[a-z]{1,3}|x?vd[a-z]{1,2}|hd[a-z])\d*\b|nvme\d|mmcblk\d|disk))`
+
+	oldKillAllProcessesPattern = `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`
+	killAllProcessesPattern    = `\bkill\s+(?i:-(?:9|KILL|SIGKILL)|-[sn]\s+(?:9|KILL|SIGKILL)|--signal[=\s]+(?:9|KILL|SIGKILL))\s+(?:--\s+)?-1\b|\bkillall\s+-9\b`
+
+	oldFlushFirewallPattern = `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`
+	flushFirewallPattern    = `\biptables(?:\s+-[^\s|&;"\\]*(?:\s+[^-\s|&;"\\][^\s|&;"\\]*)?){0,8}?\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`
+
+	oldCurlDeletePattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`
+	curlDeletePattern    = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:(?-i:-[0-46BGIJLMNORSVZafgijklnpqsv#]*X)\s*DELETE\b|--request[=\s]+DELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`
+
+	oldPythonHTTPDeletePattern = `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`
+	pythonHTTPDeletePattern    = `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(|\brequest\s*\((?:\s|\\[nrt])*\\?['"]DELETE\\?['"]`
+
+	oldJSDeleteMethodPattern = `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`
+	jsDeleteMethodPattern    = `(?i)axios\.delete\s*\(|method\\?['"]?\s*[:=]\s*\\?['"]DELETE\\?['"]`
 )
 
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
@@ -470,7 +489,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] 杀死全部进程",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`,
+			pattern:  killAllProcessesPattern,
 			action:   "deny",
 			message:  "禁止 kill -9 -1 或 killall -9（杀死所有进程）",
 			priority: 100,
@@ -488,7 +507,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] 清空防火墙规则",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`,
+			pattern:  flushFirewallPattern,
 			action:   "deny",
 			message:  "禁止清空防火墙规则（iptables -F / nft flush）",
 			priority: 100,
@@ -539,7 +558,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] curl / wget 发送 DELETE 请求",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
+			pattern:  curlDeletePattern,
 			action:   "deny",
 			message:  "禁止通过 curl/wget 发送 HTTP DELETE 请求，可能删除目标系统数据",
 			priority: 80,
@@ -548,7 +567,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
+			pattern:  pythonHTTPDeletePattern,
 			action:   "deny",
 			message:  "禁止使用 Python HTTP 客户端发送 DELETE 请求",
 			priority: 80,
@@ -557,7 +576,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
+			pattern:  jsDeleteMethodPattern,
 			action:   "deny",
 			message:  "禁止在脚本中声明并发送 HTTP DELETE 请求",
 			priority: 80,
@@ -692,4 +711,37 @@ func (d *DB) seedDefaultInterceptRulesV4() error {
 		}
 	}
 	return d.SetSetting("intercept_default_rules_v4", "done")
+}
+
+// seedDefaultInterceptRulesV5 widens six built-in deny rules in place to catch
+// equivalent command spellings (curl --request=DELETE / -sX DELETE without
+// catching -x proxy, kill -KILL / --signal=KILL -1, iptables options before
+// -F/--flush, quoted/append disk redirects, Python .request("DELETE", ...), and
+// JSON-escaped method="DELETE"). Only untouched rows matching the old seed text
+// are updated; operator edits, disabled flags, and deletions are preserved.
+func (d *DB) seedDefaultInterceptRulesV5() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v5"); v == "done" {
+		return nil
+	}
+	upgrades := []struct {
+		name       string
+		oldPattern string
+		newPattern string
+	}{
+		{"[内置] curl / wget 发送 DELETE 请求", oldCurlDeletePattern, curlDeletePattern},
+		{"[内置] 杀死全部进程", oldKillAllProcessesPattern, killAllProcessesPattern},
+		{"[内置] 清空防火墙规则", oldFlushFirewallPattern, flushFirewallPattern},
+		{"[内置] 破坏性系统命令", v4DestructiveSystemCommandsPattern, destructiveSystemCommandsPattern},
+		{"[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）", oldPythonHTTPDeletePattern, pythonHTTPDeletePattern},
+		{"[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）", oldJSDeleteMethodPattern, jsDeleteMethodPattern},
+	}
+	for _, u := range upgrades {
+		if _, err := d.Exec(
+			`UPDATE intercept_rules SET pattern = $1 WHERE name = $2 AND pattern = $3`,
+			u.newPattern, u.name, u.oldPattern,
+		); err != nil {
+			return fmt.Errorf("rule %q: %w", u.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v5", "done")
 }
