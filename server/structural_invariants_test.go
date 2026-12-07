@@ -763,3 +763,160 @@ func TestWindowsPythonBootstrapPreservesSafePath(t *testing.T) {
 		t.Errorf("customtool_process_windows.go pythonJobBootstrap must guard sys.path[0] assignment on safe_path")
 	}
 }
+
+// TestAssetAndScopeStoreCanonicalNetworks encodes Round 65 lessons (#1130/#1126):
+// db/assets.go IP upserts must canonicalize req.IP via canonicalAssetIP before
+// writing text/cidr columns, and db/task_scope.go AddAgentScope must store
+// ipnet.String() instead of unnormalized CIDR input with host bits or v4-mapped IPv6.
+func TestAssetAndScopeStoreCanonicalNetworks(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	assetsFile, err := parser.ParseFile(fset, filepath.Join("..", "db", "assets.go"), nil, 0)
+	if err != nil {
+		t.Fatalf("parse db/assets.go: %v", err)
+	}
+	wantUpserts := map[string]bool{
+		"UpsertIP":           false,
+		"UpsertHTTPService":  false,
+		"UpsertOtherService": false,
+		"UpsertEndpoint":     false,
+	}
+	for _, decl := range assetsFile.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		if _, tracked := wantUpserts[fn.Name.Name]; !tracked {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "canonicalAssetIP" {
+				wantUpserts[fn.Name.Name] = true
+			}
+			return true
+		})
+	}
+	for fnName, ok := range wantUpserts {
+		if !ok {
+			t.Errorf("db/assets.go:%s must canonicalize req.IP via canonicalAssetIP", fnName)
+		}
+	}
+
+	scopeFile, err := parser.ParseFile(fset, filepath.Join("..", "db", "task_scope.go"), nil, 0)
+	if err != nil {
+		t.Fatalf("parse db/task_scope.go: %v", err)
+	}
+	foundScope := false
+	usesCanonicalNet := false
+	for _, decl := range scopeFile.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "AddAgentScope" || fn.Body == nil {
+			continue
+		}
+		foundScope = true
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+				return true
+			}
+			lhs, ok := as.Lhs[0].(*ast.SelectorExpr)
+			if !ok || lhs.Sel.Name != "Net" {
+				return true
+			}
+			call, ok := as.Rhs[0].(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "ipnet" {
+					usesCanonicalNet = true
+				}
+			}
+			return true
+		})
+	}
+	if !foundScope || !usesCanonicalNet {
+		t.Fatalf("db/task_scope.go:AddAgentScope must store ts.Net = ipnet.String() (found=%v canonical=%v)", foundScope, usesCanonicalNet)
+	}
+}
+
+// TestNotifyRenderersUseWithSeverityHelper encodes Round 65 lesson (#1113):
+// item/title renderers in notify/ must go through withSeverity / withSeverityEscaped
+// (or explicit empty check in htmlItem) so empty severities drop separators and
+// free-text severities are escaped in Markdown channels.
+func TestNotifyRenderersUseWithSeverityHelper(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	for _, rel := range []string{"markdown.go", "feishu.go", "telegram.go"} {
+		path := filepath.Join("..", "notify", rel)
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if fn.Name.Name == "markdownBatchIntro" {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "SeverityLabel" {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d (%s) calls SeverityLabel directly; use withSeverity / withSeverityEscaped", path, pos.Line, fn.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+}
+
+// TestTrafficGetPreservesSpilledBlobPointer encodes Round 65 lesson (#1124):
+// traffic_get must clip via clipRaw rather than raw clip so spilled @blob sha256
+// pointers survive preview truncation.
+func TestTrafficGetPreservesSpilledBlobPointer(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	path := filepath.Join("..", "traffic", "traffic.go")
+	f, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	clipRawCalls := 0
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "Tools" || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			id, ok := call.Fun.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch id.Name {
+			case "clip":
+				pos := fset.Position(call.Pos())
+				t.Errorf("%s:%d calls raw clip() inside Tools(); use clipRaw() to preserve @blob pointers", path, pos.Line)
+			case "clipRaw":
+				clipRawCalls++
+			}
+			return true
+		})
+	}
+	if clipRawCalls < 2 {
+		t.Fatalf("expected traffic_get in %s to call clipRaw() for both request and response, got %d", path, clipRawCalls)
+	}
+}

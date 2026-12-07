@@ -41,16 +41,18 @@ func stripHostPort(v string) string {
 }
 
 // ipToHostCIDR turns a bare IP into its single-host CIDR (/32 or /128). "" if invalid.
+// The address is written in canonical form: an IPv4-mapped IPv6 address as its
+// IPv4 address, IPv6 in lower case and compressed. The cidr cast rejects a v4
+// prefix length on an IPv6 spelling, and one network must have one key.
 func ipToHostCIDR(ip string) string {
-	ip = strings.TrimSpace(ip)
-	p := net.ParseIP(ip)
+	p := net.ParseIP(strings.TrimSpace(ip))
 	if p == nil {
 		return ""
 	}
-	if p.To4() != nil {
-		return ip + "/32"
+	if v4 := p.To4(); v4 != nil {
+		return v4.String() + "/32"
 	}
-	return ip + "/128"
+	return p.String() + "/128"
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -212,7 +214,9 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if bits == 128 && ones < 32 {
 			return ts, fmt.Errorf("网段过宽(IPv6 需 >= /32): %s", value)
 		}
-		ts.Net = v
+		// Store the canonical network, not the typed string: PostgreSQL cidr
+		// casts reject host bits right of the mask (e.g. 192.168.1.10/24).
+		ts.Net = ipnet.String()
 	case "icp", "keyword":
 		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
 		if err != nil {

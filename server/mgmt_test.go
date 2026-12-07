@@ -18,8 +18,13 @@ func TestMgmtAPI(t *testing.T) {
 	if m.pg == nil {
 		t.Skip("postgres unavailable — skipping management API test")
 	}
+	// New starts background loops (including notification delivery) on this context.
+	// Leaving them running on an open DB causes TestNotify* races in the same package run.
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { m.Close() })
+	t.Cleanup(cancel)
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := New(ctx, m, td, td, td)
 	h := s.Handler()
 	tok, err := signAdminJWTForTest(t, s)
 	if err != nil {

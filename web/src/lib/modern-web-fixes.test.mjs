@@ -218,4 +218,20 @@ test("LH-01..LH-06: Lighthouse & axe-core accessibility and light-mode contrast 
   assert.match(table, /data-slot="table-container"[\s\S]{0,300}tabIndex=\{scrollProps\.tabIndex \?\? 0\}/);
   assert.match(table, /focus-visible:ring-2/);
   assert.match(logs, /tabIndex=\{0\}[\s\S]{0,80}role="log"[\s\S]{0,80}aria-label=\{uiText\("运行日志"\)\}/);
+
+  // R65/BaaRai#1093: System settings drawers must stay full-width on narrow viewports without vw/min-w pinching.
+  for (const [rel, maxClass] of [
+    ["app/(main)/system/tools/page.tsx", "sm:max-w-lg!"],
+    ["app/(main)/system/tools/page.tsx", "sm:max-w-2xl!"],
+    ["app/(main)/system/llm/page.tsx", "sm:max-w-xl!"],
+    ["app/(main)/system/agents/page.tsx", "sm:max-w-2xl!"],
+  ]) {
+    const src = readWeb(rel);
+    assert.match(src, /w-full!/, `${rel} drawer must span w-full! on narrow screens`);
+    assert.ok(src.includes(maxClass), `${rel} drawer must bound sm+ width with ${maxClass}`);
+    assert.doesNotMatch(src, /sm:min-w-\[4[28]0px\]|sm:w-\[(?:30|45)vw\]/, `${rel} drawer must not hardcode narrow-screen min-w/vw pinch`);
+  }
+
+  const systemLlm = readWeb("app/(main)/system/llm/page.tsx");
+  assert.doesNotMatch(systemLlm, /(?<!dark:|fill-amber-400 )text-(?:emerald|amber)-[456]00(?!\/)/);
 });

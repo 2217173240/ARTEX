@@ -262,6 +262,20 @@ class TestStructuralLessonsParity(unittest.TestCase):
         self.assertIn("trap '' TERM INT", text)
         self.assertNotIn("wait -n", text, "dev.sh must stay compatible with macOS Bash 3.2")
 
+    def test_cache_cleanup_workflow_invariants(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        cleanup_yml = (root / ".github/workflows/cache-cleanup.yml").read_text(encoding="utf-8")
+        self.assertIn("pull_request_target:", cleanup_yml)
+        self.assertIn("types: [closed]", cleanup_yml)
+        self.assertIn("actions: write", cleanup_yml)
+        self.assertIn("pull-requests: read", cleanup_yml)
+        self.assertNotIn("actions/checkout", cleanup_yml)
+        self.assertNotIn(
+            "cache-mode: none",
+            cleanup_yml,
+            "cache-cleanup.yml has no cache steps and cache-mode: none triggered startup_failure on closed PRs",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

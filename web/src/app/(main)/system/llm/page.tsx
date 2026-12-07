@@ -98,11 +98,11 @@ function healthOf(p: LLMProfile, m: LLMPoolMember | undefined, uiText: ReturnTyp
   if (m?.state === "degraded") {
     return {
       label: uiText("异常 · 失败 {count} 次", { count: m.fails }),
-      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
+      cls: "border-amber-500/50 text-amber-800 dark:text-amber-400",
       hint: m.last_error,
     };
   }
-  return { label: uiText("正常"), cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
+  return { label: uiText("正常"), cls: "border-emerald-600/50 text-emerald-700 dark:border-emerald-500/50 dark:text-emerald-400" };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -248,7 +248,7 @@ function PoolSheet({
                         </span>
                         <span className="font-medium">{m.name}</span>
                         {m.active && (
-                          <Badge variant="outline" className="border-amber-400/50 text-amber-500">
+                          <Badge variant="outline" className="border-amber-500/50 text-amber-800 dark:border-amber-400/50 dark:text-amber-400">
                             {uiText("激活")}
                           </Badge>
                         )}
@@ -485,12 +485,12 @@ function ProfileSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full! max-w-none! flex-col gap-0 p-0 sm:min-w-[420px]! sm:max-w-xl!">
+      <SheetContent side="right" className="flex w-full! flex-col gap-0 p-0 sm:max-w-xl!">
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
             {isNew ? uiText("新建模型配置") : uiText("编辑：{v0}", { v0: profile?.name })}
             {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-400/50 text-amber-500">
+              <Badge variant="outline" className="border-amber-500/50 text-amber-800 dark:border-amber-400/50 dark:text-amber-400">
                 {uiText("激活中")}
               </Badge>
             )}
@@ -901,7 +901,7 @@ export default function LLMPage() {
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
             <ZapIcon /> {uiText("轮询配置")}
             {poolOn && (
-              <Badge variant="outline" className="ml-1 border-emerald-500/50 text-emerald-600 dark:text-emerald-400">
+              <Badge variant="outline" className="ml-1 border-emerald-600/50 text-emerald-700 dark:border-emerald-500/50 dark:text-emerald-400">
                 {uiText("已开启")}
               </Badge>
             )}

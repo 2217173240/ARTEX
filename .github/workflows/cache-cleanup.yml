@@ -10,7 +10,6 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    cache-mode: none
     permissions:
       actions: write
       pull-requests: read

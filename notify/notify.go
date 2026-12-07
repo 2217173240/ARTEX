@@ -10,6 +10,11 @@
 // 不允许把 webhook URL 之类的东西缓存进实现自身的字段。
 package notify
 
+import (
+	"fmt"
+	"strings"
+)
+
 // 渠道类型标识。取值同时是 notification_channels.kind 的合法集合，由 server 侧
 // 白名单校验（与 findings.status 同理，不用 DB CHECK，方便后续加渠道）。
 const (
@@ -43,9 +48,10 @@ var severityRank = map[string]int{
 func SeverityRank(severity string) int { return severityRank[severity] }
 
 // SeverityLabel 返回带 emoji 的中文级别名，用于消息标题与卡片配色。
-// 未知级别原样回显，不臆造。
+// 未知级别原样回显，不臆造；空级别返回空串，调用方应省略标签与分隔符，
+// 避免渲染出 "[] name" 或 " · name"——见 withSeverity。
 func SeverityLabel(severity string) string {
-	switch severity {
+	switch severity = strings.TrimSpace(severity); severity {
 	case "critical":
 		return "🔴 严重"
 	case "high":
@@ -54,9 +60,31 @@ func SeverityLabel(severity string) string {
 		return "🟡 中危"
 	case "low":
 		return "🔵 低危"
+	case "info":
+		return "⚪ 信息"
 	default:
 		return severity
 	}
+}
+
+// severityOrder 是汇总消息头统计各严重级别的固定顺序。
+var severityOrder = []string{"critical", "high", "medium", "low", "info"}
+
+// withSeverity 按 format（如 "[%s] %s" 或 "%s · %s"）把级别标签拼在文本前。
+// 若无级别（空串），则仅返回 text，避免出现 "[] name" 或 " · name"。
+func withSeverity(format, severity, text string) string {
+	return withSeverityEscaped(format, severity, text, func(s string) string { return s })
+}
+
+// withSeverityEscaped 与 withSeverity 相同，但先用 esc 转义级别标签。
+// severity 可能来自模型的自由文本且未知值会原样回显，渲染富文本的渠道
+// （Markdown/飞书等）必须与正文一样转义标签，防止 Markdown 注入。
+func withSeverityEscaped(format, severity, text string, esc func(string) string) string {
+	label := SeverityLabel(severity)
+	if label == "" {
+		return text
+	}
+	return fmt.Sprintf(format, esc(label), text)
 }
 
 // StatusLabel 把处置状态翻译成中文，用于状态变更消息。
