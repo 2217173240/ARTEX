@@ -121,8 +121,9 @@ subprocess.run([` + pythonStringLiteral(p) + `, '-c', ` + pythonStringLiteral(ch
 			}
 			var buf [1]byte
 			// POSIX process termination closes sockets with FIN (io.EOF);
-			// Windows Job Object termination resets them with RST (WSAECONNRESET / ECONNRESET).
-			if n, err := conn.Read(buf[:]); n != 0 || (!errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET)) {
+			// Windows Job Object termination resets them with RST (WSAECONNRESET = 10054).
+			const wsaeconnreset = syscall.Errno(10054)
+			if n, err := conn.Read(buf[:]); n != 0 || (!errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, wsaeconnreset)) {
 				t.Fatalf("descendant socket after termination: read %d bytes, err %v", n, err)
 			}
 		})
