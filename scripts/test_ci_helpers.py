@@ -259,14 +259,16 @@ class TestStructuralLessonsParity(unittest.TestCase):
     def test_codeql_docs_filter_aligned_with_ci_changes(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         codeql = (root / ".github/workflows/codeql.yml").read_text(encoding="utf-8")
+        self.assertNotIn("paths-ignore:", codeql, "use paths: with last-match-wins instead of invalid '!' in paths-ignore")
+        self.assertIn("- '**'", codeql)
         for doc in ("README.md", "CONTRIBUTING.md", "docs/**/*.md"):
-            self.assertIn(f"- {doc}", codeql)
+            self.assertIn(f"- '!{doc}'", codeql)
             if doc != "docs/**/*.md":
                 self.assertTrue(changes.is_docs_only(f"M\0{doc}\0".encode()))
         self.assertTrue(changes.is_docs_only(b"M\0docs/nested/guide.md\0"))
         self.assertNotIn("AGENTS.md", codeql, "AGENTS.md must trigger CodeQL and full CI")
-        self.assertIn("!docs/code-standards.md", codeql)
-        self.assertIn("!docs/contracts/**", codeql)
+        self.assertIn("- docs/code-standards.md", codeql)
+        self.assertIn("- docs/contracts/**", codeql)
         self.assertFalse(changes.is_docs_only(b"M\0AGENTS.md\0"))
         self.assertFalse(changes.is_docs_only(b"M\0docs/code-standards.md\0"))
         self.assertFalse(changes.is_docs_only(b"M\0docs/contracts/web-ui.md\0"))
@@ -504,6 +506,18 @@ class TestStructuralLessonsParity(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(gate_integrity.check_diff_tampering(repo, base_sha), [])
+
+            # Verify invalid '!' negation inside *-ignore workflow blocks is rejected.
+            wf_dir = repo / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            bad_wf = wf_dir / "bad.yml"
+            bad_wf.write_text(
+                "on:\n  pull_request:\n    paths-ignore:\n      - 'docs/**/*.md'\n      - '!docs/contracts/**'\n",
+                encoding="utf-8",
+            )
+            wf_errs = gate_integrity._check_workflow_ignore_negations(bad_wf, repo)
+            self.assertEqual(len(wf_errs), 1)
+            self.assertIn("paths-ignore", wf_errs[0])
 
     def test_nocturnal_review_real_repo_and_synthetic_fixture(self):
         root = pathlib.Path(__file__).resolve().parents[1]

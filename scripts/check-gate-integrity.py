@@ -257,11 +257,54 @@ def check_meta_gate_invariants(root: pathlib.Path) -> List[str]:
     codeql_path = root / ".github/workflows/codeql.yml"
     if codeql_path.is_file():
         codeql_text = codeql_path.read_text(encoding="utf-8")
-        if re.search(r"(?m)^\s*-\s+AGENTS\.md\s*$", codeql_text):
-            errors.append(".github/workflows/codeql.yml must not list AGENTS.md in paths-ignore")
-        if "!docs/code-standards.md" not in codeql_text or "!docs/contracts/**" not in codeql_text:
-            errors.append(".github/workflows/codeql.yml must exclude !docs/code-standards.md and !docs/contracts/** from paths-ignore")
+        if re.search(r"(?m)^\s*-\s+['\"]?!?\s*AGENTS\.md['\"]?\s*$", codeql_text):
+            errors.append(".github/workflows/codeql.yml must not exclude AGENTS.md from triggers")
+        for required_entry in (
+            "- '**'",
+            "- '!README.md'",
+            "- '!CONTRIBUTING.md'",
+            "- '!docs/**/*.md'",
+            "- docs/code-standards.md",
+            "- docs/contracts/**",
+        ):
+            if required_entry not in codeql_text:
+                errors.append(f".github/workflows/codeql.yml missing aligned paths trigger entry: {required_entry}")
 
+    # GitHub Actions rejects '!' negation patterns inside *-ignore blocks (causes startup_failure).
+    workflows_dir = root / ".github/workflows"
+    if workflows_dir.is_dir():
+        for wf in sorted(workflows_dir.glob("*.yml")):
+            errors.extend(_check_workflow_ignore_negations(wf, root))
+
+    return errors
+
+
+def _check_workflow_ignore_negations(wf_path: pathlib.Path, root: pathlib.Path) -> List[str]:
+    """Flag any '!' negation pattern inside paths-ignore/branches-ignore/tags-ignore blocks."""
+    errors: List[str] = []
+    rel = wf_path.relative_to(root).as_posix()
+    lines = wf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    ignore_indent: Optional[int] = None
+    ignore_key = ""
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        m_key = re.match(r"^(\s*)(paths-ignore|branches-ignore|tags-ignore)\s*:\s*(.*)$", line)
+        if m_key:
+            ignore_indent = len(m_key.group(1))
+            ignore_key = m_key.group(2)
+            inline_val = m_key.group(3).strip()
+            if inline_val and re.search(r"""['"]\s*!|\[\s*!|,\s*!""", inline_val):
+                errors.append(f"{rel}:{lineno}: invalid '!' negation inside {ignore_key} (use positive filter with '**' instead)")
+            continue
+        if ignore_indent is not None:
+            if indent <= ignore_indent:
+                ignore_indent = None
+                ignore_key = ""
+            elif re.match(r"""^\s*-\s*['"]?!""", line):
+                errors.append(f"{rel}:{lineno}: invalid '!' negation inside {ignore_key} (use positive filter with '**' instead)")
     return errors
 
 
