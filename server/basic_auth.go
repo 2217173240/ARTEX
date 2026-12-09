@@ -36,12 +36,8 @@ type basicAuthSettingsStore interface {
 }
 
 // Adapter keeps the gate's bounded persistence local to this feature.
+// *db.DB directly provides GetSetting and SetSettingContext.
 type basicAuthDBStore struct{ *db.DB }
-
-func (d basicAuthDBStore) SetSettingContext(ctx context.Context, key, value string) error {
-	_, err := d.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, key, value)
-	return err
-}
 
 // Keep one atomic configuration in the DB and publish it only after a successful
 // save. Requests use the in-memory snapshot, avoiding a DB read for every asset.
@@ -181,7 +177,7 @@ func (s *Server) saveBasicAuthSettings(w http.ResponseWriter, r *http.Request) {
 		Password string  `json:"password"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+		writeJSONDecodeErrMsg(w, err, "请求格式错误")
 		return
 	}
 	g := &s.basicAuth

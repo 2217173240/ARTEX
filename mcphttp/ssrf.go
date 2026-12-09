@@ -28,7 +28,10 @@ func checkDialAddress(address string, allowLoopback bool) error {
 
 func newSSRFTransport(rawURL string, insecure bool) *http.Transport {
 	allowLoopback := isExplicitLoopbackURL(rawURL)
-	tr := httpsecurity.NewSafeTransport("mcp", allowLoopback || allowLocalMCP(), nil, insecure)
-	tr.Proxy = http.ProxyFromEnvironment
-	return tr
+	return httpsecurity.NewSafeTransportWithPolicy(httpsecurity.TargetPolicy{
+		Prefix:             "mcp",
+		AllowLoopback:      allowLoopback || allowLocalMCP(),
+		AllowEnvProxy:      true,
+		InsecureSkipVerify: insecure,
+	})
 }

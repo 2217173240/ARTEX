@@ -216,3 +216,24 @@ func TestExecuteExtraToolDenyAndStricterDecision(t *testing.T) {
 		}
 	})
 }
+
+func TestUnknownInterceptActionFailsClosed(t *testing.T) {
+	t.Parallel()
+	for _, unknown := range []string{"", "approve", "bogus"} {
+		ic := intercept.New(nil)
+		ic.SetTestConfig([]db.InterceptRule{
+			{
+				ID: 99, Name: "corrupt-action", Enabled: true, Priority: 100,
+				MatchTarget: "tool_name", MatchType: "exact", Pattern: "Bash",
+				Action: unknown,
+			},
+		}, []string{"Bash"})
+		blocked, msg, _ := NewWithInterceptor(ic).Hooks().PreToolUse(context.Background(), "Bash", []byte(`{"command":"echo hi"}`))
+		if !blocked {
+			t.Errorf("unknown intercept action %q must fail closed, but was allowed", unknown)
+		}
+		if !strings.Contains(msg, "未知拦截动作") {
+			t.Errorf("unknown intercept action %q block message = %q, expected explicit unknown-action denial", unknown, msg)
+		}
+	}
+}

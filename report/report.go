@@ -46,15 +46,7 @@ func parseFinding(n *db.Node) findingView {
 	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC, p.Status}
 }
 
-var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
-
-// Unrecognized severities have the same lowest priority as an empty severity.
-func severityRank(severity string) int {
-	if rank, ok := sevRank[severity]; ok {
-		return rank
-	}
-	return 4
-}
+// Severity ordering delegates to db.SeverityRank (critical=4 > high=3 > medium=2 > low=1 > unknown/empty=0).
 
 // Markdown renders the report.
 func Markdown(in Input) string {
@@ -103,7 +95,7 @@ func Markdown(in Input) string {
 	if len(fs) == 0 {
 		b.WriteString("_本次未确认漏洞。_\n\n")
 	} else {
-		sort.SliceStable(fs, func(i, j int) bool { return severityRank(fs[i].Severity) < severityRank(fs[j].Severity) })
+		sort.SliceStable(fs, func(i, j int) bool { return db.SeverityRank(fs[i].Severity) > db.SeverityRank(fs[j].Severity) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))

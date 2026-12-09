@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -129,7 +130,12 @@ func (s *Server) saveSchedule(w http.ResponseWriter, r *http.Request, create boo
 	id := item.ID
 	previous := *item
 	if err := decodeScheduleRequest(w, r, item); err != nil {
-		writeErr(w, 400, err.Error())
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
+		} else {
+			writeErr(w, 400, err.Error())
+		}
 		return
 	}
 	item.ID = id

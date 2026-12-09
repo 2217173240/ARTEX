@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -1265,39 +1266,16 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	} else if task, ok := m.Task(id); ok {
 		expected = task.lifecycleSnapshot()
 	}
-	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
-	var committedMode string
-	err = m.pg.QueryRow(`UPDATE tasks
-	SET status=$2,
-	    completed_at=CASE
-	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
-	        ELSE NULL
-	    END,
-	    paused=false,
-	    pause_origin='',
-	    queued=$3,
-	    queued_at=CASE
-	        WHEN NOT $3 THEN NULL
-	        WHEN $5 AND queued THEN COALESCE(queued_at, now())
-	        ELSE now()
-	    END,
-	    queue_mode=CASE
-	        WHEN NOT $3 THEN ''
-	        WHEN ($5 AND queued AND queue_mode='bootstrap') OR $4='bootstrap' THEN 'bootstrap'
-	        ELSE 'resume'
-	    END,
-	    first_run_at=CASE
-	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
-	        ELSE first_run_at
-	    END,
-	    deadline_at=CASE
-	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
-	        ELSE deadline_at
-	    END
-	WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL AND status=$6 AND paused=$7 AND pause_origin=$8
- AND NOT EXISTS (SELECT 1 FROM task_archives a WHERE a.task_id=tasks.id AND a.state IN ('archive_queued','archiving'))
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus, expected.Paused, expected.PauseOrigin).
-		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
+	res, err := m.pg.ApplyTaskAdmission(context.Background(), pgdb.TaskAdmissionParams{
+		TaskID:              n,
+		Status:              status,
+		Queued:              queued,
+		Mode:                mode,
+		PreservePosition:    preservePosition,
+		ExpectedStatus:      expectedStatus,
+		ExpectedPaused:      expected.Paused,
+		ExpectedPauseOrigin: expected.PauseOrigin,
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
 	}
@@ -1312,22 +1290,22 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 			state.Paused = false
 			state.PauseOrigin = ""
 			state.Queued = queued
-			state.QueueMode = committedMode
+			state.QueueMode = res.QueueMode
 			state.QueuedAt = 0
-			if queuedAt.Valid {
-				state.QueuedAt = queuedAt.Time.UnixNano()
+			if res.QueuedAt.Valid {
+				state.QueuedAt = res.QueuedAt.Time.UnixNano()
 			}
 			state.CompletedAt = 0
-			if completedAt.Valid {
-				state.CompletedAt = completedAt.Time.Unix()
+			if res.CompletedAt.Valid {
+				state.CompletedAt = res.CompletedAt.Time.Unix()
 			}
 			state.FirstRunAt = 0
-			if firstRunAt.Valid {
-				state.FirstRunAt = firstRunAt.Time.Unix()
+			if res.FirstRunAt.Valid {
+				state.FirstRunAt = res.FirstRunAt.Time.Unix()
 			}
 			state.DeadlineAt = 0
-			if deadlineAt.Valid {
-				state.DeadlineAt = deadlineAt.Time.Unix()
+			if res.DeadlineAt.Valid {
+				state.DeadlineAt = res.DeadlineAt.Time.Unix()
 			}
 		})
 	}
@@ -1350,13 +1328,7 @@ func (m *Manager) ApplyTaskPauseOrigin(id, origin string) error {
 	if err != nil {
 		return err
 	}
-	var mode string
-	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, pause_origin=$2, queued=false, queued_at=NULL
-		WHERE id=$1 AND deleted_at IS NULL AND (paused=false OR ($2='manual' AND pause_origin='schedule'))
-		  AND status NOT IN ('done','failed','timeout') AND archived_at IS NULL
- AND NOT EXISTS (SELECT 1 FROM task_archives a WHERE a.task_id=tasks.id AND a.state IN ('archive_queued','archiving'))
-		RETURNING COALESCE(queue_mode,'')`, n, origin).Scan(&mode)
+	mode, err := m.pg.ApplyTaskPause(context.Background(), n, origin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
 	}
@@ -1388,17 +1360,7 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 	if mode != "bootstrap" && mode != "resume" {
 		return fmt.Errorf("invalid queue mode %q", mode)
 	}
-	var queuedAt time.Time
-	var committedMode string
-	err = m.pg.QueryRow(`UPDATE tasks
-		SET queued=true,
-		    queued_at=CASE WHEN queued THEN COALESCE(queued_at, now()) ELSE now() END,
-		    queue_mode=CASE
-		        WHEN queue_mode='bootstrap' OR $2='bootstrap' THEN 'bootstrap'
-		        ELSE 'resume'
-		    END
-		WHERE id=$1 AND deleted_at IS NULL
-		RETURNING queued_at, queue_mode`, n, mode).Scan(&queuedAt, &committedMode)
+	queuedAt, committedMode, err := m.pg.EnqueueTaskLifecycle(context.Background(), n, mode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for enqueue", id)
 	}

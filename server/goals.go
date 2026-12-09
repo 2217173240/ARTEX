@@ -41,7 +41,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 }
 
 func (s *Server) startTaskEngine(t *Task) {
-	ctx := s.engine.execContextFor(s.ctx, t.ID)
+	ctx := s.engine.execContextFor(s.lifecycleCtx(), t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
@@ -63,7 +63,7 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
-	s.engine.Run(s.ctx, t)
+	s.engine.Run(s.lifecycleCtx(), t)
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
@@ -252,7 +252,7 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		// Its loops already exist, so a valid resume must clear their barrier.
 		if s.engine.Started(t.ID) {
 			s.engine.Resume(t)
-			s.engine.startDeadlineCoordinator(s.ctx, t)
+			s.engine.startDeadlineCoordinator(s.lifecycleCtx(), t)
 			t.Notify()
 		}
 		return
@@ -272,7 +272,7 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		if s.engine.IsPaused(t.ID) {
 			s.engine.Resume(t)
 		}
-		bootstrapCtx := s.engine.execContextFor(s.ctx, t.ID)
+		bootstrapCtx := s.engine.execContextFor(s.lifecycleCtx(), t.ID)
 		go func() {
 			defer s.engine.decInflight(t.ID)
 			s.startTaskEngine(t)
@@ -282,7 +282,7 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 			// Completed/canceled server startup needs no recovery. This also
 			// keeps the canceled-context bootstrap helper usable without a
 			// Manager, as its existing unit-test contract requires.
-			if bootstrapCtx.Err() == nil || s.ctx.Err() != nil {
+			if bootstrapCtx.Err() == nil || s.lifecycleCtx().Err() != nil {
 				return
 			}
 			current, exists := s.m.Task(t.ID)
@@ -290,7 +290,7 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 			// If pause/resume happened before canceled decomposition drained,
 			// hand off to a fresh bootstrap only after the old one has stopped.
 			// A successful Run already owns its persistent execution loops.
-			if bootstrapCtx.Err() != nil && s.ctx.Err() == nil && exists && current == t && !life.Paused && !life.Queued && !isTerminalStatus(life.Status) && !s.engine.IsDeleting(t.ID) && !s.engine.Started(t.ID) {
+			if bootstrapCtx.Err() != nil && s.lifecycleCtx().Err() == nil && exists && current == t && !life.Paused && !life.Queued && !isTerminalStatus(life.Status) && !s.engine.IsDeleting(t.ID) && !s.engine.Started(t.ID) {
 				allowed, err := s.scheduleAdmissionAllowed(t.ID, time.Now())
 				if err == nil && allowed {
 					s.startAdmittedTask(t, s.resumeAdmissionMode(t))
@@ -299,12 +299,12 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		}()
 		return
 	}
-	s.engine.Run(s.ctx, t)
+	s.engine.Run(s.lifecycleCtx(), t)
 	s.engine.Resume(t)
 	// Run returns early for an already-started task. Explicitly ensure a timeout
 	// coordinator exists after resume; resetTimeoutRevival cleared the completed
 	// coordinator's marker and the next real call will stamp a fresh deadline.
-	s.engine.startDeadlineCoordinator(s.ctx, t)
+	s.engine.startDeadlineCoordinator(s.lifecycleCtx(), t)
 }
 
 func (s *Server) reconcileConcurrency() {

@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -57,7 +58,7 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	var req customToolReq
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	req.Key = strings.TrimSpace(req.Key)
@@ -110,7 +111,7 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	var req customToolReq
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	if req.Kind != "command" && req.Kind != "script" && req.Kind != "http" && req.Kind != "shell" {
@@ -171,7 +172,7 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	var req testToolReq
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "无效的请求体")
+		writeJSONDecodeErrMsg(w, err, "无效的请求体")
 		return
 	}
 	params := req.Params
@@ -240,16 +241,24 @@ func (s *Server) gateTestTool(ctx context.Context, toolName, field, text string)
 	if !matched {
 		return "", false
 	}
-	switch dec.Action {
-	case "deny":
+	action, ok := dec.ParsedAction()
+	if !ok {
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "denied")
+		return guard.BlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", dec.Action)), true
+	}
+	switch action {
+	case intercept.ActionDeny:
 		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "denied")
 		return guard.BlockMessage(dec.Message), true
-	case "ask":
+	case intercept.ActionAsk:
 		if !ic.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input) {
 			return guard.BlockMessage("人工审批未通过（用户拒绝或审批超时）"), true
 		}
-	case "allow":
+	case intercept.ActionAllow:
 		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "allowed")
+	default:
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "denied")
+		return guard.BlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", action)), true
 	}
 	return "", false
 }
@@ -528,6 +537,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url 为空"), nil
 	}
+	if _, err := httpsecurity.ValidateSafeEndpointURL("customtool", rawURL); err != nil {
+		return actool.Errorf("目标 URL 被安全策略拒绝: " + err.Error()), nil
+	}
 	// 带有存储请求头或正文的 HTTP 工具只能向配置时锁定的固定 Origin 发送数据，
 	// 防止模板参数化的主机/端口或跨源重定向将密钥或固定正文转发给第三方。
 	secretOrigin, originErr := httpToolSecretOrigin(spec, rawURL)
@@ -547,18 +559,22 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000), CheckRedirect: httpsecurity.SameOriginRedirect}
+	checkRedirect := httpsecurity.SameOriginRedirect
 	if secretOrigin != "" {
-		client.CheckRedirect = secretOriginRedirectCheck(secretOrigin, client.CheckRedirect)
+		checkRedirect = secretOriginRedirectCheck(secretOrigin, checkRedirect)
 	}
 	tr, err := s.httpProxyTransport(spec)
 	if err != nil {
 		return actool.Errorf("代理配置无效: " + err.Error()), nil
 	}
-	if tr != nil {
-		defer tr.CloseIdleConnections()
-		client.Transport = tr
+	if tr == nil {
+		tr = httpsecurity.NewSafeTransportWithPolicy(httpsecurity.TargetPolicy{
+			Prefix:        "customtool",
+			AllowLoopback: httpsecurity.IsExplicitLoopbackURL(rawURL),
+		})
 	}
+	defer tr.CloseIdleConnections()
+	client := httpsecurity.NewClientWithTransport(tr, timeoutOr(spec.TimeoutMs, 30000), checkRedirect)
 	resp, err := client.Do(req)
 	if err != nil {
 		return actool.Errorf("请求失败: " + err.Error()), nil
@@ -707,19 +723,30 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	if !strings.Contains(proxyStr, "://") {
 		proxyStr = "http://" + proxyStr
 	}
-	pu, err := traffic.ValidateProxyURL(proxyStr)
+	pu, err := httpsecurity.ValidateProxyURL(proxyStr)
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	if ip, err := netip.ParseAddr(strings.TrimSuffix(pu.URL().Hostname(), ".")); err == nil {
+		if err := httpsecurity.CheckDialAddress("customtool", net.JoinHostPort(ip.String(), "80"), true); err != nil {
+			return nil, err
+		}
+	}
+	var tlsCfg *tls.Config
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
 			if pool.AppendCertsFromPEM(pem) {
-				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+				tlsCfg = &tls.Config{RootCAs: pool}
 			}
 		}
 	}
+	tr := httpsecurity.NewSafeTransportWithPolicy(httpsecurity.TargetPolicy{
+		Prefix:          "customtool",
+		AllowLoopback:   httpsecurity.IsExplicitLoopbackURL(pu.String()),
+		Proxy:           pu,
+		TLSClientConfig: tlsCfg,
+	})
 	return tr, nil
 }
 

@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -286,4 +287,50 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
 		key, desc, schema, agents, enabled)
 	return err
+}
+
+// SetToolSchemaPropertyIfMissing adds propName to a system tool's JSONB schema
+// properties only when the property does not already exist.
+func (d *DB) SetToolSchemaPropertyIfMissing(ctx context.Context, key, propName string, propValue json.RawMessage) error {
+	_, err := d.ExecContext(ctx, `UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, key, propName, string(propValue))
+	return err
+}
+
+// UpgradeSystemToolDescriptionIfExact updates a system tool's description only
+// when it still matches oldDesc verbatim (preserving user edits).
+func (d *DB) UpgradeSystemToolDescriptionIfExact(ctx context.Context, key, oldDesc, newDesc string) error {
+	_, err := d.ExecContext(ctx, `UPDATE tools SET description=$1,updated_at=now() WHERE key=$2 AND system AND description=$3`, newDesc, key, oldDesc)
+	return err
+}
+
+// CompareAndSwapSystemToolSchema updates a system tool's schema only when its
+// stored JSONB still matches expectedSchema, returning updated=true when the
+// row changed.
+func (d *DB) CompareAndSwapSystemToolSchema(ctx context.Context, key string, expectedSchema, newSchema json.RawMessage) (bool, error) {
+	result, err := d.ExecContext(ctx, `UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, key, string(newSchema), string(expectedSchema))
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// UpgradeDefaultFindingWorkflowToolBindings migrates legacy default agent
+// bindings for traffic/finding-evidence tools while preserving any customized
+// user binding lists.
+func (d *DB) UpgradeDefaultFindingWorkflowToolBindings(ctx context.Context) error {
+	readers := `["worker","reporter"]`
+	for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob"} {
+		if _, err := d.ExecContext(ctx, `UPDATE tools SET agents=$2::jsonb WHERE key=$1 AND system AND (agents='["worker"]'::jsonb OR (agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5))`, key, readers); err != nil {
+			return err
+		}
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE tools SET agents=$1::jsonb WHERE key='get_finding_traffic' AND system AND agents @> '["auto","reporter"]'::jsonb AND jsonb_array_length(agents)=2`, `["auto","reporter","worker","planner","mainagent","pentest"]`); err != nil {
+		return err
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE tools SET agents='["reporter"]'::jsonb WHERE key='bind_finding_traffic' AND system AND agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5`); err != nil {
+		return err
+	}
+	return nil
 }

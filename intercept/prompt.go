@@ -133,6 +133,11 @@ type Verdict struct {
 	Reason string
 }
 
+// ParsedAction returns the typed Action and whether it is valid.
+func (v Verdict) ParsedAction() (Action, bool) {
+	return ParseAction(v.Action)
+}
+
 // stripCodeFence unwraps a fenced reply (```json … ```) before strict parsing.
 // This is a deterministic unwrap, not a repair: the payload still goes through
 // ParseVerdict unchanged, so truncated, ambiguous or prose replies stay
@@ -186,8 +191,9 @@ func ParseVerdict(text string) Verdict {
 	if _, err := d.Token(); err != io.EOF || len(fields) != 2 {
 		return Verdict{}
 	}
-	action, reason := fields["decision"], strings.TrimSpace(fields["comment"])
-	if action != "allow" && action != "ask" && action != "deny" {
+	action, ok := ParseAction(fields["decision"])
+	reason := strings.TrimSpace(fields["comment"])
+	if !ok {
 		return Verdict{}
 	}
 	if len(reason) > 2400 || !strings.HasPrefix(reason, "实际操作：") {
@@ -201,5 +207,5 @@ func ParseVerdict(text string) Verdict {
 	if !ok || strings.TrimSpace(consequence) == "" || strings.TrimSpace(rule) == "" {
 		return Verdict{}
 	}
-	return Verdict{Action: action, Reason: reason}
+	return Verdict{Action: string(action), Reason: reason}
 }

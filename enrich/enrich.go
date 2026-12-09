@@ -8,7 +8,6 @@ package enrich
 
 import (
 	"bufio"
-	"crypto/tls"
 	"html"
 	"io"
 	"log"
@@ -24,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
@@ -45,13 +45,16 @@ type job struct {
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
 // The resolver and workers are initialized lazily on the first enqueue call.
 type Engine struct {
-	as      *db.AssetStore
-	resolv  *dnsx.DNSX
-	client  *http.Client
-	workers int
+	as             *db.AssetStore
+	resolv         *dnsx.DNSX
+	proxyFn        func() string
+	client         *http.Client // non-loopback dial policy (blocks loopback DNS rebinding)
+	loopbackClient *http.Client // explicit-loopback policy (used only for explicit loopback targets/proxies)
+	workers        int
 
 	jobs      chan job
-	cool      sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
+	coolMu    sync.Mutex
+	cool      map[string]time.Time // bounded dedup/cooldown: "kind:id" -> last run
 	mu        sync.Mutex
 	started   bool
 	isClosed  bool
@@ -61,9 +64,10 @@ type Engine struct {
 }
 
 const (
-	cooldown    = 5 * time.Minute
-	httpTimeout = 12 * time.Second
-	queueSize   = 1024
+	cooldown           = 5 * time.Minute
+	httpTimeout        = 12 * time.Second
+	queueSize          = 1024
+	maxCooldownEntries = 4096
 )
 
 // New builds the engine without starting workers or initializing dnsx until
@@ -77,39 +81,49 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		workers = 4
 	}
 	return &Engine{
-		as:      as,
-		client:  buildClient(proxy),
-		workers: workers,
-		jobs:    make(chan job, queueSize),
-		closed:  make(chan struct{}),
+		as:             as,
+		proxyFn:        proxy,
+		client:         buildClient(proxy, false),
+		loopbackClient: buildClient(proxy, true),
+		workers:        workers,
+		jobs:           make(chan job, queueSize),
+		cool:           make(map[string]time.Time),
+		closed:         make(chan struct{}),
 	}
 }
 
-// buildClient returns an HTTP client that dials via the recording proxy (resolved
-// per-request via proxy(), so the traffic-capture toggle applies live) and skips
-// TLS verification (the proxy re-signs with its MITM CA; targets are often
-// self-signed — this is a pentest probe).
-func buildClient(proxy func() string) *http.Client {
-	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-		DisableKeepAlives:   true,
-		TLSHandshakeTimeout: httpTimeout,
-	}
+// buildClient returns an SSRF-guarded HTTP client via httpsecurity that dials
+// via the validated recording proxy (resolved per-request via proxy(), so the
+// traffic-capture toggle applies live) and skips TLS verification (the proxy
+// re-signs with its MITM CA; targets are often self-signed — this is a pentest
+// probe). Invalid proxy URLs fail closed instead of falling back to direct.
+func buildClient(proxy func() string, allowLoopback bool) *http.Client {
+	var proxyFunc func(*http.Request) (*url.URL, error)
 	if proxy != nil {
-		tr.Proxy = func(*http.Request) (*url.URL, error) {
-			p := proxy()
+		proxyFunc = func(*http.Request) (*url.URL, error) {
+			p := strings.TrimSpace(proxy())
 			if p == "" {
 				return nil, nil // direct
 			}
-			return url.Parse(p)
+			pu, err := httpsecurity.ValidateProxyURL(p)
+			if err != nil {
+				return nil, err
+			}
+			return pu.URL(), nil
 		}
 	}
-	return &http.Client{
-		Transport: tr,
-		Timeout:   httpTimeout,
+	return httpsecurity.NewSafeClient(httpsecurity.TargetPolicy{
+		Prefix:              "enrich",
+		AllowLoopback:       allowLoopback,
+		ProxyFunc:           proxyFunc,
+		InsecureSkipVerify:  true,
+		DisableKeepAlives:   true,
+		DialTimeout:         httpTimeout,
+		TLSHandshakeTimeout: httpTimeout,
+	}, httpTimeout, func(*http.Request, []*http.Request) error {
 		// cap redirects; keep them within scope by re-checking at probe time
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+		return http.ErrUseLastResponse
+	})
 }
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
@@ -280,14 +294,41 @@ func (e *Engine) worker() {
 }
 
 // onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
+// The map is bounded to maxCooldownEntries by sweeping expired keys and evicting
+// the oldest entry if the map is still full.
 func (e *Engine) onCooldown(j job) bool {
-	key := string(rune(j.kind)) + ":" + itoa(j.id)
-	if v, ok := e.cool.Load(key); ok {
-		if t, ok := v.(time.Time); ok && time.Since(t) < cooldown {
-			return true
+	key := strconv.Itoa(int(j.kind)) + ":" + itoa(j.id)
+	now := time.Now()
+	e.coolMu.Lock()
+	defer e.coolMu.Unlock()
+	if e.cool == nil {
+		e.cool = make(map[string]time.Time)
+	}
+	if t, ok := e.cool[key]; ok && now.Sub(t) < cooldown {
+		return true
+	}
+	if len(e.cool) >= maxCooldownEntries {
+		for k, ts := range e.cool {
+			if now.Sub(ts) >= cooldown {
+				delete(e.cool, k)
+			}
+		}
+		for len(e.cool) >= maxCooldownEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, ts := range e.cool {
+				if oldestKey == "" || ts.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = ts
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(e.cool, oldestKey)
 		}
 	}
-	e.cool.Store(key, time.Now())
+	e.cool[key] = now
 	return false
 }
 
@@ -340,16 +381,30 @@ func (e *Engine) doDNS(id int64, host string) {
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 func (e *Engine) doHTTP(id int64, rawURL string) {
-	host := hostOf(rawURL)
-	if host == "" {
+	u, err := httpsecurity.ValidateSafeEndpointURL("enrich", rawURL)
+	if err != nil {
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
 		return
 	}
 	req.Header.Set("User-Agent", "artex-enrich/1.0")
-	resp, err := e.client.Do(req)
+	allowLoopback := httpsecurity.IsExplicitLoopbackURL(u.String())
+	if e.proxyFn != nil {
+		if p := strings.TrimSpace(e.proxyFn()); p != "" {
+			pu, err := httpsecurity.ValidateProxyURL(p)
+			if err != nil {
+				return
+			}
+			allowLoopback = httpsecurity.IsExplicitLoopbackURL(pu.String())
+		}
+	}
+	cli := e.client
+	if allowLoopback && e.loopbackClient != nil {
+		cli = e.loopbackClient
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return
 	}
@@ -375,28 +430,6 @@ func extractTitle(body []byte) string {
 		return ""
 	}
 	return strings.TrimSpace(html.UnescapeString(string(m[1])))
-}
-
-func hostOf(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return u.Hostname()
-}
-
-func isBlank(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return true
-	case string:
-		return x == ""
-	case float64:
-		return x == 0
-	case int:
-		return x == 0
-	}
-	return false
 }
 
 func uniq(in []string) []string {
