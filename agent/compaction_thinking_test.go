@@ -143,3 +143,54 @@ func TestCompactorCompressRetriesWithBetweenToolsOnAnthropic400(t *testing.T) {
 		t.Fatalf("expected thinking sequence [disabled between_tools], got %v", thinkingTypes)
 	}
 }
+
+func TestCompactionRetryRaisesBudgetOnEmptyLengthBody(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		maxTokens []float64
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		mt, _ := m["max_tokens"].(float64)
+		mu.Lock()
+		maxTokens = append(maxTokens, mt)
+		n := len(maxTokens)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant","content":"","reasoning_content":"...long chain of thought..."}}],"usage":{"prompt_tokens":10,"completion_tokens":200}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"c2","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Digest after budget bump (#10,#11)."}}],"usage":{"prompt_tokens":12,"completion_tokens":8}}`))
+	}))
+	defer srv.Close()
+
+	prov, err := llm.NewProvider(llm.Config{
+		Format:  llm.FormatOpenAI,
+		BaseURL: srv.URL,
+		APIKey:  "test-key",
+		Model:   "nvidia/nemotron-test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCompactor(prov, "nvidia/nemotron-test")
+	g, b, nodes := sampleCompactionInputs()
+	got, err := c.compress(context.Background(), g, b, nodes)
+	if err != nil {
+		t.Fatalf("compress failed on empty-length retry: %v", err)
+	}
+	if got != "Digest after budget bump (#10,#11)." {
+		t.Fatalf("unexpected compressed body: %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(maxTokens) != 2 {
+		t.Fatalf("expected 2 requests, got %d: %v", len(maxTokens), maxTokens)
+	}
+	if maxTokens[0] != compactionMaxTokens || !(maxTokens[1] > maxTokens[0]) {
+		t.Fatalf("retry must raise output budget on length truncation: first=%v second=%v", maxTokens[0], maxTokens[1])
+	}
+}

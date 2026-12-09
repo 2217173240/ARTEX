@@ -261,7 +261,7 @@ export default function AgentsPage() {
       <Sheet open={!!editing} onOpenChange={(o) => !o && setEditKey(null)}>
         <SheetContent
           side="right"
-          className="flex w-full! max-w-none! flex-col gap-0 p-0 sm:w-[45vw]! sm:max-w-[45vw]!"
+          className="flex w-full! flex-col gap-0 p-0 sm:max-w-2xl!"
         >
           {editing && (
             <>

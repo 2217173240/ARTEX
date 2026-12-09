@@ -2443,7 +2443,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text("=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(t.decodedResponse(resp), 4000)), nil
+			return actool.Text("=== REQUEST ===\n" + clipRaw(req, 2500) + "\n\n=== RESPONSE ===\n" + clipRaw(t.decodedResponse(resp), 4000)), nil
 		},
 	})
 
@@ -2493,6 +2493,25 @@ func (t *Traffic) Tools() []actool.CoreTool {
 // tools catalog (metadata only — Name/Description/InputSchema). The handlers close
 // over the nil receiver but are never invoked on this instance, so it is safe.
 func SeedToolMetas() []actool.CoreTool { return (&Traffic{}).Tools() }
+
+// blobPointerRe matches the pointer assembleRaw appends to a side whose body
+// spilled to the blob store.
+var blobPointerRe = regexp.MustCompile(`\n…\[truncated\] @blob sha256:[0-9a-f]{64} \(len=\d+\)$`)
+
+// clipRaw clips one side of an exchange as Get assembled it. A side whose body
+// spilled ends with its blob pointer, the only handle traffic_blob takes, so
+// the pointer is kept after the UTF-8-safe clipped preview instead of being cut off.
+func clipRaw(s string, max int) string {
+	loc := blobPointerRe.FindStringIndex(s)
+	if loc == nil || len(s) <= max {
+		return clip(s, max)
+	}
+	preview, ptr := s[:loc[0]], s[loc[0]:]
+	if len(preview) > max {
+		preview = truncateUTF8([]byte(preview), max) + "\n... [预览截断，请用 traffic_blob 读取完整正文] ..."
+	}
+	return preview + ptr
+}
 
 func clip(s string, max int) string {
 	if len(s) <= max {

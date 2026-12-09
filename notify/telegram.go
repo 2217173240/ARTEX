@@ -129,6 +129,8 @@ func telegramBriefLine(it Item) string {
 		severity = "medium"
 	case "low":
 		severity = "low"
+	case "info":
+		severity = "info"
 	}
 	if it.FindingID > 0 {
 		return fmt.Sprintf("FindingID %d · %s", it.FindingID, severity)
@@ -228,9 +230,9 @@ func telegramBatchLine(it Item, idx int) string {
 
 func telegramBatchLineRaw(it Item, idx int) string {
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		return fmt.Sprintf("%d. %s · %s — %s", idx, SeverityLabel(it.Severity), it.Title(), a)
+		return fmt.Sprintf("%d. %s — %s", idx, withSeverity("%s · %s", it.Severity, it.Title()), a)
 	}
-	return fmt.Sprintf("%d. %s · %s", idx, SeverityLabel(it.Severity), it.Title())
+	return fmt.Sprintf("%d. %s", idx, withSeverity("%s · %s", it.Severity, it.Title()))
 }
 
 // telegramBatchTitle 渲染汇总消息的标题行。条数用的是**本条实际包含**的条数，

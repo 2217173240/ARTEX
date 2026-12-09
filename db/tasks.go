@@ -515,6 +515,9 @@ UPDATE tasks
    SET first_run_at = COALESCE(first_run_at, now()),
        deadline_at  = CASE
            WHEN first_run_at IS NOT NULL THEN deadline_at            -- 已盖过章：不动
+           -- 若已有显式设置的更长截止时间，保留二者较晚者，不得被首次运行超时缩短。
+           WHEN deadline_at IS NOT NULL AND $2 > 0 THEN GREATEST(deadline_at, now() + make_interval(secs => $2))
+           WHEN deadline_at IS NOT NULL THEN deadline_at
            WHEN $2 > 0 THEN now() + make_interval(secs => $2)
            ELSE NULL END
  WHERE id = $1

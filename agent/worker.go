@@ -194,6 +194,27 @@ func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = ad
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
+// wgetRCPathFor 在已存在的 MITM CA 证书同级目录生成 wgetrc，使 wget 信任录制代理 CA。
+// 拒绝含换行/NUL 的路径以及不存在的测试占位路径，防止注入指令或在工作目录残留文件。
+func wgetRCPathFor(caCert string) string {
+	if caCert == "" || strings.ContainsAny(caCert, "\r\n\x00") {
+		return ""
+	}
+	info, err := os.Stat(caCert)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	path := filepath.Join(filepath.Dir(caCert), "wgetrc")
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	body := "# written by ARTEX: trust the recording proxy CA\nca_certificate = " + caCert + "\ncheck_certificate = on\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		return ""
+	}
+	return path
+}
+
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
 // directly when it is off) and, only when a MITM CA is present, makes the common
@@ -222,6 +243,9 @@ func proxyEnv(proxyAddr, caCert string) []string {
 			"GIT_SSL_CAINFO="+caCert,
 			"NODE_EXTRA_CA_CERTS="+caCert,
 		)
+		if wgetRC := wgetRCPathFor(caCert); wgetRC != "" {
+			env = append(env, "WGETRC="+wgetRC)
+		}
 	}
 	return processenv.ToolOverrides(env)
 }

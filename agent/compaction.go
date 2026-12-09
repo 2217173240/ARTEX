@@ -735,6 +735,12 @@ func isThinkingBetweenToolsError(err error) bool {
 	return strings.Contains(msg, "between_tools") && strings.Contains(msg, "thinking")
 }
 
+// compactionMaxTokens 是单块冷压缩输出预算。摘要本身通常只有几百 token，但推理型模型
+// （如经 OpenAI 兼容网关调用的推理模型）会把内部思维链计数进同一 MaxTokens 上限；
+// 原 1500 在大连通块上易被思维链耗尽，触发 finish="length" 与空可见正文。提高到 16384
+// 为非推理模型保持零开销（到 end_turn 即停），同时在截断/空正文时支持一次加倍预算重试。
+const compactionMaxTokens = 16384
+
 // compress runs the §4 body LLM call on one block. Uses the same model the agent
 // runs on without forcing thinking.type="disabled" (models such as Claude Sonnet
 // 5.5 reject {"type":"disabled"} with HTTP 400; inheriting the profile's working
@@ -743,13 +749,26 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystemPrompt},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 1500,
+		MaxTokens: compactionMaxTokens,
 	}
 	msg, stopReason, _, err := c.prov.Complete(ctx, req)
 	if err != nil && isThinkingBetweenToolsError(err) {
 		req.Thinking = "between_tools"
 		msg, stopReason, _, err = c.prov.Complete(ctx, req)
 	}
+	if err != nil {
+		return "", err
+	}
+	body, bodyErr := compressionResultBody(msg, stopReason)
+	if bodyErr == nil {
+		return body, nil
+	}
+	retryReq := req
+	retryReq.MaxTokens = compactionMaxTokens * 2
+	retryReq.Messages = append(append([]llm.Message(nil), req.Messages...),
+		llm.UserText("Output the plain-text digest directly in your response body."),
+	)
+	msg, stopReason, _, err = c.prov.Complete(ctx, retryReq)
 	if err != nil {
 		return "", err
 	}

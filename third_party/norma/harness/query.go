@@ -6,6 +6,7 @@ import (
 	"iter"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -226,8 +227,9 @@ type loop struct {
 	// stays on ctx — streams are never cut mid-flight). Derived from ctx, so a parent
 	// cancellation (pause/kill/shutdown) still cancels it. Swapped to ctx once the
 	// wrap-up phase begins, so settlement tools run live, bounded only by settleMaxTurns.
-	toolCtx context.Context
-	in      QueryInput
+	toolCtx   context.Context
+	toolCtxMu sync.RWMutex
+	in        QueryInput
 	deps    QueryDeps
 	yield   func(Event, error) bool
 	sem     chan struct{} // bounds concurrent tool execution
@@ -265,6 +267,20 @@ const (
 )
 
 func (l *loop) emit(ev Event) bool { return l.yield(ev, nil) }
+
+// setToolCtx 与 getToolCtx 保护 toolCtx 并发读写：进入收尾阶段时主循环会将其切回父 ctx，
+// 与此同时工具协程和流式执行器仍在读取它。
+func (l *loop) setToolCtx(ctx context.Context) {
+	l.toolCtxMu.Lock()
+	l.toolCtx = ctx
+	l.toolCtxMu.Unlock()
+}
+
+func (l *loop) getToolCtx() context.Context {
+	l.toolCtxMu.RLock()
+	defer l.toolCtxMu.RUnlock()
+	return l.toolCtx
+}
 
 // record forwards a newly appended message to the transcript Recorder, if any.
 func (l *loop) record(m llm.Message, u llm.Usage) {
@@ -382,10 +398,10 @@ func (l *loop) run() {
 	// budget is interrupted mid-flight (rather than the run only noticing at the next
 	// turn boundary, which a hung tool never reaches). On interrupt the loop enters the
 	// wrap-up phase on the live parent ctx instead of aborting — see the tools branch.
-	l.toolCtx = l.ctx
+	l.setToolCtx(l.ctx)
 	if l.in.MaxDuration > 0 {
-		var stopTool context.CancelFunc
-		l.toolCtx, stopTool = context.WithDeadline(l.ctx, l.startTime.Add(l.in.MaxDuration))
+		toolCtx, stopTool := context.WithDeadline(l.ctx, l.startTime.Add(l.in.MaxDuration))
+		l.setToolCtx(toolCtx)
 		defer stopTool()
 	}
 	iterations := 0
@@ -552,7 +568,7 @@ func (l *loop) run() {
 				return
 			}
 			if l.beginSettlement(ReasonTimeout, &schemas) {
-				l.toolCtx = l.ctx // wrap-up tools run live, bounded only by settleMaxTurns
+				l.setToolCtx(l.ctx) // wrap-up tools run live, bounded only by settleMaxTurns
 				l.lastContinue = ContinueNextTurn
 				continue
 			}

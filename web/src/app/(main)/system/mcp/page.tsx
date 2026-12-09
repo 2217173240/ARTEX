@@ -14,7 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from "@/components/ui/alert-dialog";
@@ -425,42 +425,38 @@ export default function MCPPage() {
         </button>
 
         {servers.map((s) => (
-          // biome-ignore lint/a11y/useSemanticElements: 卡片内含开关、删除按钮与复选框，不能使用原生 <button>
           <Card
             key={s.id}
-            role="button"
-            tabIndex={0}
-            onClick={() => openEdit(s)}
-            onKeyDown={(e) => {
-              if (e.key !== "Enter" && e.key !== " ") return;
-              if (
-                e.target !== e.currentTarget &&
-                e.target instanceof Element &&
-                e.target.closest("button,a,input,select,textarea,[role='switch'],[role='checkbox']")
-              ) {
+            onClick={(e) => {
+              if (e.target instanceof Element && e.target.closest("button,a,input,select,textarea,label,[role='switch'],[role='checkbox']")) {
                 return;
               }
-              e.preventDefault();
               openEdit(s);
             }}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="min-w-0 cursor-pointer gap-3 transition hover:border-primary/60 hover:shadow-sm"
           >
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{s.name}</CardTitle>
-                <Badge variant="outline" className="shrink-0 uppercase">
+            <CardHeader className="items-center">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openEdit(s)}
+                  className="flex min-w-0 items-center gap-2 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <ServerIcon className="text-muted-foreground size-4 shrink-0" />
+                  <CardTitle className="min-w-0 max-w-full truncate text-base">{s.name}</CardTitle>
+                </button>
+                <Badge variant="outline" className="min-w-0 max-w-full shrink uppercase">
                   {s.transport}
                 </Badge>
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  <Switch checked={s.enabled && s.approved} disabled={mutating || saving} onCheckedChange={() => s.enabled && s.approved ? mutateServer(s, false) : requestApproval(s)} aria-label={uiText("授权并启用")} />
-                  <DeleteConfirmation name={s.name} description={uiText("服务器配置及其 Agent 可见性设置将被删除，后续工具装配将不再包含此服务器的工具。已运行的调用不保证立即停止。")} onConfirm={() => removeServer(s)}>
-                  <Button size="icon" variant="outline" aria-label={uiText("删除")}>
-                    <Trash2Icon className="text-destructive" />
-                  </Button>
-                  </DeleteConfirmation>
-                </div>
               </div>
+              <CardAction className="flex shrink-0 items-center gap-3" onClick={(e) => e.stopPropagation()}>
+                <Switch checked={s.enabled && s.approved} disabled={mutating || saving} onCheckedChange={() => s.enabled && s.approved ? mutateServer(s, false) : requestApproval(s)} aria-label={uiText("授权并启用")} />
+                <DeleteConfirmation name={s.name} description={uiText("服务器配置及其 Agent 可见性设置将被删除，后续工具装配将不再包含此服务器的工具。已运行的调用不保证立即停止。")} onConfirm={() => removeServer(s)}>
+                <Button size="icon" variant="outline" aria-label={uiText("删除")}>
+                  <Trash2Icon className="text-destructive" />
+                </Button>
+                </DeleteConfirmation>
+              </CardAction>
             </CardHeader>
             <CardContent className="grid gap-3">
               <Badge variant="outline">{s.approved ? (s.enabled ? uiText("已授权并启用") : uiText("已停用")) : uiText("待授权")}</Badge>
@@ -471,7 +467,7 @@ export default function MCPPage() {
                 <span className="text-muted-foreground text-xs">{uiText("可见性（按 Agent 授权）")}</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
                   {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
+                    <label key={a.key} className="flex min-h-6 items-center gap-2 text-sm">
                       <Checkbox
                         checked={(visibility[s.id] ?? []).includes(a.id)}
                         onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}

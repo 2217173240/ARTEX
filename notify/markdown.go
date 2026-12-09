@@ -62,6 +62,9 @@ func markdownText(s string, maxRunes int) string {
 	return markdownEscape(OneLine(s, maxRunes))
 }
 
+// markdownLabel 转义 Markdown 正文中的级别标签（见 withSeverityEscaped）。
+func markdownLabel(s string) string { return markdownText(s, 0) }
+
 // markdownTitle 返回消息标题（IM 平台的标题栏/卡片标题），内容是**未转义的原文**。
 //
 // 这里刻意不做转义：这个标题被四种语境的渲染器共用——markdown 正文、Telegram 的
@@ -78,7 +81,9 @@ func markdownTitle(m Message) string {
 		return "漏洞通知"
 	}
 	it := m.Items[0]
-	return fmt.Sprintf("[%s] %s", SeverityLabel(it.Severity), OneLine(it.Title(), 0))
+	return withSeverityEscaped("[%s] %s", it.Severity, OneLine(it.Title(), 0), func(s string) string {
+		return OneLine(s, 0)
+	})
 }
 
 // markdownBody 渲染消息正文，返回正文与**实际写入的条目数**。
@@ -144,7 +149,7 @@ func markdownBatchIntro(m Message, items []Item, total int) string {
 		counts[it.Severity]++
 	}
 	var parts []string
-	for _, sev := range []string{"critical", "high", "medium", "low"} {
+	for _, sev := range severityOrder {
 		if n := counts[sev]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%s %d", SeverityLabel(sev), n))
 		}
@@ -165,7 +170,7 @@ func markdownBatchIntro(m Message, items []Item, total int) string {
 // 单行化 + 转义。回链是管理员配置的 public_base_url 拼出来的，不是不可信内容，
 // 且必须是可点的链接，所以原样输出。
 func writeItem(b *strings.Builder, it Item, prefix string, single bool) {
-	line := fmt.Sprintf("%s**%s · %s**", prefix, SeverityLabel(it.Severity), markdownText(it.Title(), 0))
+	line := fmt.Sprintf("%s**%s**", prefix, withSeverityEscaped("%s · %s", it.Severity, markdownText(it.Title(), 0), markdownLabel))
 	if !single {
 		// 汇总模式：单行呈现，资产与摘要压缩后跟在后面。
 		var extras []string

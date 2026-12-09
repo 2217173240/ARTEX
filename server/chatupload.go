@@ -71,15 +71,17 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
+		resolved := s.m.ResolveTask(id)
+		if resolved == nil {
 			writeErr(w, 404, "task not found")
 			return
 		}
-		if !s.engine.beginTaskOperation(id) {
+		if !s.engine.beginTaskOperation(resolved.ID) {
 			writeErr(w, http.StatusConflict, "任务正在删除，无法上传附件")
 			return
 		}
-		defer s.engine.decInflight(id)
+		defer s.engine.decInflight(resolved.ID)
+		id = resolved.ID
 	}
 	root, err := os.OpenRoot(s.m.dir)
 	if err != nil {

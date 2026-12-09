@@ -50,9 +50,9 @@ function fmtTime(ts: string) {
 // FieldRow is one label/value line in the right-hand status panel.
 function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-3 py-2.5">
+    <div className="flex flex-col gap-1 py-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
       <span className="shrink-0 pt-0.5 text-muted-foreground text-xs">{label}</span>
-      <div className="flex min-w-0 flex-col items-end gap-1 text-right text-sm">{children}</div>
+      <div className="flex w-full min-w-0 flex-col items-end gap-1 text-right text-sm sm:w-auto">{children}</div>
     </div>
   );
 }
@@ -208,7 +208,7 @@ function FindingDetailInner() {
       <div className="flex-1 p-4 lg:p-6">
         {/* 概览：左（摘要 + 证据）/ 右（状态区） */}
         <TabsContent value="overview" className="mt-0">
-          <div className="grid gap-4 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             {/* 左栏 */}
             <div className="flex min-w-0 flex-col gap-4 lg:col-span-2">
               <Card>
@@ -266,7 +266,7 @@ function FindingDetailInner() {
             </div>
 
             {/* 右栏：状态区 */}
-            <Card className="h-fit lg:sticky lg:top-24">
+            <Card className="h-fit min-w-0 lg:sticky lg:top-24">
               <CardHeader>
                 <CardTitle className="text-sm">{uiText("状态")}</CardTitle>
               </CardHeader>
@@ -331,7 +331,9 @@ function FindingDetailInner() {
                 {/* 漏洞类型 */}
                 <FieldRow label={uiText("漏洞类型")}>
                   {finding.vulnclass ? (
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{finding.vulnclass}</code>
+                    <code className="max-w-full rounded bg-muted px-1.5 py-0.5 font-mono text-xs [overflow-wrap:anywhere]">
+                      {finding.vulnclass}
+                    </code>
                   ) : (
                     <span className="text-muted-foreground">—</span>
                   )}
@@ -344,7 +346,7 @@ function FindingDetailInner() {
                       {finding.assets.map((a) => (
                         <code
                           key={a.id}
-                          className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                          className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs sm:max-w-[16rem]"
                           title={`${a.type} · ${a.label}`}
                         >
                           {a.label}
@@ -361,7 +363,7 @@ function FindingDetailInner() {
                   {finding.task_id ? (
                     <Link
                       href={`/function/tasks/detail?id=${finding.task_id}`}
-                      className="inline-flex max-w-[16rem] items-center gap-1 text-primary hover:underline"
+                      className="inline-flex max-w-full items-center gap-1 text-primary hover:underline sm:max-w-[16rem]"
                       title={finding.task_description}
                     >
                       <span className="truncate">{finding.task_description || `#${finding.task_id}`}</span>

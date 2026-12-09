@@ -82,7 +82,6 @@ test("MWG-H5/M6/L2: globals.css drops dead data-print-root hide rule, declares c
 
 test("MWG-H6/M5: keyboard activation, localized Cmd+J search, SortableHead ARIA, and no raw window.confirm", () => {
   for (const rel of [
-    "app/(main)/system/mcp/page.tsx",
     "app/(main)/system/notify/page.tsx",
     "app/(main)/function/traffic/page.tsx",
     "app/(main)/function/commands/page.tsx",
@@ -94,6 +93,8 @@ test("MWG-H6/M5: keyboard activation, localized Cmd+J search, SortableHead ARIA,
     assert.match(src, /tabIndex=\{0\}/, `${rel} must provide keyboard focus on interactive rows/cards`);
     assert.match(src, /onKeyDown/, `${rel} must handle keyboard activation`);
   }
+  const mcpKeyboard = readWeb("app/(main)/system/mcp/page.tsx");
+  assert.match(mcpKeyboard, /<button[\s\S]{0,120}type="button"[\s\S]{0,120}onClick=\{\(\)\s*=>\s*openEdit\(s\)\}/, "system/mcp/page.tsx must expose a native <button> for card edit activation");
 
   for (const rel of [
     "app/(main)/function/workspace/page.tsx",
@@ -218,4 +219,36 @@ test("LH-01..LH-06: Lighthouse & axe-core accessibility and light-mode contrast 
   assert.match(table, /data-slot="table-container"[\s\S]{0,300}tabIndex=\{scrollProps\.tabIndex \?\? 0\}/);
   assert.match(table, /focus-visible:ring-2/);
   assert.match(logs, /tabIndex=\{0\}[\s\S]{0,80}role="log"[\s\S]{0,80}aria-label=\{uiText\("运行日志"\)\}/);
+
+  // R65/BaaRai#1093: System settings drawers must stay full-width on narrow viewports without vw/min-w pinching.
+  for (const [rel, maxClass] of [
+    ["app/(main)/system/tools/page.tsx", "sm:max-w-lg!"],
+    ["app/(main)/system/tools/page.tsx", "sm:max-w-2xl!"],
+    ["app/(main)/system/llm/page.tsx", "sm:max-w-xl!"],
+    ["app/(main)/system/agents/page.tsx", "sm:max-w-2xl!"],
+  ]) {
+    const src = readWeb(rel);
+    assert.match(src, /w-full!/, `${rel} drawer must span w-full! on narrow screens`);
+    assert.ok(src.includes(maxClass), `${rel} drawer must bound sm+ width with ${maxClass}`);
+    assert.doesNotMatch(src, /sm:min-w-\[4[28]0px\]|sm:w-\[(?:30|45)vw\]/, `${rel} drawer must not hardcode narrow-screen min-w/vw pinch`);
+  }
+
+  const systemLlm = readWeb("app/(main)/system/llm/page.tsx");
+  assert.doesNotMatch(systemLlm, /(?<!dark:|fill-amber-400 )text-(?:emerald|amber)-[456]00(?!\/)/);
+
+  // R66/BaaRai#1146: Pin light color-scheme for React Flow in light mode under dark OS settings.
+  const globalsCss = readWeb("app/globals.css");
+  assert.match(globalsCss, /:root:not\(\.dark\)\s+\.react-flow\s*\{[^}]*color-scheme:\s*light;/);
+
+  // R66/BaaRai#1169+#1181+Route1: MCP cards wrap header badges, keep actions pinned inside CardAction, and avoid nested role="button" around switches/checkboxes.
+  const mcpPage = readWeb("app/(main)/system/mcp/page.tsx");
+  assert.match(mcpPage, /<CardAction\b/);
+  assert.match(mcpPage, /flex min-w-0 flex-wrap items-center gap-2/);
+  assert.doesNotMatch(mcpPage, /<Card[\s\S]{0,120}role="button"/);
+
+  // R66/BaaRai#1187+fiestorra#1: Finding detail right-hand panel stacks FieldRow and clamps narrow widths.
+  const findingDetail = readWeb("app/(main)/function/findings/detail/page.tsx");
+  assert.match(findingDetail, /grid grid-cols-1 gap-4 lg:grid-cols-3/);
+  assert.match(findingDetail, /flex flex-col gap-1 py-2\.5 sm:flex-row/);
+  assert.match(findingDetail, /max-w-full[\s\S]{0,120}sm:max-w-\[16rem\]/);
 });

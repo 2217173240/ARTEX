@@ -497,13 +497,19 @@ func TestNotifyStatusChangeDelivery(t *testing.T) {
 	f.deliver(t, chID, "")
 
 	// 应有两条：fixed 那一条是状态变更；finding_created 那条也可能在同一轮发出。
-	// 状态变更的实际上更晚创建，但不依赖顺序，全量找。
+	// 状态变更的实际上更晚创建，但不依赖顺序，全量轮询等待投递落盘。
 	found := false
-	for i := 0; i < hook.count(); i++ {
-		text := markdownText(t, hook.body(t, i))
-		if strings.Contains(text, "状态变更") && strings.Contains(text, "已修复") {
-			found = true
+	for deadline := time.Now().Add(10 * time.Second); !found; {
+		for i := 0; i < hook.count(); i++ {
+			text := markdownText(t, hook.body(t, i))
+			if strings.Contains(text, "状态变更") && strings.Contains(text, "已修复") {
+				found = true
+			}
 		}
+		if found || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if !found {
 		t.Fatalf("没有收到含「状态变更 → 已修复」的消息（共 %d 条）", hook.count())
