@@ -10,7 +10,6 @@ import (
 
 func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
 
 	stamp := time.Now().UnixNano()
 	domain := fmt.Sprintf("scope-lock-%d.example", stamp)
@@ -90,7 +89,6 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 
 func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
 
 	stamp := time.Now().UnixNano()
 	first, _, err := companies.UpsertCompany(fmt.Sprintf("Tie Break First %d", stamp), "")
@@ -186,7 +184,6 @@ func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
 	}
 
 	d, _, companies := testSetup(t)
-	defer d.Close()
 	stamp := time.Now().UnixNano()
 	companyID, _, err := companies.UpsertCompany(fmt.Sprintf("Scope Limits %d", stamp), "")
 	if err != nil {
@@ -228,10 +225,7 @@ func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
 }
 
 func TestCompanyScopeCheckedReturnsSystemErrorSeparately(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
+	d := openTestDB(t)
 	companies := d.Companies()
 	if err := d.Close(); err != nil {
 		t.Fatal(err)

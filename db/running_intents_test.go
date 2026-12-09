@@ -1,23 +1,8 @@
 package db
 
 import (
-	"os"
 	"testing"
 )
-
-func runningIntentsTestDB(t *testing.T) *DB {
-	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("ARTEX_PG_DSN is required for PostgreSQL integration tests")
-	}
-	d, err := Open(dsn)
-	if err != nil {
-		t.Fatalf("open configured PostgreSQL: %v", err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
-	return d
-}
 
 func runningIntentsTestStore(t *testing.T, d *DB) *ExplorationStore {
 	t.Helper()
@@ -34,7 +19,7 @@ func runningIntentsTestStore(t *testing.T, d *DB) *ExplorationStore {
 }
 
 func TestRunningIntentsFiltersBeforeLimit(t *testing.T) {
-	d := runningIntentsTestDB(t)
+	d := openTestDB(t)
 	s := runningIntentsTestStore(t, d)
 	other := runningIntentsTestStore(t, d)
 	id, err := s.AddNode("intent", map[string]any{"summary": "old running"}, 7, "running", "planner", nil)
@@ -67,7 +52,7 @@ SELECT $1, 'intent', '{}'::jsonb, 'done' FROM generate_series(1, 350)`, s.ID());
 }
 
 func TestRunningIntentsBoundedCountAndOrder(t *testing.T) {
-	d := runningIntentsTestDB(t)
+	d := openTestDB(t)
 	s := runningIntentsTestStore(t, d)
 	if _, err := d.Exec(`INSERT INTO exploration_nodes(exploration_id, kind, payload, state)
 SELECT $1, 'intent', '{}'::jsonb, 'running' FROM generate_series(1, 325)`, s.ID()); err != nil {
@@ -94,7 +79,7 @@ SELECT $1, 'intent', '{}'::jsonb, 'running' FROM generate_series(1, 325)`, s.ID(
 }
 
 func TestRunningIntentsEmpty(t *testing.T) {
-	d := runningIntentsTestDB(t)
+	d := openTestDB(t)
 	s := runningIntentsTestStore(t, d)
 	nodes, total, err := s.RunningIntents(10)
 	if err != nil || nodes != nil || total != 0 {
@@ -103,7 +88,7 @@ func TestRunningIntentsEmpty(t *testing.T) {
 }
 
 func TestRunningIntentsDatabaseError(t *testing.T) {
-	d := runningIntentsTestDB(t)
+	d := openTestDB(t)
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}

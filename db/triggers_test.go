@@ -3,11 +3,7 @@ package db
 import "testing"
 
 func TestNewToolCallsSincePairsResults(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openTestDB(t)
 	task, err := d.CreateTask("工具触发配对", "保留结果及其准确入参", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

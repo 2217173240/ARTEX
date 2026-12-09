@@ -2,6 +2,7 @@ package selfupdate
 
 import (
 	"archive/zip"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,37 +16,59 @@ import (
 func testPaths(t *testing.T) Paths {
 	t.Helper()
 	dir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
 	return Paths{
 		Dir:     dir,
-		Current: filepath.Join(dir, "artex"),
-		New:     filepath.Join(dir, "artex.new"),
-		Sum:     filepath.Join(dir, "artex.new.sha256"),
-		Old:     filepath.Join(dir, "artex.old"),
+		Current: filepath.Join(dir, "artex"+ext),
+		New:     filepath.Join(dir, "artex.new"+ext),
+		Sum:     filepath.Join(dir, "artex.new"+ext+".sha256"),
+		Old:     filepath.Join(dir, "artex.old"+ext),
 		Marker:  filepath.Join(dir, "artex.upgrade.json"),
 	}
 }
 
-// fakeBin 写一个可执行的壳脚本冒充 artex。smokeTest 只是用 -h 拉起它看退出码，
-// 脚本完全够用，而且比编译一个真二进制快得多。
-func fakeBin(t *testing.T, path, marker string, exitCode int) {
-	t.Helper()
-	script := "#!/bin/sh\necho " + marker + "\nexit " + itoa(exitCode) + "\n"
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatalf("写入假二进制 %s: %v", path, err)
+// The updater runs the staged executable with -h and a restricted environment.
+// Select the helper only inside that child, before testing parses its flags.
+func TestMain(m *testing.M) {
+	if os.Getenv(smokeEnv) == "1" && len(os.Args) == 2 && os.Args[1] == "-h" {
+		os.Args[1] = "-test.run=^TestHelperProcess$"
+		if err := os.Setenv("GO_WANT_HELPER_PROCESS", "1"); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	if _, err := os.Stat(os.Args[0] + ".fail"); err == nil {
+		t.Fatal("fixture rejected help")
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+func writeFixture(t *testing.T, path, contents string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	return string(rune('0' + n))
 }
 
-// stage 把 bin 布置成"已暂存待换装"的样子：写好 artex.new 和它的校验和。
-func stage(t *testing.T, p Paths, marker string, exitCode int) {
+func stage(t *testing.T, p Paths) string {
 	t.Helper()
-	fakeBin(t, p.New, marker, exitCode)
+	exe, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.New, exe, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	sum, err := fileSHA256(p.New)
 	if err != nil {
 		t.Fatalf("计算校验和: %v", err)
@@ -53,6 +76,7 @@ func stage(t *testing.T, p Paths, marker string, exitCode int) {
 	if err := os.WriteFile(p.Sum, []byte(sum), 0o644); err != nil {
 		t.Fatalf("写入校验和: %v", err)
 	}
+	return sum
 }
 
 func readAll(t *testing.T, path string) string {
@@ -64,12 +88,14 @@ func readAll(t *testing.T, path string) string {
 	return string(b)
 }
 
-func requireUnix(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("假二进制用的是 sh 脚本，Windows 上跑不了")
-	}
+func fixturePatchVersion(offset int) string {
+	return fmt.Sprintf("1.2.%d", 9+offset)
 }
+
+var (
+	previousVersion = fixturePatchVersion(0)
+	nextVersion     = fixturePatchVersion(1)
+)
 
 func TestCompareVersions(t *testing.T) {
 	cases := []struct {
@@ -77,19 +103,19 @@ func TestCompareVersions(t *testing.T) {
 		want       int
 		comparable bool
 	}{
-		{"0.3.7", "0.3.8", -1, true},
-		{"0.3.8", "0.3.7", 1, true},
-		{"0.3.7", "0.3.7", 0, true},
-		{"v0.3.7", "0.3.8", -1, true}, // build.sh 去掉 v，tag 带 v，两边都要认
-		{"0.3.7", "v0.3.7", 0, true},
+		{previousVersion, nextVersion, -1, true},
+		{nextVersion, previousVersion, 1, true},
+		{previousVersion, previousVersion, 0, true},
+		{"v" + previousVersion, nextVersion, -1, true}, // build.sh 去掉 v，tag 带 v，两边都要认
+		{previousVersion, "v" + previousVersion, 0, true},
 		{"0.9.0", "0.10.0", -1, true}, // 按数字比而不是字典序
 		{"1.0.0", "0.99.99", 1, true},
 		// 开发构建必须判为不可比较，否则会被正式版覆盖掉未提交的改动。
-		{"dev", "0.3.8", 0, false},
-		{"0.3.7-2-gabc1234", "0.3.8", 0, false},
-		{"0.3.7-dirty", "0.3.8", 0, false},
-		{"0.3", "0.3.8", 0, false},
-		{"", "0.3.8", 0, false},
+		{"dev", nextVersion, 0, false},
+		{previousVersion + "-2-gabc1234", nextVersion, 0, false},
+		{previousVersion + "-dirty", nextVersion, 0, false},
+		{"0.3", nextVersion, 0, false},
+		{"", nextVersion, 0, false},
 	}
 	for _, c := range cases {
 		got, ok := CompareVersions(c.a, c.b)
@@ -124,33 +150,31 @@ func TestResolvePathsNaming(t *testing.T) {
 }
 
 func TestVerifyStagedRejectsTamperedBinary(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	stage(t, p, "new", 0)
+	stage(t, p)
 
 	// 校验和写好之后再改动文件，模拟下载损坏 / 被掉包。
-	fakeBin(t, p.New, "tampered", 0)
+	writeFixture(t, p.New, "tampered")
 	if err := verifyStaged(p); err == nil {
 		t.Fatal("期望 SHA256 不匹配被拒绝，却通过了")
 	}
 }
 
 func TestVerifyStagedRejectsUnrunnableBinary(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	stage(t, p, "broken", 1) // 能执行但退出码非 0
+	stage(t, p)
+	writeFixture(t, p.New+".fail", "")
 
-	if err := verifyStaged(p); err == nil {
-		t.Fatal("期望冒烟测试失败被拒绝，却通过了")
+	if err := verifyStaged(p); err == nil || !strings.Contains(err.Error(), "fixture rejected help") {
+		t.Fatalf("expected failing helper diagnostic, got %v", err)
 	}
 }
 
 func TestApplyStagedHappyPath(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	fakeBin(t, p.Current, "old", 0)
-	stage(t, p, "new", 0)
-	if err := writeMarker(p.Marker, marker{From: "0.3.7", To: "0.3.8"}); err != nil {
+	writeFixture(t, p.Current, "old")
+	wantSum := stage(t, p)
+	if err := writeMarker(p.Marker, marker{From: previousVersion, To: nextVersion}); err != nil {
 		t.Fatalf("写标记: %v", err)
 	}
 
@@ -161,10 +185,10 @@ func TestApplyStagedHappyPath(t *testing.T) {
 	if !st.Pending {
 		t.Error("换装后状态应为 Pending")
 	}
-	if !strings.Contains(readAll(t, p.Current), "new") {
+	if got, err := fileSHA256(p.Current); err != nil || got != wantSum {
 		t.Error("artex 应已被替换为新版本")
 	}
-	if !strings.Contains(readAll(t, p.Old), "old") {
+	if readAll(t, p.Old) != "old" {
 		t.Error("旧版本应备份到 artex.old")
 	}
 	if _, err := os.Stat(p.New); !os.IsNotExist(err) {
@@ -180,11 +204,10 @@ func TestApplyStagedHappyPath(t *testing.T) {
 }
 
 func TestApplyStagedKeepsCurrentWhenVerifyFails(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	fakeBin(t, p.Current, "old", 0)
-	stage(t, p, "new", 0)
-	fakeBin(t, p.New, "tampered", 0) // 破坏校验和
+	writeFixture(t, p.Current, "old")
+	stage(t, p)
+	writeFixture(t, p.New, "tampered") // 破坏校验和
 
 	action, st := applyStaged(p)
 	if action != Continue {
@@ -193,7 +216,7 @@ func TestApplyStagedKeepsCurrentWhenVerifyFails(t *testing.T) {
 	if !st.FailedStage {
 		t.Error("状态应标记为 FailedStage")
 	}
-	if !strings.Contains(readAll(t, p.Current), "old") {
+	if readAll(t, p.Current) != "old" {
 		t.Fatal("校验失败时绝不能动当前版本")
 	}
 	if _, err := os.Stat(p.New); !os.IsNotExist(err) {
@@ -202,29 +225,27 @@ func TestApplyStagedKeepsCurrentWhenVerifyFails(t *testing.T) {
 }
 
 func TestSwapOverwritesPreviousBackup(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	fakeBin(t, p.Current, "v2", 0)
-	fakeBin(t, p.Old, "v1", 0) // 上一轮升级留下的备份
-	stage(t, p, "v3", 0)
+	writeFixture(t, p.Current, "v2")
+	writeFixture(t, p.Old, "v1") // 上一轮升级留下的备份
+	writeFixture(t, p.New, "v3")
 
 	if err := swap(p); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
-	if !strings.Contains(readAll(t, p.Current), "v3") {
+	if readAll(t, p.Current) != "v3" {
 		t.Error("应换装到 v3")
 	}
-	if !strings.Contains(readAll(t, p.Old), "v2") {
+	if readAll(t, p.Old) != "v2" {
 		t.Error("备份应更新为刚被换下的 v2")
 	}
 }
 
 func TestConfirmCountsAttemptsThenRollsBack(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	fakeBin(t, p.Current, "broken-new", 0)
-	fakeBin(t, p.Old, "good-old", 0)
-	m := marker{From: "0.3.7", To: "0.3.8"}
+	writeFixture(t, p.Current, "broken-new")
+	writeFixture(t, p.Old, "good-old")
+	m := marker{From: previousVersion, To: nextVersion}
 
 	// 前 maxAttempts 次启动只累计计数，让新版有机会自己站稳。
 	for i := 1; i <= maxAttempts; i++ {
@@ -250,7 +271,7 @@ func TestConfirmCountsAttemptsThenRollsBack(t *testing.T) {
 	if !st.RolledBack {
 		t.Error("状态应标记为 RolledBack")
 	}
-	if !strings.Contains(readAll(t, p.Current), "good-old") {
+	if readAll(t, p.Current) != "good-old" {
 		t.Fatal("应已回滚到旧版本")
 	}
 	if _, err := os.Stat(p.Marker); !os.IsNotExist(err) {
@@ -263,10 +284,9 @@ func TestConfirmCountsAttemptsThenRollsBack(t *testing.T) {
 }
 
 func TestManualRollbackIsReversible(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	fakeBin(t, p.Current, "v2", 0)
-	fakeBin(t, p.Old, "v1", 0)
+	writeFixture(t, p.Current, "v2")
+	writeFixture(t, p.Old, "v1")
 
 	// Rollback() 走 ResolvePaths()，这里直接测底层的交换语义。
 	tmp := p.Current + ".swap"
@@ -279,10 +299,10 @@ func TestManualRollbackIsReversible(t *testing.T) {
 	if err := os.Rename(tmp, p.Old); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(readAll(t, p.Current), "v1") {
+	if readAll(t, p.Current) != "v1" {
 		t.Error("回滚后当前版本应是 v1")
 	}
-	if !strings.Contains(readAll(t, p.Old), "v2") {
+	if readAll(t, p.Old) != "v2" {
 		t.Error("回滚后备份应变成 v2，这样还能再滚回去")
 	}
 }
@@ -293,18 +313,18 @@ func TestParseSums(t *testing.T) {
 		winSum   = "ABCDEF0000000000000000000000000000000000000000000000000000000000"
 	)
 	// sha256sum 输出是双空格分隔；shasum -a 256 在二进制模式下会给文件名加 *。
-	raw := linuxSum + "  artex-0.3.8-linux-amd64.zip\n" +
-		winSum + " *artex-0.3.8-windows-amd64.zip\n" +
+	raw := linuxSum + "  artex-" + nextVersion + "-linux-amd64.zip\n" +
+		winSum + " *artex-" + nextVersion + "-windows-amd64.zip\n" +
 		"\n" +
 		"garbage line\n" + // 恰好两个字段，但第一个不是摘要
-		"deadbeef  artex-0.3.8-darwin-arm64.zip\n" // 摘要长度不对
+		"deadbeef  artex-" + nextVersion + "-darwin-arm64.zip\n" // 摘要长度不对
 
 	out := parseSums(raw)
-	if out["artex-0.3.8-linux-amd64.zip"] != linuxSum {
+	if out["artex-"+nextVersion+"-linux-amd64.zip"] != linuxSum {
 		t.Errorf("linux 条目解析错误: %v", out)
 	}
 	// 摘要统一小写，比对时才不会因大小写误判为不匹配。
-	if got := out["artex-0.3.8-windows-amd64.zip"]; got != strings.ToLower(winSum) {
+	if got := out["artex-"+nextVersion+"-windows-amd64.zip"]; got != strings.ToLower(winSum) {
 		t.Errorf("windows 条目错误（* 前缀应剥离、摘要应转小写）: %q", got)
 	}
 	if len(out) != 2 {
@@ -313,8 +333,9 @@ func TestParseSums(t *testing.T) {
 }
 
 func TestExtractBinaryFindsNestedEntry(t *testing.T) {
+	binaryName := "artex"
 	if runtime.GOOS == "windows" {
-		t.Skip("包内基名在 Windows 上是 artex.exe，此用例按 Unix 命名构造")
+		binaryName += ".exe"
 	}
 	dir := t.TempDir()
 	zipPath := filepath.Join(dir, "release.zip")
@@ -325,11 +346,12 @@ func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 	}
 	zw := zip.NewWriter(f)
 	// 真实发布包的结构：artex-<版本>-<os>-<arch>/artex，外加若干干扰文件。
+	prefix := "artex-" + nextVersion + "-" + runtime.GOOS + "-" + runtime.GOARCH + "/"
 	for name, body := range map[string]string{
-		"artex-0.3.8-linux-amd64/README.md":           "readme",
-		"artex-0.3.8-linux-amd64/skills/a.md":         "skill",
-		"artex-0.3.8-linux-amd64/artex":               "#!/bin/sh\nexit 0\n",
-		"artex-0.3.8-linux-amd64/config.example.json": "{}",
+		prefix + "README.md":           "readme",
+		prefix + "skills/a.md":         "skill",
+		prefix + binaryName:            "fixture executable",
+		prefix + "config.example.json": "{}",
 	} {
 		w, err := zw.Create(name)
 		if err != nil {
@@ -353,14 +375,14 @@ func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 	if err := extractBinary(zipPath, out); err != nil {
 		t.Fatalf("extractBinary: %v", err)
 	}
-	if got := readAll(t, dst); !strings.Contains(got, "exit 0") {
+	if got := readAll(t, dst); got != "fixture executable" {
 		t.Errorf("解压出来的不是 artex 可执行文件: %q", got)
 	}
 	info, err := os.Stat(dst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm()&0o111 == 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
 		t.Error("解压出的二进制必须带执行位")
 	}
 }
@@ -373,7 +395,7 @@ func TestExtractBinaryMissingEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	w, _ := zw.Create("artex-0.3.8-linux-amd64/README.md")
+	w, _ := zw.Create("artex-" + nextVersion + "-linux-amd64/README.md")
 	_, _ = w.Write([]byte("readme"))
 	_ = zw.Close()
 	f.Close()
@@ -417,10 +439,10 @@ func TestCheckURLRejectsNonGitHub(t *testing.T) {
 func TestAssetNameMatchesBuildScript(t *testing.T) {
 	// build.sh 的 package_binary 用的是 artex-<版本>-<os>-<arch>.zip，且版本号
 	// 去掉了 v 前缀。这里对错一个字符，所有平台的一键更新都会找不到资产。
-	if got := AssetName("v0.3.8", "linux", "amd64"); got != "artex-0.3.8-linux-amd64.zip" {
+	if got := AssetName("v"+nextVersion, "linux", "amd64"); got != "artex-"+nextVersion+"-linux-amd64.zip" {
 		t.Errorf("AssetName = %q", got)
 	}
-	if got := AssetName("0.3.8", "windows", "amd64"); got != "artex-0.3.8-windows-amd64.zip" {
+	if got := AssetName(nextVersion, "windows", "amd64"); got != "artex-"+nextVersion+"-windows-amd64.zip" {
 		t.Errorf("AssetName = %q", got)
 	}
 }
@@ -435,11 +457,10 @@ func mustParse(t *testing.T, raw string) *url.URL {
 }
 
 func TestSettleClearsMarkerAndStopsRollback(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	fakeBin(t, p.Current, "new", 0)
-	fakeBin(t, p.Old, "old", 0)
-	if err := writeMarker(p.Marker, marker{From: "0.3.7", To: "0.3.8", Attempts: 2}); err != nil {
+	writeFixture(t, p.Current, "new")
+	writeFixture(t, p.Old, "old")
+	if err := writeMarker(p.Marker, marker{From: previousVersion, To: nextVersion, Attempts: 2}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -459,9 +480,8 @@ func TestSettleClearsMarkerAndStopsRollback(t *testing.T) {
 }
 
 func TestSettleIsNoopWithoutMarker(t *testing.T) {
-	requireUnix(t)
 	p := testPaths(t)
-	fakeBin(t, p.Current, "cur", 0)
+	writeFixture(t, p.Current, "cur")
 	settle(p) // 普通启动路径，不该 panic 也不该动任何文件
 	if _, err := os.Stat(p.Current); err != nil {
 		t.Error("无标记时 settle 不应影响任何文件")

@@ -154,36 +154,53 @@ func TestLauncherEnvironmentUsesPrivateHome(t *testing.T) {
 	}
 }
 
-func TestLauncherSetupRejectsForeignHostOriginAndNonce(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("ARTEX_CONFIG", filepath.Join(home, "config.json"))
-	t.Setenv("ARTEX_PG_DSN", "")
+func startTestLauncher(t *testing.T, home string) launcherState {
+	t.Helper()
 	done := make(chan int, 1)
 	go func() { done <- launcherServe(home, io.Discard, io.Discard) }()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(5 * time.Second)
 	var state launcherState
-	for i := 0; i < 100; i++ {
-		b, _ := os.ReadFile(filepath.Join(home, "launcher.json"))
-		if json.Unmarshal(b, &state) == nil && state.Address != "" {
+	for {
+		b, err := os.ReadFile(filepath.Join(home, "launcher.json"))
+		if err == nil && json.Unmarshal(b, &state) == nil && state.Address != "" && state.Token != "" {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case code := <-done:
+			t.Fatalf("launcher exited during startup with code %d", code)
+		case <-timeout:
+			t.Fatal("timed out waiting for launcher.json")
+		case <-ticker.C:
+		}
 	}
-	if state.Address == "" {
-		t.Fatal("launcher did not start")
-	}
-	defer func() {
-		resp, e := launcherRequest(state, "POST", "/stop")
-		if e != nil {
-			t.Error(e)
+
+	t.Cleanup(func() {
+		resp, err := launcherRequest(state, "POST", "/stop")
+		if err != nil {
+			t.Error(err)
 			return
 		}
 		resp.Body.Close()
 		select {
-		case <-done:
+		case code := <-done:
+			if code != 0 {
+				t.Errorf("launcher exited with code %d", code)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("launcher did not stop")
 		}
-	}()
+	})
+	return state
+}
+
+func TestLauncherSetupRejectsForeignHostOriginAndNonce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ARTEX_CONFIG", filepath.Join(home, "config.json"))
+	t.Setenv("ARTEX_PG_DSN", "")
+	state := startTestLauncher(t, home)
 	for _, test := range []struct{ host, origin, nonce string }{{"evil.invalid", "http://" + state.Address, "fixture"}, {state.Address, "https://evil.invalid", "fixture"}, {state.Address, "http://" + state.Address, "fixture"}} {
 		r, _ := http.NewRequest("POST", "http://"+state.Address+"/", strings.NewReader("nonce="+test.nonce+"&host=localhost&port=5432&user=fixture&database=fixture&password=fixture&tls=auto"))
 		r.Host = test.host

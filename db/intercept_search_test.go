@@ -8,11 +8,7 @@ import (
 )
 
 func TestInterceptHistorySearch(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openTestDB(t)
 	marker := "history-search-" + t.Name()
 	task, err := d.CreateTaskWithOptions(marker+" description", marker+" goal", TaskCreateOptions{Name: marker + " task-name"})
 	if err != nil {

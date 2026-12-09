@@ -55,7 +55,7 @@ func newPagedStreamable(t *testing.T, pages map[string]string, delay time.Durati
 		w.Header().Set("Content-Type", "application/json")
 		switch req.Method {
 		case "initialize":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}`, req.ID)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"`+ProtocolVersion+`","capabilities":{"tools":{}}}}`, req.ID)
 		case "tools/list":
 			res, cur := pagedListResult(pages, req.Params)
 			ps.mu.Lock()
@@ -150,7 +150,7 @@ func TestToolsPagingLegacySSE(t *testing.T) {
 			}
 			var res string
 			if req.Method == "initialize" {
-				res = `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}`
+				res = `{"protocolVersion":"` + LegacySSEProtocolVersion + `","capabilities":{"tools":{}}}`
 			} else if req.Method == "tools/list" {
 				raw, _ := json.Marshal(req.Params)
 				res, _ = pagedListResult(pages, raw)

@@ -11,11 +11,7 @@ import (
 
 func caseTestDB(t *testing.T) (*DB, *Task, []int64) {
 	t.Helper()
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := openTestDB(t)
 	task, err := d.CreateTask("case integration", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

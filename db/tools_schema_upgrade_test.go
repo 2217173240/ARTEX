@@ -7,23 +7,19 @@ import (
 )
 
 func TestMergeToolSchemaPropertiesPreservesUserConfiguration(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	key := "fixture_optional_schema_upgrade"
 	defer d.Exec(`DELETE FROM tools WHERE key=$1`, key)
 	old := json.RawMessage(`{"type":"object","required":["summary"],"properties":{"summary":{"type":"string","description":"user wording","default":"user default"},"audit_id":{"type":"integer","description":"custom audit description","default":91}}}`)
-	if err = d.SeedTool(key, "user description", old, json.RawMessage(`["custom-agent"]`)); err != nil {
+	if err := d.SeedTool(key, "user description", old, json.RawMessage(`["custom-agent"]`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = d.Exec(`UPDATE tools SET enabled=false WHERE key=$1`, key); err != nil {
+	if _, err := d.Exec(`UPDATE tools SET enabled=false WHERE key=$1`, key); err != nil {
 		t.Fatal(err)
 	}
 	properties := map[string]any{"observation_ids": map[string]any{"type": "array"}, "conclusion_kind": map[string]any{"type": "string"}, "context_key": map[string]any{"type": "string"}, "audit_id": map[string]any{"type": "integer"}}
 	for i := 0; i < 2; i++ {
-		if err = d.MergeToolSchemaProperties(key, properties); err != nil {
+		if err := d.MergeToolSchemaProperties(key, properties); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -29,11 +29,7 @@ func TestTaskArchiveRestoreNodeSchemaCompatibility(t *testing.T) {
 		{name: "explicit_null_rejected", version: TaskArchiveFormatVersion, explicitNull: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := Open(testDSN(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer d.Close()
+			d := openTestDB(t)
 			if err := d.EnsureLLMRecordsTable(); err != nil {
 				t.Fatal(err)
 			}

@@ -7,11 +7,7 @@ import (
 )
 
 func TestInterceptExecutionNavigation(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openTestDB(t)
 	approval := func(conv int64, task, id string, exact bool) int64 {
 		t.Helper()
 		audit := &InterceptAudit{ToolUseID: id, Correlation: "exact"}

@@ -6,11 +6,7 @@ import (
 )
 
 func TestInterceptManualSource(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openTestDB(t)
 	create := func(audit *InterceptAudit) int64 {
 		t.Helper()
 		id, err := d.CreateInterceptPending(0, 0, "manual-source-fixture", "test", "Bash", []byte(`{}`), "[模型] original reason", audit)

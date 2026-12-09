@@ -3,41 +3,17 @@ package db
 import (
 	"database/sql"
 	"fmt"
-	"os"
 	"reflect"
 	"testing"
-	"time"
+
+	"github.com/Autumn-27/artex/internal/testpg"
 )
 
 // 账本回归仅使用显式提供的独立 PostgreSQL，避免读取应用配置。
 func ledgerQueryTestDB(t *testing.T) *DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_LEDGER_TEST_DSN")
-	if dsn == "" {
-		t.Skip("set ARTEX_LEDGER_TEST_DSN to an isolated PostgreSQL database")
-	}
-	sqlDB, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { sqlDB.Close() })
-	if err := sqlDB.Ping(); err != nil {
-		t.Fatal(err)
-	}
-	schema := fmt.Sprintf("ledger_query_%d", time.Now().UnixNano())
-	if _, err := sqlDB.Exec(`CREATE SCHEMA ` + schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := sqlDB.Exec(`DROP SCHEMA ` + schema + ` CASCADE`); err != nil {
-			t.Errorf("clean up isolated schema: %v", err)
-		}
-	})
-	if _, err := sqlDB.Exec(`SET search_path TO ` + schema); err != nil {
-		t.Fatal(err)
-	}
-	return &DB{sqlDB}
+	dsn := testpg.CreateTempDB(t, "ledger_query")
+	return &DB{testpg.OpenSQL(t, dsn)}
 }
 
 func TestTokenByModelTaskIdentity(t *testing.T) {

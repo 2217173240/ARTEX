@@ -3,11 +3,7 @@ package db
 import "testing"
 
 func TestConversationActivityPageBounds(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	c, err := d.CreateConversation("mainagent", "page bounds", nil)
 	if err != nil {
 		t.Fatal(err)
