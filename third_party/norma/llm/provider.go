@@ -49,6 +49,9 @@ const (
 	FormatOpenAIResponses Format = "openai-responses"
 )
 
+// DefaultAnthropicAPIVersion is the default anthropic-version header sent to Anthropic Messages APIs.
+const DefaultAnthropicAPIVersion = "2023-06-01"
+
 // MaxTokensFieldCompletion is the Config.MaxTokensField value that moves the
 // OpenAI Chat Completions output cap onto "max_completion_tokens". Any other
 // value keeps the classic "max_tokens".
@@ -200,7 +203,7 @@ func NewProvider(cfg Config) (Provider, error) {
 			cfg.APIKey = os.Getenv("ANTHROPIC_API_KEY")
 		}
 		if cfg.APIVersion == "" {
-			cfg.APIVersion = "2023-06-01"
+			cfg.APIVersion = DefaultAnthropicAPIVersion
 		}
 		return &anthropicProvider{cfg: cfg}, nil
 	case FormatOpenAI:
