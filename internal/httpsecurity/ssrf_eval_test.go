@@ -1,6 +1,9 @@
 package httpsecurity
 
 import (
+	"crypto/x509"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -38,6 +41,7 @@ func TestSSRFDialEvalFixtures(t *testing.T) {
 		{"multicast_v6", "[ff02::1]:80", "ff02::1", "http://[ff02::1]/"},
 		{"unspecified_v4", "0.0.0.0:80", "0.0.0.0", "http://0.0.0.0/"},
 		{"unspecified_v6", "[::]:80", "::", "http://[::]/"},
+		{"unspecified_v6_zone", "[::%lo0]:80", "", "http://[::%25lo0]/"},
 	}
 
 	for _, tc := range alwaysBlocked {
@@ -192,6 +196,80 @@ func TestValidateProxyURLEvalFixtures(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("ValidateProxyURL(%q) error leaked secret: %v", raw, err)
+		}
+	}
+}
+
+func TestProxyDisplayOmitsUserinfo(t *testing.T) {
+	p, err := ValidateProxyURL("https://fixture-user:fixture-password@proxy.example:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(p); got != "https://proxy.example:3128" {
+		t.Error("formatting a proxy included its userinfo")
+	}
+	password, ok := p.URL().User.Password()
+	if !ok || password != "fixture-password" || p.URL().User.Username() != "fixture-user" {
+		t.Error("transport URL lost configured credentials")
+	}
+}
+
+func TestSafeClientUsesOnlyConfiguredTLSRoots(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	original := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	client := NewSafeClient(TargetPolicy{AllowLoopback: true}, 3*time.Second, SameOriginRedirect)
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(srv.URL)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("client inherited a private TLS root from the process default transport")
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuthority) {
+		t.Fatalf("expected certificate verification error, got %v", err)
+	}
+	trusted := NewSafeClient(TargetPolicy{
+		AllowLoopback:   true,
+		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
+	}, 3*time.Second, SameOriginRedirect)
+	defer trusted.CloseIdleConnections()
+	resp, err = trusted.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("client rejected an explicitly configured TLS root: %v", err)
+	}
+	resp.Body.Close()
+}
+
+func TestProxySelectionRejectsRestrictedDestination(t *testing.T) {
+	proxy, err := ValidateProxyURL("http://proxy.example:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := NewSafeTransportWithPolicy(TargetPolicy{Proxy: proxy})
+	defer tr.CloseIdleConnections()
+	for _, tc := range []struct {
+		target string
+		allow  bool
+	}{
+		{"http://169.254.169.254/", false},
+		{"https://[64:ff9b::1]/", false},
+		{"https://example.org/", true},
+	} {
+		req, err := http.NewRequest(http.MethodGet, tc.target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected, err := tr.Proxy(req)
+		if tc.allow && (err != nil || selected == nil || selected.Host != "proxy.example:3128") {
+			t.Errorf("allowed destination lost its configured proxy: %v", err)
+		} else if !tc.allow && (err == nil || selected != nil) {
+			t.Errorf("proxy accepted restricted destination %s", tc.target)
 		}
 	}
 }

@@ -119,6 +119,65 @@ func assertNoSecret(t *testing.T, text, secret string) {
 	}
 }
 
+func TestDeliveryErrorsDoNotRepeatCredentialsFromPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"http_status", http.StatusForbidden, leakProbeToken},
+		{"platform_status", http.StatusOK, `{"errcode":310000,"errmsg":"` + leakProbeToken + `"}`},
+		{"invalid_json", http.StatusOK, leakProbeToken},
+		{"invalid_redirect", http.StatusFound, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.status == http.StatusFound {
+					w.Header().Set("Location", "/"+leakProbeToken+"/%")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			_, err := (dingTalkChannel{}).Send(t.Context(), map[string]any{"webhook": srv.URL + "/hook?access_token=" + leakProbeToken}, singleMsg())
+			if err == nil || strings.Contains(err.Error(), leakProbeToken) {
+				t.Fatal("delivery error failed to protect the credential")
+			}
+		})
+	}
+}
+
+func TestChannelErrorCodesSurviveCredentialRedaction(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		channel   Channel
+		body      string
+		code      string
+		permanent bool
+	}{
+		{"dingtalk", dingTalkChannel{}, `{"errcode":310000,"errmsg":"` + leakProbeToken + `"}`, "310000", true},
+		{"wecom", weComChannel{}, `{"errcode":45009,"errmsg":"` + leakProbeToken + `"}`, "45009", false},
+		{"feishu", feishuChannel{}, `{"code":19021,"msg":"` + leakProbeToken + `"}`, "19021", true},
+		{"feishu_legacy", feishuChannel{}, `{"StatusCode":19021,"StatusMessage":"` + leakProbeToken + `"}`, "19021", true},
+		{"telegram", telegramChannel{}, `{"ok":false,"error_code":429,"description":"` + leakProbeToken + `"}`, "429", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := replyServer(t, http.StatusOK, tc.body)
+			cfg := map[string]any{"webhook": srv.URL + "/" + leakProbeToken}
+			if tc.channel.Kind() == KindTelegram {
+				cfg = map[string]any{"base_url": srv.URL, "bot_token": leakProbeToken, "chat_id": "1"}
+			}
+			_, err := tc.channel.Send(t.Context(), cfg, singleMsg())
+			if err == nil || !strings.Contains(err.Error(), tc.code) || IsPermanent(err) != tc.permanent {
+				t.Fatalf("delivery lost its error code %s or retry classification", tc.code)
+			}
+			if strings.Contains(err.Error(), leakProbeToken) {
+				t.Error("delivery error included the reflected credential")
+			}
+		})
+	}
+}
+
 func TestRedactRequestTargetKeepsOnlySchemeAndHost(t *testing.T) {
 	cases := map[string]string{
 		"https://oapi.dingtalk.com/robot/send?access_token=S1":    "https://oapi.dingtalk.com/…",

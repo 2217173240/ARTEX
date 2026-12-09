@@ -177,3 +177,26 @@ func TestEngineHTTPProbeRejectsUnsafeTargetsAndInvalidProxy(t *testing.T) {
 		e.doHTTP(2, badURL)
 	}
 }
+
+func TestHTTPProxyPolicyUsesOneSnapshotPerRequest(t *testing.T) {
+	var proxyRequests atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyRequests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	var reads int
+	engine := New(nil, func() string {
+		reads++
+		if reads == 1 {
+			return proxy.URL
+		}
+		return "invalid"
+	}, 1)
+	defer engine.Close()
+	engine.doHTTP(1, "http://asset.invalid/")
+	engine.doHTTP(2, "http://asset.invalid/")
+	if reads != 2 || proxyRequests.Load() != 1 {
+		t.Fatalf("two requests read the proxy %d times and sent %d requests through it", reads, proxyRequests.Load())
+	}
+}

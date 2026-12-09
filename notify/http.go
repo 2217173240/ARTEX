@@ -136,6 +136,8 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	// A receiver can reflect any request data in its errors or Location header.
+	private := req.URL.User != nil || (req.URL.Path != "" && req.URL.Path != "/") || req.URL.RawQuery != "" || len(headers) > 0 || payload != nil
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		// 连接被拒、DNS 失败、超时——多为瞬时故障，交给退避重试。
@@ -146,24 +148,41 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		// 不脱敏的话，凭据会顺着这条错误串流到四个地方：notification_deliveries
 		// 的 last_error（明文落库）、投递历史接口的响应（**绕过渠道配置的掩码**）、
 		// 服务端日志、以及测试发送接口回给前端的 502 文本。
+		if private {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var opErr *net.OpError
+			if !errors.As(err, &opErr) {
+				return nil, fmt.Errorf("连接或重定向失败: %s", redactRequestTarget(url))
+			}
+			return nil, fmt.Errorf("请求失败: %w", opErr)
+		}
 		return nil, fmt.Errorf("请求失败: %s", redactTransportError(err))
 	}
 	defer resp.Body.Close()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, respBodyLimit))
 	if readErr != nil {
+		if private {
+			return nil, fmt.Errorf("读取投递响应失败 (HTTP %d)", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("读取响应失败: %w", readErr)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return raw, nil
 	}
+	detail := ""
+	if !private {
+		detail = ": " + snippet(raw)
+	}
 	// 429（限流）与 408（超时）值得重试；其余 4xx 是配置或权限问题，重试无意义。
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("对方限流或超时 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方限流或超时 (HTTP %d)%s", resp.StatusCode, detail)
 	}
 	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("对方服务异常 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方服务异常 (HTTP %d)%s", resp.StatusCode, detail)
 	}
-	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d): %s", resp.StatusCode, snippet(raw)))
+	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d)%s", resp.StatusCode, detail))
 }
 
 // snippet 把响应体压成一行短文本，用于错误信息。响应里可能带换行与大量空白，

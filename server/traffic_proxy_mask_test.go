@@ -40,6 +40,14 @@ func TestGetTrafficStripsGlobalProxyCredentials(t *testing.T) {
 	if got := get(&Manager{traffic: tr}); got != "" {
 		t.Fatalf("capture off, no global proxy: proxy = %q, want empty", got)
 	}
+	for _, invalid := range []string{
+		"http://lab-proxy:8080/?token=gp-secret",
+		"proxy:gp-secret@lab-proxy",
+	} {
+		if got := get(&Manager{traffic: tr, globalProxy: invalid}); got != "" {
+			t.Fatal("traffic status displayed an invalid stored proxy")
+		}
+	}
 	if got := get(&Manager{traffic: tr, globalProxy: gp, trafficOn: true}); got != tr.ProxyAddr() {
 		t.Fatalf("capture on: proxy = %q, want recording proxy %q", got, tr.ProxyAddr())
 	}

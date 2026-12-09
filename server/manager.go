@@ -21,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -813,16 +814,11 @@ func (m *Manager) ProxyCACert() string {
 // read-only traffic status displays, returning "" if raw cannot be parsed so
 // embedded credentials never leak.
 func proxyWithoutCredentials(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
+	proxy, err := httpsecurity.ValidateProxyURL(raw)
 	if err != nil {
 		return ""
 	}
-	u.User = nil
-	return u.String()
+	return proxy.String()
 }
 
 type globalProxyReader interface {

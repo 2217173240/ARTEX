@@ -67,7 +67,6 @@ func NewClient(proxy string) (*http.Client, error) {
 		Prefix:              "selfupdate",
 		AllowLoopback:       allowLoopback,
 		Proxy:               pu,
-		ForceAttemptHTTP2:   true,
 		TLSHandshakeTimeout: 15 * time.Second,
 	}, 30*time.Minute, func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {

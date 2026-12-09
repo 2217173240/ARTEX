@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -45,12 +44,10 @@ type job struct {
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
 // The resolver and workers are initialized lazily on the first enqueue call.
 type Engine struct {
-	as             *db.AssetStore
-	resolv         *dnsx.DNSX
-	proxyFn        func() string
-	client         *http.Client // non-loopback dial policy (blocks loopback DNS rebinding)
-	loopbackClient *http.Client // explicit-loopback policy (used only for explicit loopback targets/proxies)
-	workers        int
+	as      *db.AssetStore
+	resolv  *dnsx.DNSX
+	proxyFn func() string
+	workers int
 
 	jobs      chan job
 	coolMu    sync.Mutex
@@ -81,41 +78,25 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		workers = 4
 	}
 	return &Engine{
-		as:             as,
-		proxyFn:        proxy,
-		client:         buildClient(proxy, false),
-		loopbackClient: buildClient(proxy, true),
-		workers:        workers,
-		jobs:           make(chan job, queueSize),
-		cool:           make(map[string]time.Time),
-		closed:         make(chan struct{}),
+		as:      as,
+		proxyFn: proxy,
+		workers: workers,
+		jobs:    make(chan job, queueSize),
+		cool:    make(map[string]time.Time),
+		closed:  make(chan struct{}),
 	}
 }
 
-// buildClient returns an SSRF-guarded HTTP client via httpsecurity that dials
-// via the validated recording proxy (resolved per-request via proxy(), so the
-// traffic-capture toggle applies live) and skips TLS verification (the proxy
-// re-signs with its MITM CA; targets are often self-signed — this is a pentest
-// probe). Invalid proxy URLs fail closed instead of falling back to direct.
-func buildClient(proxy func() string, allowLoopback bool) *http.Client {
-	var proxyFunc func(*http.Request) (*url.URL, error)
-	if proxy != nil {
-		proxyFunc = func(*http.Request) (*url.URL, error) {
-			p := strings.TrimSpace(proxy())
-			if p == "" {
-				return nil, nil // direct
-			}
-			pu, err := httpsecurity.ValidateProxyURL(p)
-			if err != nil {
-				return nil, err
-			}
-			return pu.URL(), nil
-		}
+// The validated route supplies both the proxy and its loopback policy for this request.
+func buildClient(target string, proxy httpsecurity.ProxyURL) *http.Client {
+	peer := target
+	if !proxy.IsZero() {
+		peer = proxy.String()
 	}
 	return httpsecurity.NewSafeClient(httpsecurity.TargetPolicy{
 		Prefix:              "enrich",
-		AllowLoopback:       allowLoopback,
-		ProxyFunc:           proxyFunc,
+		AllowLoopback:       httpsecurity.IsExplicitLoopbackURL(peer),
+		Proxy:               proxy,
 		InsecureSkipVerify:  true,
 		DisableKeepAlives:   true,
 		DialTimeout:         httpTimeout,
@@ -390,20 +371,15 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 		return
 	}
 	req.Header.Set("User-Agent", "artex-enrich/1.0")
-	allowLoopback := httpsecurity.IsExplicitLoopbackURL(u.String())
+	var proxy httpsecurity.ProxyURL
 	if e.proxyFn != nil {
-		if p := strings.TrimSpace(e.proxyFn()); p != "" {
-			pu, err := httpsecurity.ValidateProxyURL(p)
-			if err != nil {
-				return
-			}
-			allowLoopback = httpsecurity.IsExplicitLoopbackURL(pu.String())
+		proxy, err = httpsecurity.ValidateOptionalProxyURL(e.proxyFn())
+		if err != nil {
+			return
 		}
 	}
-	cli := e.client
-	if allowLoopback && e.loopbackClient != nil {
-		cli = e.loopbackClient
-	}
+	cli := buildClient(u.String(), proxy)
+	defer cli.CloseIdleConnections()
 	resp, err := cli.Do(req)
 	if err != nil {
 		return

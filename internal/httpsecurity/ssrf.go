@@ -51,20 +51,14 @@ func (p ProxyURL) URL() *url.URL {
 // IsZero reports whether no proxy URL is configured.
 func (p ProxyURL) IsZero() bool { return p.u == nil }
 
-// String returns the canonical URL string, or "" when zero.
+// String formats the proxy for display. URL supplies userinfo to the transport.
 func (p ProxyURL) String() string {
 	if p.u == nil {
 		return ""
 	}
-	return p.u.String()
-}
-
-// Redacted returns the proxy URL with any password masked, or "" when zero.
-func (p ProxyURL) Redacted() string {
-	if p.u == nil {
-		return ""
-	}
-	return p.u.Redacted()
+	u := *p.u
+	u.User = nil
+	return u.String()
 }
 
 // ValidateProxyURL parses and validates a non-empty outbound proxy URL
@@ -171,13 +165,12 @@ func CheckDialAddress(prefix, address string, allowLoopback bool) error {
 	if err != nil {
 		return fmt.Errorf("%s: blocked dial to unparseable address %q", prefix, address)
 	}
-	addr := ap.Addr().Unmap()
+	addr := ap.Addr().WithZone("").Unmap()
 	if !addr.IsValid() {
 		return fmt.Errorf("%s: blocked dial to invalid address %q", prefix, address)
 	}
-	bare := addr.WithZone("")
 	for _, m := range metadataIPs {
-		if bare == m {
+		if addr == m {
 			return fmt.Errorf("%s: blocked dial to cloud metadata address %s", prefix, addr)
 		}
 	}
@@ -191,7 +184,7 @@ func CheckDialAddress(prefix, address string, allowLoopback bool) error {
 		return fmt.Errorf("%s: blocked dial to link-local address %s", prefix, addr)
 	}
 	for _, p := range nat64Prefixes {
-		if p.Contains(bare) {
+		if p.Contains(addr) {
 			return fmt.Errorf("%s: blocked dial to NAT64 address %s", prefix, addr)
 		}
 	}
@@ -205,16 +198,24 @@ func CheckDialAddress(prefix, address string, allowLoopback bool) error {
 // not an unsafe metadata, link-local, multicast, unspecified, or NAT64 literal.
 func ValidateSafeEndpointURL(prefix, rawURL string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
+	if err != nil {
 		return nil, fmt.Errorf("%s: invalid http(s) endpoint URL", prefix)
+	}
+	if err := checkEndpointURL(prefix, u); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func checkEndpointURL(prefix string, u *url.URL) error {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("%s: invalid http(s) endpoint URL", prefix)
 	}
 	host := strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if err := CheckDialAddress(prefix, net.JoinHostPort(ip.String(), "80"), true); err != nil {
-			return nil, err
-		}
+		return CheckDialAddress(prefix, net.JoinHostPort(ip.String(), "80"), true)
 	}
-	return u, nil
+	return nil
 }
 
 // TargetPolicy configures dial-time SSRF protection, proxy selection, and TLS
@@ -224,18 +225,16 @@ type TargetPolicy struct {
 	AllowLoopback       bool
 	AllowLoopbackFunc   func() bool
 	Proxy               ProxyURL
-	ProxyFunc           func(*http.Request) (*url.URL, error)
 	AllowEnvProxy       bool
 	InsecureSkipVerify  bool
 	TLSClientConfig     *tls.Config
 	DialTimeout         time.Duration
 	TLSHandshakeTimeout time.Duration
 	DisableKeepAlives   bool
-	ForceAttemptHTTP2   bool
 	MapDialError        func(address string, err error) error
 }
 
-// NewSafeTransportWithPolicy builds a cloned http.Transport with unconditional
+// NewSafeTransportWithPolicy builds an isolated http.Transport with unconditional
 // dial-time SSRF control via CheckDialAddress, explicit proxy handling (never
 // reading *_PROXY env vars unless AllowEnvProxy is explicitly set), and
 // optional TLS settings.
@@ -263,27 +262,28 @@ func NewSafeTransportWithPolicy(policy TargetPolicy) *http.Transport {
 			return err
 		},
 	}
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{}
+	// Use standard connection pooling defaults with only the dial and TLS policy supplied here.
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		DisableKeepAlives:     policy.DisableKeepAlives,
 	}
-	tr.Proxy = nil
-	switch {
-	case policy.ProxyFunc != nil:
-		tr.Proxy = policy.ProxyFunc
-	case !policy.Proxy.IsZero():
-		tr.Proxy = http.ProxyURL(policy.Proxy.URL())
-	case policy.AllowEnvProxy:
-		tr.Proxy = http.ProxyFromEnvironment
-	}
-	tr.DialContext = dialer.DialContext
-	if policy.DisableKeepAlives {
-		tr.DisableKeepAlives = true
-	}
-	if policy.ForceAttemptHTTP2 {
-		tr.ForceAttemptHTTP2 = true
+	if !policy.Proxy.IsZero() || policy.AllowEnvProxy {
+		selectProxy := http.ProxyFromEnvironment
+		if !policy.Proxy.IsZero() {
+			selectProxy = http.ProxyURL(policy.Proxy.URL())
+		}
+		tr.Proxy = func(req *http.Request) (*url.URL, error) {
+			// A proxied connection dials the proxy, so check the destination literal here.
+			if err := checkEndpointURL(prefix, req.URL); err != nil {
+				return nil, err
+			}
+			return selectProxy(req)
+		}
 	}
 	if policy.TLSHandshakeTimeout > 0 {
 		tr.TLSHandshakeTimeout = policy.TLSHandshakeTimeout
@@ -303,7 +303,7 @@ func NewSafeTransportWithPolicy(policy TargetPolicy) *http.Transport {
 	return tr
 }
 
-// NewSafeTransport builds a cloned http.Transport with dial-time SSRF control,
+// NewSafeTransport builds an isolated http.Transport with dial-time SSRF control,
 // optional explicit proxy (ignoring *_PROXY environment variables), and optional
 // InsecureSkipVerify.
 func NewSafeTransport(prefix string, allowLoopback bool, proxyURL *url.URL, insecure bool) *http.Transport {
