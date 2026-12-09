@@ -14,10 +14,7 @@ import (
 
 func recoveryFixture(t *testing.T) (*Manager, *Server) {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable: %v", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	t.Cleanup(restoreConcurrencySetting(t, m))
 	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {

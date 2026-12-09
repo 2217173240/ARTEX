@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -123,11 +122,8 @@ func newLLMHealthTestDB(t *testing.T) (*db.DB, *llmHealthTestStore) {
 		rows: make(map[int64]db.LLMHealth), firstStarted: make(chan struct{}),
 		releaseFirst: make(chan struct{}), writes: make(chan struct{}, 4),
 	}
-	pg := &db.DB{DB: sql.OpenDB(llmHealthTestConnector{store})}
-	t.Cleanup(func() {
-		store.releaseOnce.Do(func() { close(store.releaseFirst) })
-		_ = pg.Close()
-	})
+	pg := openTestConnector(t, llmHealthTestConnector{store})
+	t.Cleanup(func() { store.releaseOnce.Do(func() { close(store.releaseFirst) }) })
 	return pg, store
 }
 

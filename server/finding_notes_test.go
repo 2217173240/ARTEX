@@ -1,41 +1,19 @@
 package server
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/google/uuid"
+	"github.com/Autumn-27/artex/internal/testpg"
 )
 
 func isolatedNotesServer(t *testing.T) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
 	t.Helper()
-	raw := os.Getenv("ARTEX_NOTES_TEST_ADMIN_DSN")
-	if raw == "" {
-		t.Skip("ARTEX_NOTES_TEST_ADMIN_DSN required for isolated notes API integration database")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, err := sql.Open("pgx", raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := "artex_r9_notes_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err = admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`); admin.Close() })
-	u.Path = "/" + name
-	t.Setenv("ARTEX_PG_DSN", u.String())
+	t.Setenv(testpg.EnvDSN, testpg.CreateTempDB(t, "notes"))
 	return trafficEvidenceServer(t)
 }
 

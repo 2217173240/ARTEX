@@ -1,74 +1,38 @@
 package server
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/Autumn-27/artex/enrich"
 )
 
 func TestManagerCloseDrainsEnrichWithoutDeadlock(t *testing.T) {
-	reqStarted := make(chan struct{})
-	releaseReq := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		m := &Manager{globalProxy: "invalid-proxy"}
+		m.enrich = enrich.New(nil, func() string {
+			close(started)
+			<-release
+			return m.ProxyAddr()
+		}, 1)
+		m.enrich.ProbeSite(1, "http://example.invalid/probe")
+		<-started
+		closed := make(chan error, 1)
+		go func() { closed <- m.Close() }()
+		synctest.Wait()
 		select {
-		case <-reqStarted:
+		case err := <-closed:
+			t.Fatalf("Close returned before probe drained: %v", err)
 		default:
-			close(reqStarted)
 		}
-		select {
-		case <-releaseReq:
-		case <-time.After(3 * time.Second):
+		if got := m.ProxyAddr(); got != m.globalProxy {
+			t.Fatalf("ProxyAddr = %q", got)
 		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	m := &Manager{globalProxy: srv.URL}
-	m.enrich = enrich.New(nil, m.ProxyAddr, 1)
-
-	// Lazily start enrich while m.ProxyAddr() (which acquires m.mu.RLock) is used.
-	m.enrich.ProbeSite(1, "http://example.invalid/probe")
-
-	select {
-	case <-reqStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for enrich probe to reach proxy")
-	}
-
-	closeErr := make(chan error, 1)
-	go func() {
-		closeErr <- m.Close()
-	}()
-
-	// Allow m.Close() to enter enrich.Close() (wg.Wait), then verify m.ProxyAddr()
-	// can still acquire m.mu.RLock() without deadlocking against m.Close().
-	time.Sleep(20 * time.Millisecond)
-
-	proxyDone := make(chan string, 1)
-	go func() {
-		proxyDone <- m.ProxyAddr()
-	}()
-
-	select {
-	case got := <-proxyDone:
-		if got != srv.URL {
-			t.Fatalf("ProxyAddr() = %q, want %q", got, srv.URL)
+		close(release)
+		if err := <-closed; err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		close(releaseReq)
-		t.Fatal("ProxyAddr deadlocked while Manager.Close was waiting for enrich")
-	}
-
-	close(releaseReq)
-	select {
-	case err := <-closeErr:
-		if err != nil {
-			t.Fatalf("Manager.Close() = %v, want nil", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for Manager.Close() to drain enrich")
-	}
+	})
 }

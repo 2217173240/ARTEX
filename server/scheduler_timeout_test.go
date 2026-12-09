@@ -1,7 +1,6 @@
 package server
 
 import (
-	"os"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -10,13 +9,7 @@ import (
 // Tasks time out in deadline order, not in id order: a task created later with
 // a shorter timeout can time out first. Each timeout must still fire once.
 func TestSchedulerTaskTimeoutsFireOutOfIDOrder(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	sc := &Scheduler{pg: m.pg}
 	sc.newTaskTimeouts() // consume timeouts other tests left behind
@@ -61,13 +54,7 @@ func TestSchedulerTaskTimeoutsFireOutOfIDOrder(t *testing.T) {
 }
 
 func TestSchedulerTaskTimeoutFiresAgainAfterRevive(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	sc := &Scheduler{pg: m.pg}
 	sc.newTaskTimeouts()

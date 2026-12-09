@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -21,24 +21,26 @@ import (
 )
 
 func TestSleepCtxStopsTimerOnCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(15 * time.Millisecond)
-		cancel()
-	}()
-	start := time.Now()
-	if !sleepCtx(ctx, 10*time.Second) {
-		t.Fatal("expected sleepCtx to report done=true when context cancels")
-	}
-	if time.Since(start) >= 2*time.Second {
-		t.Fatal("sleepCtx did not exit promptly on cancel")
-	}
-	if sleepCtx(context.Background(), 5*time.Millisecond) {
-		t.Fatal("expected sleepCtx to report done=false after timer expires")
-	}
-	if !sleepCtx(ctx, 0) {
-		t.Fatal("expected sleepCtx with d<=0 and cancelled ctx to return done=true")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			synctest.Wait()
+			cancel()
+		}()
+		start := time.Now()
+		if !sleepCtx(ctx, 10*time.Second) {
+			t.Fatal("expected sleepCtx to report done=true when context cancels")
+		}
+		if time.Since(start) >= 2*time.Second {
+			t.Fatal("sleepCtx did not exit promptly on cancel")
+		}
+		if sleepCtx(context.Background(), 5*time.Millisecond) {
+			t.Fatal("expected sleepCtx to report done=false after timer expires")
+		}
+		if !sleepCtx(ctx, 0) {
+			t.Fatal("expected sleepCtx with d<=0 and cancelled ctx to return done=true")
+		}
+	})
 }
 
 type emptyFrontierDriver struct {
@@ -64,64 +66,60 @@ func (c *emptyFrontierConn) QueryContext(_ context.Context, q string, _ []driver
 }
 
 func TestEngineTerminalWorkerParksWithoutPollingAndWakesOnRevival(t *testing.T) {
-	d := &emptyFrontierDriver{}
-	sd := sql.OpenDB(d)
-	defer sd.Close()
-	pg := &db.DB{DB: sd}
+	synctest.Test(t, func(t *testing.T) {
+		d := &emptyFrontierDriver{}
+		sd := sql.OpenDB(d)
+		defer sd.Close()
+		pg := &db.DB{DB: sd}
 
-	task := &Task{
-		ID:     "7",
-		ExpID:  7,
-		Status: "done",
-		Store:  pg.Exploration(7),
-		Guard:  guard.New(),
-		notify: make(chan struct{}, 1),
-	}
-	m := &Manager{dir: t.TempDir(), pg: pg, tasks: map[string]*Task{task.ID: task}}
-	e := NewEngine(m)
-
-	var resolveCalls atomic.Int64
-	p := new(terminalAdmissionProvider)
-	w := agent.NewWorker(p, "fake", m.dir, nil, 200000, 2)
-	e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
-		resolveCalls.Add(1)
-		return nil, w
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer func() {
-		cancel()
-		e.StopTask(task.ID)
-	}()
-
-	e.Run(ctx, task)
-	time.Sleep(150 * time.Millisecond)
-
-	if got := resolveCalls.Load(); got != 0 {
-		t.Fatalf("terminal task workers polled resolver %d times, want 0", got)
-	}
-	if got := d.frontierCalls.Load(); got != 0 {
-		t.Fatalf("terminal task workers polled Frontier %d times, want 0", got)
-	}
-
-	// Revive task from terminal state and verify parked workers wake up and check Frontier.
-	task.lifecycleMu.Lock()
-	task.Status = "running"
-	task.lifecycleMu.Unlock()
-	e.Run(ctx, task)
-	e.Resume(task)
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if resolveCalls.Load() > 0 && d.frontierCalls.Load() > 0 {
-			break
+		task := &Task{
+			ID:     "7",
+			ExpID:  7,
+			Status: "done",
+			Store:  pg.Exploration(7),
+			Guard:  guard.New(),
+			notify: make(chan struct{}, 1),
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if resolveCalls.Load() == 0 || d.frontierCalls.Load() == 0 {
-		t.Fatalf("parked terminal workers did not wake up after Run/Resume revival (resolve=%d, frontier=%d)",
-			resolveCalls.Load(), d.frontierCalls.Load())
-	}
+		m := &Manager{dir: t.TempDir(), pg: pg, tasks: map[string]*Task{task.ID: task}}
+		e := NewEngine(m)
+
+		var resolveCalls atomic.Int64
+		p := new(terminalAdmissionProvider)
+		w := agent.NewWorker(p, "fake", m.dir, nil, 200000, 2)
+		e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
+			resolveCalls.Add(1)
+			return nil, w
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			e.StopTask(task.ID)
+		}()
+
+		e.Run(ctx, task)
+		synctest.Wait()
+
+		if got := resolveCalls.Load(); got != 0 {
+			t.Fatalf("terminal task workers polled resolver %d times, want 0", got)
+		}
+		if got := d.frontierCalls.Load(); got != 0 {
+			t.Fatalf("terminal task workers polled Frontier %d times, want 0", got)
+		}
+
+		// Revive task from terminal state and verify parked workers wake up and check Frontier.
+		task.lifecycleMu.Lock()
+		task.Status = "running"
+		task.lifecycleMu.Unlock()
+		e.Run(ctx, task)
+		e.Resume(task)
+
+		synctest.Wait()
+		if resolveCalls.Load() == 0 || d.frontierCalls.Load() == 0 {
+			t.Fatalf("parked terminal workers did not wake up after Run/Resume revival (resolve=%d, frontier=%d)",
+				resolveCalls.Load(), d.frontierCalls.Load())
+		}
+	})
 }
 
 type streamTestDriver struct {
@@ -254,21 +252,14 @@ func TestServerShutdownWaitsForArchiveAndSideRuns(t *testing.T) {
 	}
 
 	scancel()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		time.Sleep(20 * time.Millisecond)
-		close(runDone)
-		close(s.side.done)
-	}()
+	close(runDone)
+	close(s.side.done)
 
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer waitCancel()
 	if err := s.Shutdown(waitCtx); err != nil {
 		t.Fatalf("Shutdown failed after workers settled: %v", err)
 	}
-	wg.Wait()
 }
 
 var _ llm.Provider = (*terminalAdmissionProvider)(nil)

@@ -43,15 +43,7 @@ func (p *lifecycleCompactorProvider) unblock() { p.once.Do(func() { close(p.rele
 
 func compactorLifecycleFixture(t *testing.T) (*Server, *db.ExplorationStore, string, *lifecycleCompactorProvider, *db.DB) {
 	t.Helper()
-	dsn, _, err := db.DSN()
-	if err != nil {
-		t.Skipf("no database config: %v", err)
-	}
-	d, err := db.Open(dsn)
-	if err != nil {
-		t.Skipf("postgres unavailable: %v", err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openServerTestDB(t)
 	task, err := d.CreateTaskWithOptions("compactor lifecycle", "controlled fixture", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -195,20 +187,13 @@ func TestCompactorDrainWaitsForDigestCommit(t *testing.T) {
 	startLifecycleCompactor(t, s, ts, taskID, p)
 	awaitCompactorProvider(t, p)
 	p.unblock()
-	deadline := time.Now().Add(time.Second)
-	for {
+	waitForCondition(t, time.Second, "digest INSERT at the commit barrier", func() bool {
 		var waiting bool
 		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=$1 AND NOT granted)`, lockKey).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
-		if waiting {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("digest INSERT did not reach the controlled commit barrier")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return waiting
+	})
 	s.engine.BeginDelete(taskID)
 	drainCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()

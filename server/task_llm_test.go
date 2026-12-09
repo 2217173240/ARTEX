@@ -747,10 +747,7 @@ func TestTaskLLMStreamStopsWhenChainExhausted(t *testing.T) {
 }
 
 func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{

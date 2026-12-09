@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -102,13 +101,7 @@ func TestGuardModelConfigBlocksUnsafeAndAllowsExplicitLoopback(t *testing.T) {
 }
 
 func TestLLMProfileSaveAndRuntimeRefuseMetadataEndpoints(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		if os.Getenv("ARTEX_PG_DSN") != "" {
-			t.Fatalf("configured PostgreSQL unavailable: %v", err)
-		}
-		t.Skipf("PostgreSQL not configured: %v", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

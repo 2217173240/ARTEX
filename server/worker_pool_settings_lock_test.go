@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 )
@@ -10,13 +9,7 @@ import (
 // Real PostgreSQL locks hold the configuration query in flight. This protects
 // task teardown availability specifically while worker-count reads are blocked.
 func TestWorkerPoolBlockedSettingsDoesNotBlockStopTask(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	if err := m.SetWorkers(4); err != nil {
 		t.Fatal(err)

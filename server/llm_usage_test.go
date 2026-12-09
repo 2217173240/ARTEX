@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testpg"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -30,10 +30,7 @@ func TestLLMUsageAPIValidation(t *testing.T) {
 }
 
 func TestLLMUsageHandlerAuthentication(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
-	}
+	dsn := testpg.RequireDSN(t)
 	conn, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -136,15 +133,7 @@ func TestLLMUsageHandlerAuthentication(t *testing.T) {
 
 // 显式数据库输入仅验证诊断接口，不代表实际模型调用。
 func TestLLMUsageAPIRealDatabase(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
-	}
-	d, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
+	d := openServerTestDB(t)
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}

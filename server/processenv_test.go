@@ -3,9 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/mcphttp"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -99,7 +98,7 @@ func TestStdioMCPEnvironment(t *testing.T) {
 			}
 			env[key] = expected
 		}
-		args, _ := json.Marshal([]string{fixture, expected})
+		args, _ := json.Marshal([]string{fixture, expected, mcphttp.LegacySSEProtocolVersion})
 		rawEnv, _ := json.Marshal(env)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		client, err := connectMCP(ctx, &db.MCPServer{Name: "env-local", Transport: "stdio", Command: interp, Args: args, Env: rawEnv})
@@ -124,67 +123,13 @@ func TestStdioMCPEnvironment(t *testing.T) {
 func TestRemoteMCPHeaders(t *testing.T) {
 	for _, transport := range []string{"http", "sse"} {
 		t.Run(transport, func(t *testing.T) {
-			messages := make(chan []byte, 4)
-			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer env-explicit" || r.Header.Get("OPENAI_API_KEY") != "header-canary" || r.Header.Get("ANTHROPIC_API_KEY") != "" {
-					t.Error("explicit remote headers changed")
-					http.Error(w, "header check failed", 400)
-					return
-				}
-				if r.Method == http.MethodGet {
-					w.Header().Set("Content-Type", "text/event-stream")
-					fmt.Fprint(w, "event: endpoint\ndata: /messages\n\n")
-					w.(http.Flusher).Flush()
-					for {
-						select {
-						case payload := <-messages:
-							fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)
-							w.(http.Flusher).Flush()
-						case <-r.Context().Done():
-							return
-						}
-					}
-				}
-				var request struct {
-					ID     int    `json:"id"`
-					Method string `json:"method"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-					t.Error(err)
-					http.Error(w, "invalid request", 400)
-					return
-				}
-				if request.ID == 0 {
-					w.WriteHeader(http.StatusAccepted)
-					return
-				}
-				var result any
-				switch request.Method {
-				case "initialize":
-					version := "2025-06-18"
-					if transport == "sse" {
-						version = "2024-11-05"
-					}
-					result = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}}}
-				case "tools/list":
-					result = map[string]any{"tools": []any{}}
-				default:
-					t.Errorf("unexpected protocol method: %s", request.Method)
-				}
-				payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				if transport == "sse" {
-					messages <- payload
-					w.WriteHeader(http.StatusAccepted)
-				} else {
-					w.Header().Set("Content-Type", "application/json")
-					w.Write(payload)
-				}
-			}))
-			defer fixture.Close()
+			fixture := mcpTestFixture{
+				transport: transport,
+				validHeaders: func(header http.Header) bool {
+					return header.Get("Authorization") == "Bearer env-explicit" &&
+						header.Get("OPENAI_API_KEY") == "header-canary" && header.Get("ANTHROPIC_API_KEY") == ""
+				},
+			}.serve(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			rawEnv, _ := json.Marshal(map[string]string{"Authorization": "Bearer env-explicit", "OPENAI_API_KEY": "header-canary"})

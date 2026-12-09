@@ -36,14 +36,7 @@ func (p retestProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2
 
 func newRetestServer(t *testing.T) (*Server, int64) {
 	t.Helper()
-	dsn, _, err := db.DSN()
-	if err != nil {
-		t.Skip("test postgres not configured")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pg := openServerTestDB(t)
 	td := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{ctx: ctx, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
@@ -87,17 +80,11 @@ func retestRequest(handler http.HandlerFunc, method string, id int64, body strin
 
 func waitRetestIdle(t *testing.T, s *Server) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCondition(t, 5*time.Second, "idle conversation", func() bool {
 		s.chatMu.Lock()
-		n := len(s.chatBusy)
-		s.chatMu.Unlock()
-		if n == 0 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Error("conversation did not become idle")
+		defer s.chatMu.Unlock()
+		return len(s.chatBusy) == 0
+	})
 }
 
 func TestRetestActiveStatusLifecycle(t *testing.T) {

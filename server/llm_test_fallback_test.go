@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,15 +14,7 @@ import (
 )
 
 func TestLLMTestStoredKeyFallbackNormalization(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("explicit ARTEX_PG_DSN fixture required")
-	}
-	d, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openServerTestDB(t)
 	const storedKey = "\n fixture-stored-key-only \t\n"
 	for _, tc := range []struct {
 		name, formKey, wantKey string

@@ -12,10 +12,7 @@ import (
 // to the actual configuration state: nothing configured vs. configured-but-not-
 // activated must read differently so the user knows what to do.
 func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	// Register the pool close first: fixture profile cleanups run before it.
 	// A deferred close ran before t.Cleanup and leaked an active mock profile
 	// into later tests, which then attempted goal decomposition with that model.
@@ -73,10 +70,7 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 // agent even when NO global profile is active, so the send precheck stops
 // rejecting it with "LLM 未配置".
 func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() {
 		if err := m.Close(); err != nil {
 			t.Error(err)

@@ -2,10 +2,8 @@ package server
 
 import (
 	"encoding/json"
-	"github.com/Autumn-27/artex/db"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 )
@@ -142,15 +140,7 @@ func TestBrowserOriginProxyAndLAN(t *testing.T) {
 
 // Opt in with a dedicated, empty fixture DB; never read the application's DSN.
 func TestAuthLoginAndSetupIssueBrowserCookie(t *testing.T) {
-	dsn := os.Getenv("ARTEX_AUTH_TEST_DSN")
-	if dsn == "" {
-		t.Skip("dedicated ARTEX_AUTH_TEST_DSN not configured")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pg.Close()
+	pg := openIsolatedServerTestDB(t, "auth")
 	if _, exists, err := pg.GetSetting(authPassKey); err != nil || exists {
 		t.Fatalf("fixture must have no admin password: exists=%v err=%v", exists, err)
 	}
