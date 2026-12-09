@@ -119,6 +119,35 @@ func (e *Engine) stampFirstRun(t *Task) {
 	}
 }
 
+// refreshDeadline 从 PostgreSQL 重新读取 deadline_at 并刷新内存缓存，使运行期间修改的
+// 截止时间无需重启即可生效。
+func (e *Engine) refreshDeadline(t *Task) {
+	if t == nil || e.m == nil || e.m.pg == nil {
+		return
+	}
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		return
+	}
+	pt, err := e.m.pg.GetTask(id)
+	if err != nil || pt == nil {
+		return
+	}
+	var dl int64
+	if pt.DeadlineAt != nil {
+		dl = pt.DeadlineAt.Unix()
+	}
+	if dl == e.taskDeadline(t) {
+		return
+	}
+	if dl > 0 {
+		e.deadline.Store(t.ID, dl)
+	} else {
+		e.deadline.Delete(t.ID)
+	}
+	t.updateLifecycle(func(state *taskLifecycleState) { state.DeadlineAt = dl })
+}
+
 // clockCtx layers the task's TaskClock (absolute deadline) onto a run's context so
 // worker/planner can clamp their wall-clock budget and pick per-run vs task-timeout
 // wrap-up words. final marks the coordinator-driven terminal planner round.
@@ -165,6 +194,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return // already finished (goals met / failed) — nothing to time out
 		}
+		e.refreshDeadline(t)
 		dl := e.taskDeadline(t)
 		if dl <= 0 {
 			if sleepCtx(ctx, deadlinePollInterval) { // not yet stamped (task hasn't really run)

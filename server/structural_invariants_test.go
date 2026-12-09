@@ -920,3 +920,163 @@ func TestTrafficGetPreservesSpilledBlobPointer(t *testing.T) {
 		t.Fatalf("expected traffic_get in %s to call clipRaw() for both request and response, got %d", path, clipRawCalls)
 	}
 }
+
+// TestChatUploadUsesResolvedTaskID encodes Round 66 lesson (gabrielbaez#6):
+// chatUpload must pass the resolved canonical t.ID (never the raw "active" alias)
+// to beginTaskOperation / decInflight so delete barriers and inflight counters align.
+func TestChatUploadUsesResolvedTaskID(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "chatupload.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse chatupload.go: %v", err)
+	}
+	found := false
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "chatUpload" || fn.Body == nil {
+			continue
+		}
+		found = true
+		var resolvedVar string
+		hasResolve := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			assign, ok := n.(*ast.AssignStmt)
+			if ok && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 {
+				if call, ok := assign.Rhs[0].(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "ResolveTask" {
+						if id, ok := assign.Lhs[0].(*ast.Ident); ok {
+							resolvedVar = id.Name
+							hasResolve = true
+						}
+					}
+				}
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "beginTaskOperation" && sel.Sel.Name != "decInflight") {
+				return true
+			}
+			if len(call.Args) != 1 {
+				t.Errorf("chatupload.go:%d %s unexpected arg count", fset.Position(call.Pos()).Line, sel.Sel.Name)
+				return true
+			}
+			argSel, ok := call.Args[0].(*ast.SelectorExpr)
+			if !ok || argSel.Sel.Name != "ID" {
+				t.Errorf("chatupload.go:%d %s must pass <resolved>.ID, not raw query alias", fset.Position(call.Pos()).Line, sel.Sel.Name)
+				return true
+			}
+			if id, ok := argSel.X.(*ast.Ident); ok && resolvedVar != "" && id.Name != resolvedVar {
+				t.Errorf("chatupload.go:%d %s passes %s.ID instead of %s.ID", fset.Position(call.Pos()).Line, sel.Sel.Name, id.Name, resolvedVar)
+			}
+			return true
+		})
+		if !hasResolve {
+			t.Fatal("chatUpload must bind ResolveTask result to check canonical ID")
+		}
+	}
+	if !found {
+		t.Fatal("chatUpload not found in chatupload.go")
+	}
+}
+
+// TestSchedulerCallsStartTriggeredRunOnlyViaFireEvent encodes Round 66 lesson
+// (RuoJi6#250): all scheduler trigger paths must dispatch via fireEvent so
+// TouchTriggerFire updates last_fire for event triggers as well as intervals.
+func TestSchedulerCallsStartTriggeredRunOnlyViaFireEvent(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "scheduler.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse scheduler.go: %v", err)
+	}
+	foundFireEvent := false
+	hasTouch := false
+	hasDispatch := false
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		if fn.Name.Name == "fireEvent" {
+			foundFireEvent = true
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					switch sel.Sel.Name {
+					case "TouchTriggerFire":
+						hasTouch = true
+					case "StartTriggeredRun":
+						hasDispatch = true
+					}
+				}
+				return true
+			})
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "StartTriggeredRun" {
+				t.Errorf("scheduler.go:%d (%s) calls StartTriggeredRun directly; route through fireEvent so TouchTriggerFire runs", fset.Position(call.Pos()).Line, fn.Name.Name)
+			}
+			return true
+		})
+	}
+	if !foundFireEvent || !hasTouch || !hasDispatch {
+		t.Fatalf("fireEvent invariant incomplete: found=%v touch=%v dispatch=%v", foundFireEvent, hasTouch, hasDispatch)
+	}
+}
+
+// TestSelfupdateDownloadChecksContextAfterCopy encodes Round 66 Route 1 lesson
+// (PR #97 macos-15-intel TestStageCancellationCleanup race): download() must check
+// ctx.Err() after io.Copy before checking a.Size completeness so a clean EOF
+// delivered concurrently with cancellation surfaces ctx.Err().
+func TestSelfupdateDownloadChecksContextAfterCopy(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	path := filepath.Join("..", "selfupdate", "stage.go")
+	f, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "download" || fn.Body == nil {
+			continue
+		}
+		var copyLine, ctxAfterCopyLine, incompleteLine int
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "io" && sel.Sel.Name == "Copy" {
+						copyLine = fset.Position(call.Pos()).Line
+					}
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "ctx" && sel.Sel.Name == "Err" {
+						line := fset.Position(call.Pos()).Line
+						if copyLine > 0 && line > copyLine && ctxAfterCopyLine == 0 {
+							ctxAfterCopyLine = line
+						}
+					}
+				}
+			}
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && strings.Contains(lit.Value, "下载不完整") {
+				incompleteLine = fset.Position(lit.Pos()).Line
+			}
+			return true
+		})
+		if copyLine == 0 || ctxAfterCopyLine == 0 || incompleteLine == 0 || ctxAfterCopyLine >= incompleteLine {
+			t.Fatalf("selfupdate/stage.go download must check ctx.Err() after io.Copy (%d) and before incomplete check (%d), got %d", copyLine, incompleteLine, ctxAfterCopyLine)
+		}
+		return
+	}
+	t.Fatal("download not found in selfupdate/stage.go")
+}

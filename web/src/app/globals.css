@@ -263,3 +263,11 @@ html {
     animation-duration: 6s;
   }
 }
+
+/*
+ * React Flow 使用 CSS light-dark() 跟随系统配色；应用仅在深色模式挂载 .dark，
+ * 浅色模式在深色系统下若不显式声明 color-scheme: light 会导致画布变黑。
+ */
+:root:not(.dark) .react-flow {
+  color-scheme: light;
+}

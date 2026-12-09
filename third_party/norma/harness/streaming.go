@@ -43,7 +43,7 @@ type tracked struct {
 }
 
 func newStreamExec(l *loop) *streamExec {
-	ctx, cancel := context.WithCancel(l.toolCtx)
+	ctx, cancel := context.WithCancel(l.getToolCtx())
 	return &streamExec{l: l, ctx: ctx, cancel: cancel, notify: make(chan struct{}, 1)}
 }
 
@@ -186,7 +186,8 @@ func (e *streamExec) finish() (consumerStopped, aborted bool) {
 		// run's own MaxDuration deadline firing on an in-flight tool. Either way we
 		// synthesize interrupted results and report aborted; the turn loop then decides
 		// (parent-cancel → abort, budget-only → wrap-up) via ctx vs toolCtx.
-		if e.l.toolCtx.Err() != nil {
+		toolCtx := e.l.getToolCtx()
+		if toolCtx.Err() != nil {
 			return !e.drainSynthetic("tool execution interrupted; outcome unknown; do not automatically replay"), true
 		}
 		if !e.pending() {
@@ -197,7 +198,7 @@ func (e *streamExec) finish() (consumerStopped, aborted bool) {
 		}
 		select {
 		case <-e.notify:
-		case <-e.l.toolCtx.Done():
+		case <-toolCtx.Done():
 		}
 	}
 }

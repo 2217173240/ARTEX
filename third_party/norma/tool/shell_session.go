@@ -351,6 +351,22 @@ func (m *Manager) readLoop(s *ptySession) {
 	close(s.done)
 }
 
+// sessionNoteStatus 根据会话是否仍在运行及退出码判定通知状态：仍在运行或正常退出(0/未知)记为
+// TaskCompleted，非零退出码记为 TaskFailed，使监听会话和交互会话在进程崩溃时不再误报完成。
+func sessionNoteStatus(running bool, exit *int) TaskStatus {
+	if running || exit == nil || *exit == 0 {
+		return TaskCompleted
+	}
+	return TaskFailed
+}
+
+// monitorExitNote 构造监听会话结束通知，使状态随真实退出码走 sessionNoteStatus。
+func monitorExitNote(s *ptySession, tail string) (TaskStatus, string) {
+	exit := s.exit()
+	return sessionNoteStatus(false, exit),
+		fmt.Sprintf("监听会话 %s（%s）已结束(exit %s)。\n%s", s.id, short(s.command), fmtExit(exit), tail)
+}
+
 // dispatchWaiter (dispatch mode) waits for the first completion signal and enqueues a
 // task-notification with the tail, so the model is woken between turns to review it.
 func (m *Manager) dispatchWaiter(s *ptySession, quiet, grace, timeout time.Duration) {
@@ -360,10 +376,7 @@ func (m *Manager) dispatchWaiter(s *ptySession, quiet, grace, timeout time.Durat
 		from = 0
 	}
 	tail, _, _ := s.readSince(from, 0, 4096, true)
-	status := TaskCompleted
-	if !s.running() {
-		status = TaskCompleted
-	}
+	status := sessionNoteStatus(s.running(), s.exit())
 	m.enqueueSessNote(s, KindBash, status, fmt.Sprintf("交互会话 %s（%s）%s。用 shell_read(session_id=%q) 继续，或 shell_close 结束。\n%s",
 		s.id, short(s.command), by, s.id, tail))
 }
@@ -391,8 +404,8 @@ func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 				from = 0
 			}
 			tail, _, _ := s.readSince(from, 0, 4096, true)
-			m.enqueueSessNote(s, KindMonitor, TaskCompleted,
-				fmt.Sprintf("监听会话 %s（%s）已结束(exit %s)。\n%s", s.id, short(s.command), fmtExit(s.exit()), tail))
+			status, summary := monitorExitNote(s, tail)
+			m.enqueueSessNote(s, KindMonitor, status, summary)
 			return
 		case <-s.notifyCh:
 			tail := s.tailStr(8192)

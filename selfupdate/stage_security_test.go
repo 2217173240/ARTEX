@@ -244,6 +244,45 @@ func TestStageCancellationCleanup(t *testing.T) {
 	}
 }
 
+// TestDownloadCanceledCleanEOFReturnsCanceled 验证当上下文在下载中途取消且对端
+// 随后正常发送 EOF 结束响应时，download 无论声明大小是否已知都必须返回 ctx.Err()，
+// 不得误报「下载不完整」或在未知大小时误判成功。
+func TestDownloadCanceledCleanEOFReturnsCanceled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+	}{
+		{name: "known-size", size: 8192},
+		{name: "unknown-size", size: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), 4096))
+				w.(http.Flusher).Flush()
+				cancel()
+				<-r.Context().Done()
+				// 显式返回让服务器结束响应，模拟取消瞬间收到正常 EOF 的竞态窗口。
+			}))
+			defer s.Close()
+			f, err := os.CreateTemp(t.TempDir(), "cancel-eof-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			_, err = download(ctx, localTLSClient(t, s), Asset{
+				Name: "payload.zip",
+				URL:  "https://github.com/payload.zip",
+				Size: tc.size,
+			}, f, maxZIPSize, func(Phase, int, string) {})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled download with clean EOF err=%v, want context.Canceled", err)
+			}
+		})
+	}
+}
+
 func TestPrivateMetadataReplacement(t *testing.T) {
 	for _, kind := range []string{"regular", "symlink", "directory"} {
 		t.Run(kind, func(t *testing.T) {

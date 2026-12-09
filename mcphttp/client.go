@@ -134,6 +134,7 @@ type Client struct {
 	legacySSE     bool
 	messageURL    string
 	streamBody    io.ReadCloser
+	streamCtx     context.Context
 	streamCancel  context.CancelFunc
 	streamDone    chan struct{}
 	pendingMu     sync.Mutex
@@ -277,6 +278,7 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 		legacySSE:    true,
 		messageURL:   endpoint,
 		streamBody:   resp.Body,
+		streamCtx:    streamCtx,
 		streamCancel: cancel,
 		streamDone:   make(chan struct{}),
 		pending:      make(map[int]chan rpcResult),
@@ -807,6 +809,12 @@ func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte,
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST
 // only acknowledges receipt; the JSON-RPC response arrives on the SSE stream.
 func (c *Client) legacyRoundTrip(ctx context.Context, reqID int, data []byte, expectResp bool) (*rpcResponse, error) {
+	select {
+	case <-c.streamDone:
+		return nil, errors.New("mcp sse stream closed")
+	default:
+	}
+
 	var responseCh chan rpcResult
 	if expectResp {
 		responseCh = make(chan rpcResult, 1)
@@ -819,7 +827,13 @@ func (c *Client) legacyRoundTrip(ctx context.Context, reqID int, data []byte, ex
 			c.pendingMu.Unlock()
 		}()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.messageURL, bytes.NewReader(data))
+	postCtx, postCancel := context.WithCancel(ctx)
+	defer postCancel()
+	if c.streamCtx != nil {
+		stopPost := context.AfterFunc(c.streamCtx, postCancel)
+		defer stopPost()
+	}
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, c.messageURL, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -843,6 +857,11 @@ func (c *Client) legacyRoundTrip(ctx context.Context, reqID int, data []byte, ex
 	case res := <-responseCh:
 		return res.resp, res.err
 	case <-c.streamDone:
+		select {
+		case res := <-responseCh:
+			return res.resp, res.err
+		default:
+		}
 		return nil, errors.New("mcp sse stream closed")
 	case <-ctx.Done():
 		return nil, ctx.Err()

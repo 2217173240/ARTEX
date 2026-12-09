@@ -243,7 +243,15 @@ func download(ctx context.Context, c *http.Client, a Asset, f *os.File, budget i
 	h := sha256.New()
 	pw := &progressWriter{total: a.Size, prog: prog, name: a.Name, last: time.Now()}
 	if _, err := io.Copy(io.MultiWriter(f, h, pw), io.LimitReader(body, limit+1)); err != nil {
+		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+			return "", fmt.Errorf("下载中断: %w", errors.Join(cerr, err))
+		}
 		return "", fmt.Errorf("下载中断: %w", err)
+	}
+	// 上下文已取消时若服务端恰好发送正常 EOF（如观察到客户端断连后结束 chunked 响应），
+	// 须优先返回取消错误，避免误报「下载不完整」或对未知大小资产误判成功。
+	if cerr := ctx.Err(); cerr != nil {
+		return "", fmt.Errorf("下载中断: %w", cerr)
 	}
 	if pw.written > limit {
 		return "", fmt.Errorf("发布包下载超过上限 %d 字节（已读取 %d 字节）", limit, pw.written)
