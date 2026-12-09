@@ -20,6 +20,8 @@ Inspect live ARTEX behavior before adapting any upstream/fork patch:
 
 ## Verification
 
+PostgreSQL tests use `internal/testpg`. Set `ARTEX_PG_DSN` for a dedicated test database or `ARTEX_TEST_PG_ADMIN_DSN` to create isolated databases. CI and local integration runs set `ARTEX_TEST_PG_REQUIRED=1` so missing or unreachable fixtures fail the test.
+
 ```bash
 ARTEX_TEST_PG_ADMIN_DSN="postgres://artex_ci:fixture_only@127.0.0.1:55432/postgres?sslmode=disable" make test-go
 make test-race-soak

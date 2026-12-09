@@ -17,7 +17,7 @@ Apply Chrome `modern-web-guidance` checks **non-destructively**:
 2. **Go ↔ TS DTO contract**: Core interfaces in `web/src/lib/types.ts` stay synchronized with `server/dto.go` via `web/scripts/check-dto-contract.mjs` (no drifted fields such as `last_activity` vs `last_activity_unix`).
 3. **Single network/stream/polling boundaries**: Route all HTTP calls through `web/src/lib/api.ts`, SSE subscriptions through the shared EventSource helper, and periodic polling through `startVisibilityPoll`.
 4. **Strict i18n & static export budgets**: `web/scripts/i18n-audit.mjs` fails non-zero on missing keys, untranslated JSX text, hardcoded CJK attributes/templates, hardcoded `.toLocale*("zh-CN")`, or CJK strings in `en.json`. Non-mock static builds (`npm run build:static && node scripts/audit-static-export.mjs --require-no-mock`) enforce zero mock leakage and static size budgets.
-5. **Behavior-driven tests**: Test exported logic under `web/src/lib/` and rendered DOM/layout invariants instead of source-regex matching or `vm.runInNewContext` AST slicing.
+5. **Behavior-driven tests**: Import the exported logic directly. Exercise component behavior with React and JSDOM. The gate rejects `node:vm` in library test modules.
 
 ## Verification
 

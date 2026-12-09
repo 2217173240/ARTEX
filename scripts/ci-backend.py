@@ -66,8 +66,11 @@ def main():
         subprocess.run(["docker", "exec", container, "psql", "-U", "artex_ci", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE %s" % database], check=True)
         dsn = base.format(database)
         env = os.environ.copy()
-        for key in ("ARTEX_PG_DSN", "ARTEX_INTERCEPT_TEST_DSN", "ARTEX_AUTH_TEST_DSN", "ARTEX_RATE_TEST_PG_DSN", "ARTEX_LEDGER_TEST_DSN", "ARTEX_COMPANY_TEST_DSN"):
-            env[key] = dsn
+        env.update(
+            ARTEX_PG_DSN=dsn,
+            ARTEX_TEST_PG_ADMIN_DSN=os.environ["ARTEX_TEST_PG_ADMIN_DSN"],
+            ARTEX_TEST_PG_REQUIRED="1",
+        )
         started = time.monotonic()
         print(f"Testing {package}", flush=True)
         subprocess.run(["go", "test", "-race", "-count=1", "-skip", "^TestLiveContextReview$", package], check=True, env=env)

@@ -13,16 +13,9 @@ usage() {
   cat <<'EOF'
 Usage: scripts/test-pg-local.sh [--dsn <postgres-dsn>] [go test args...]
 
-Exports ARTEX_CONFIG=/dev/null and all 9 CI PostgreSQL DSN environment variables:
+Exports ARTEX_CONFIG=/dev/null, ARTEX_TEST_PG_REQUIRED=1 and both CI PostgreSQL DSNs:
   ARTEX_PG_DSN
-  ARTEX_INTERCEPT_TEST_DSN
-  ARTEX_AUTH_TEST_DSN
-  ARTEX_RATE_TEST_PG_DSN
-  ARTEX_LEDGER_TEST_DSN
-  ARTEX_COMPANY_TEST_DSN
-  ARTEX_CALENDAR_TEST_ADMIN_DSN
-  ARTEX_NOTES_TEST_ADMIN_DSN
-  ARTEX_SSE_TEST_ADMIN_DSN
+  ARTEX_TEST_PG_ADMIN_DSN
 
 and runs:
   go test -race -count=1 -skip '^TestLiveContextReview$' [go test args...] (default: ./...)
@@ -101,7 +94,7 @@ cleanup() {
 
 if [ -n "$explicit_dsn" ]; then
   target_dsn="$explicit_dsn"
-  admin_dsn="${ARTEX_CALENDAR_TEST_ADMIN_DSN:-$target_dsn}"
+  admin_dsn="${ARTEX_TEST_PG_ADMIN_DSN:-$target_dsn}"
 elif [ -n "${ARTEX_TEST_PG_ADMIN_DSN:-}" ]; then
   command -v psql >/dev/null 2>&1 || {
     echo "error: psql is required when ARTEX_TEST_PG_ADMIN_DSN is set (or pass ARTEX_PG_DSN / --dsn for an existing database)" >&2
@@ -113,13 +106,28 @@ elif [ -n "${ARTEX_TEST_PG_ADMIN_DSN:-}" ]; then
   }
   admin_dsn="$ARTEX_TEST_PG_ADMIN_DSN"
   created_db="artex_local_test_$(date +%Y%m%d_%H%M%S)_$$"
-  target_dsn="$(python3 -c 'import sys, urllib.parse as u; p = u.urlsplit(sys.argv[1]); print(u.urlunsplit((p.scheme, p.netloc, "/" + sys.argv[2], p.query, p.fragment)))' "$admin_dsn" "$created_db")"
+  case "$admin_dsn" in
+    postgres://*|postgresql://*)
+      target_dsn="$(python3 -c '
+import sys
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+admin = urlsplit(sys.argv[1])
+query = urlencode([(k, v) for k, v in parse_qsl(admin.query, keep_blank_values=True) if k != "dbname"])
+path = urlunsplit(("", "", "/" + sys.argv[2], query, admin.fragment))
+print(f"{admin.scheme}://{admin.netloc}{path}")
+' "$admin_dsn" "$created_db")"
+      ;;
+    *)
+      target_dsn="$admin_dsn dbname=$created_db"
+      ;;
+  esac
   trap cleanup EXIT INT TERM
   echo "[test-pg-local] Creating isolated PostgreSQL database: $created_db" >&2
   psql "$admin_dsn" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$created_db\";" >/dev/null
 elif [ -n "${ARTEX_PG_DSN:-}" ]; then
   target_dsn="$ARTEX_PG_DSN"
-  admin_dsn="${ARTEX_CALENDAR_TEST_ADMIN_DSN:-$target_dsn}"
+  admin_dsn="$target_dsn"
 else
   echo "error: no PostgreSQL test DSN configured; refusing to silently skip PG integration tests." >&2
   echo "Set ARTEX_TEST_PG_ADMIN_DSN (recommended, creates & drops a clean database), ARTEX_PG_DSN, or pass --dsn <postgres-dsn>." >&2
@@ -130,13 +138,7 @@ fi
 
 export ARTEX_CONFIG=/dev/null
 export ARTEX_PG_DSN="$target_dsn"
-export ARTEX_INTERCEPT_TEST_DSN="$target_dsn"
-export ARTEX_AUTH_TEST_DSN="$target_dsn"
-export ARTEX_RATE_TEST_PG_DSN="$target_dsn"
-export ARTEX_LEDGER_TEST_DSN="$target_dsn"
-export ARTEX_COMPANY_TEST_DSN="$target_dsn"
-export ARTEX_CALENDAR_TEST_ADMIN_DSN="$admin_dsn"
-export ARTEX_NOTES_TEST_ADMIN_DSN="$admin_dsn"
-export ARTEX_SSE_TEST_ADMIN_DSN="$admin_dsn"
+export ARTEX_TEST_PG_ADMIN_DSN="$admin_dsn"
+export ARTEX_TEST_PG_REQUIRED=1
 
 go test -race -count=1 -p 1 -skip '^TestLiveContextReview$' "${go_args[@]}"

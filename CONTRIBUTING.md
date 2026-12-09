@@ -20,7 +20,7 @@ cd ..
 
 ## 本地验证
 
-后端测试会建表、迁移和修改数据。统一使用 `scripts/test-pg-local.sh`（或 `make test-go`）注入全部 **9 个 CI PostgreSQL DSN 环境变量**（`ARTEX_PG_DSN`、`ARTEX_INTERCEPT_TEST_DSN`、`ARTEX_AUTH_TEST_DSN`、`ARTEX_RATE_TEST_PG_DSN`、`ARTEX_LEDGER_TEST_DSN`、`ARTEX_COMPANY_TEST_DSN`、`ARTEX_CALENDAR_TEST_ADMIN_DSN`、`ARTEX_NOTES_TEST_ADMIN_DSN`、`ARTEX_SSE_TEST_ADMIN_DSN`）以及 `ARTEX_CONFIG=/dev/null` 与 `-p 1`。容器和凭据仅用于本地 fixture，不要指向已有用户数据库。`make test-go` 拒绝在缺少 PostgreSQL DSN 时静默跳过；仅需运行无数据库单测时请显式执行 `make test-go-unit`。
+后端测试会建表、迁移和修改数据。请使用专用测试数据库。`make test-go` 调用 `scripts/test-pg-local.sh`，设置 `ARTEX_PG_DSN`、`ARTEX_TEST_PG_ADMIN_DSN`、`ARTEX_TEST_PG_REQUIRED=1` 和 `ARTEX_CONFIG=/dev/null`，并通过 `-p 1` 逐包测试。PostgreSQL 不可用时测试失败。无数据库环境可运行 `make test-go-unit`。
 
 ```bash
 set -euo pipefail
