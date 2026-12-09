@@ -1,86 +1,17 @@
-import { clsx } from "clsx";
-import { twMerge } from "tailwind-merge";
-import ts from "typescript";
+import { createElement } from "react";
 
-const translateUI = (text, params = {}) => text.replace(/\{(\w+)\}/g, (match, key) => String(params[key] ?? match));
-
+import { byText, choose, click, key } from "../../test/interaction.mjs";
+import { mount } from "../../test/render.mjs";
+import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
 
-// Render the production JSX and its actual table/button/select wrappers. Only
-// external primitives and unrelated UI are replaced, so these checks exercise
-// the resulting element tree and callbacks rather than matching source text.
-const require = createRequire(import.meta.url);
-const jsx = (type, props) => ({ type, props });
-const components = new Proxy({ __esModule: true }, { get: (target, key) => target[key] ?? key });
-const icons = new Proxy(
-  { __esModule: true },
-  { get: (target, key) => target[key] ?? ((props) => jsx("svg", { "data-icon-name": key, ...props })) },
+const { FindingsTable, findingRowKey } = loadWebModule(
+  "../app/(main)/function/findings/_components/findings-table.tsx",
+  import.meta.url,
 );
-let nextTableId = 0;
-
-function loadSource(path, modules) {
-  const source = readFileSync(new URL(path, import.meta.url), "utf8");
-  const compiled = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-  }).outputText;
-  const module = { exports: {} };
-  runInNewContext(compiled, {
-    module,
-    exports: module.exports,
-    require: (name) => modules[name] ?? components,
-  });
-  return module.exports;
-}
-
-function elements(node) {
-  if (Array.isArray(node)) return node.flatMap(elements);
-  if (!node || typeof node !== "object") return [];
-  return [node, ...elements(node.props?.children)];
-}
-
-function renderElement(node) {
-  if (Array.isArray(node)) return node.map(renderElement);
-  if (!node || typeof node !== "object") return node;
-  if (typeof node.type === "function") return renderElement(node.type(node.props));
-  return { ...node, props: { ...node.props, children: renderElement(node.props?.children) } };
-}
-
-function classNames(node) {
-  return new Set(node.props.className?.split(" ") ?? []);
-}
-
-function pathTo(node, predicate, parents = []) {
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const path = pathTo(child, predicate, parents);
-      if (path) return path;
-    }
-    return undefined;
-  }
-  if (!node || typeof node !== "object") return undefined;
-  const path = [...parents, node];
-  if (predicate(node)) return path;
-  return pathTo(node.props?.children, predicate, path);
-}
-
-function click(tree, predicate) {
-  const path = pathTo(tree, predicate);
-  assert.ok(path, "missing click target");
-  let stopped = false;
-  const event = {
-    stopPropagation: () => {
-      stopped = true;
-    },
-  };
-  for (const node of path.toReversed()) {
-    node.props.onClick?.(event);
-    if (stopped) break;
-  }
-}
+const { api } = loadWebModule("./api.ts", import.meta.url);
+const { statusMeta } = loadWebModule("./status.ts", import.meta.url);
 
 const finding = (overrides = {}) => ({
   id: "node-1",
@@ -97,60 +28,11 @@ const finding = (overrides = {}) => ({
   ...overrides,
 });
 
-function tableHarness(items = [finding()]) {
-  const ids = [];
-  const state = [];
-  let nextHook = 0;
-  let tree;
-  const toggles = [];
-  const selections = [];
-  const statuses = [];
-  const React = {
-    __esModule: true,
-    Fragment: "Fragment",
-    useState(initial) {
-      const i = nextHook++;
-      state[i] ??= { value: initial };
-      return [
-        state[i].value,
-        (value) => {
-          state[i].value = typeof value === "function" ? value(state[i].value) : value;
-        },
-      ];
-    },
-    useId() {
-      const index = nextHook++;
-      ids[index] ??= `_table_${++nextTableId}_`;
-      return ids[index];
-    },
-  };
-  const modules = {
-    "@/lib/i18n": {
-      useI18n: () => ({
-        t: translateUI,
-      }),
-      getActiveLocale: () => "zh-CN",
-      tActive: translateUI,
-    },
-    react: React,
-    "react/jsx-runtime": { jsx, jsxs: jsx },
-    "@/lib/utils": { cn: (...inputs) => twMerge(clsx(inputs)) },
-    "@/lib/status": { statusMeta: () => ({ label: "status" }) },
-    "next/link": { __esModule: true, default: (props) => jsx("a", props) },
-    "lucide-react": icons,
-    "class-variance-authority": require("class-variance-authority"),
-    "radix-ui": {
-      Slot: { Root: "Slot" },
-      Select: new Proxy({}, { get: (_target, key) => `Select${key}` }),
-    },
-  };
-  modules["@/components/ui/table"] = loadSource("../components/ui/table.tsx", modules);
-  modules["@/components/ui/button"] = loadSource("../components/ui/button.tsx", modules);
-  modules["@/components/ui/select"] = loadSource("../components/ui/select.tsx", modules);
-  const { FindingsTable, findingRowKey } = loadSource(
-    "../app/(main)/function/findings/_components/findings-table.tsx",
-    modules,
-  );
+function tableHarness(t, items = [finding()]) {
+  const { container, render } = mount(t);
+  const toggles = [],
+    selections = [],
+    statuses = [];
   const props = {
     items,
     selectedIds: new Set(),
@@ -170,260 +52,204 @@ function tableHarness(items = [finding()]) {
     onDelete: () => undefined,
   };
   return {
+    container,
     toggles,
     selections,
     statuses,
-    findingRowKey,
-    render(overrides = {}) {
-      nextHook = 0;
-      tree = renderElement(FindingsTable({ ...props, ...overrides }));
-      return tree;
-    },
-    find(predicate) {
-      const node = elements(tree).find(predicate);
-      assert.ok(node, "missing element");
-      return node;
-    },
+    render: (overrides = {}) => render(createElement(FindingsTable, { ...props, ...overrides })),
+    find: (selector) => container.querySelector(selector),
+    all: (selector) => [...container.querySelectorAll(selector)],
   };
 }
 
-const isExpand = (node) => node.type === "button" && node.props["aria-controls"];
-
-test("empty results explain the state without an unusable wide table", () => {
-  const tree = tableHarness([]).render();
-  assert.equal(tree.props.role, "status");
-  const text = (node) =>
-    Array.isArray(node)
-      ? node.map(text).join("")
-      : node && typeof node === "object"
-        ? text(node.props?.children)
-        : typeof node === "string"
-          ? node
-          : "";
-  assert.match(text(tree), /当前条件下暂无发现/);
-  assert.match(text(tree), /调整关键词/);
-  assert.equal(
-    elements(tree).some((node) => node.type === "table"),
-    false,
-  );
+const disclosure = 'button[aria-label*="漏洞详情"]';
+test("empty results explain the state without an unusable wide table", async (t) => {
+  const h = tableHarness(t, []);
+  await h.render();
+  assert.match(h.find('[role="status"]').textContent, /当前条件下暂无发现/);
+  assert.match(h.container.textContent, /调整关键词/);
+  assert.equal(h.find("table"), null);
 });
 
-test("native rows contain a named disclosure button with a stable, existing details target", () => {
-  const table = tableHarness();
-  let tree = table.render();
-  const rows = elements(tree).filter((node) => node.type === "tr");
-  for (const row of rows) {
-    assert.equal(row.props.role, undefined);
-    assert.equal(row.props.tabIndex, undefined);
-    assert.equal(row.props.onKeyDown, undefined);
-    assert.equal(row.props["aria-expanded"], undefined);
-  }
-  const button = table.find(isExpand);
-  assert.equal(button.props.type, "button");
-  assert.equal(button.props["aria-expanded"], false);
-  assert.equal(button.props["aria-label"], `展开漏洞详情：${finding().name}`);
-  const targetId = button.props["aria-controls"];
-  const collapsed = table.find((node) => node.props.id === targetId);
-  assert.equal(collapsed.type, "tr");
-  assert.equal(collapsed.props.hidden, true);
-  assert.equal(
-    elements(collapsed).some((node) => node.type === "pre"),
-    false,
-  );
-
-  tree = table.render({ expandedKey: table.findingRowKey(finding()) });
-  const expanded = table.find((node) => node.props.id === targetId);
-  assert.equal(expanded.props.hidden, false);
-  assert.equal(table.find(isExpand).props["aria-expanded"], true);
-  assert.equal(table.find(isExpand).props["aria-label"], `收起漏洞详情：${finding().name}`);
-  assert.equal(elements(expanded).find((node) => node.type === "td").props.colSpan, 9);
-  assert.ok(elements(expanded).some((node) => node.type === "pre"));
-  const findingIcons = new Set([
-    "ChevronRightIcon",
-    "ArrowUpRightIcon",
-    "RotateCcwIcon",
-    "FlaskConicalIcon",
-    "Trash2Icon",
-    "ShieldAlertIcon",
-    "FileTextIcon",
-  ]);
-  assert.ok(
-    elements(tree)
-      .filter((node) => findingIcons.has(node.props["data-icon-name"]))
-      .every((node) => node.props["aria-hidden"] === "true"),
-  );
+test("native rows contain a named disclosure button with a stable, existing details target", async (t) => {
+  const h = tableHarness(t);
+  await h.render();
+  for (const row of h.all("tr"))
+    for (const attribute of ["role", "tabindex", "aria-expanded"]) assert.ok(!row.hasAttribute(attribute));
+  const button = h.find(disclosure);
+  await key(button.closest("tr"), "Enter");
+  assert.deepEqual(h.toggles, []);
+  assert.equal(button.type, "button");
+  assert.equal(button.getAttribute("aria-label"), `展开漏洞详情：${finding().name}`);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  const id = button.getAttribute("aria-controls");
+  const details = document.getElementById(id);
+  assert.equal(details.localName, "tr");
+  assert.ok(details.hidden && !details.querySelector("pre"));
+  await h.render({ expandedKey: findingRowKey(finding()) });
+  assert.equal(details.hidden, false);
+  assert.equal(button.getAttribute("aria-controls"), id);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assert.equal(button.getAttribute("aria-label"), `收起漏洞详情：${finding().name}`);
+  assert.equal(details.querySelector("td").colSpan, 9);
+  assert.equal(details.querySelector("pre").textContent, "request evidence");
+  for (const icon of h.all(
+    "svg.lucide-chevron-right,svg.lucide-arrow-up-right,svg.lucide-rotate-ccw,svg.lucide-flask-conical,svg.lucide-trash-2,svg.lucide-shield-alert,svg.lucide-file-text",
+  ))
+    assert.equal(icon.getAttribute("aria-hidden"), "true");
 });
 
-test("details ids are unique between table instances and task-local legacy findings", () => {
+test("details ids are unique between table instances and task-local legacy findings", async (t) => {
   const items = [finding({ finding_id: undefined }), finding({ finding_id: undefined, task_id: "task-2" })];
-  const left = tableHarness(items);
-  const right = tableHarness(items);
-  const ids = [...elements(left.render()), ...elements(right.render())]
-    .filter(isExpand)
-    .map((node) => node.props["aria-controls"]);
+  const ids = [];
+  for (let i = 0; i < 2; i++) {
+    const h = tableHarness(t, items);
+    await h.render();
+    ids.push(...h.all(disclosure).map((node) => node.getAttribute("aria-controls")));
+  }
   assert.equal(ids.length, 4);
   assert.equal(new Set(ids).size, 4);
 });
 
-test("disclosure, selection, links, and status updates retain independent actions", () => {
-  const item = finding();
-  const table = tableHarness([item]);
-  const tree = table.render();
-  click(tree, isExpand);
-  assert.deepEqual(table.toggles, [item]);
-  click(tree, (node) => node.type === "a" && node.props.href.startsWith("/function/findings/detail"));
-  click(tree, (node) => node.type === "Checkbox" && node.props["aria-label"] === `选择漏洞：${item.name}`);
-  click(tree, (node) => node.props["data-slot"] === "select-trigger");
-  assert.equal(table.toggles.length, 1);
+test("disclosure, selection, links, and status updates retain independent actions", async (t) => {
+  const item = finding(),
+    h = tableHarness(t, [item]);
+  await h.render();
+  await click(h.find(disclosure));
+  const link = h.find('a[href*="/findings/detail"]');
+  link.addEventListener("click", (event) => event.preventDefault(), { once: true });
+  await click(link);
+  await click(h.find('[aria-label^="选择漏洞"]'));
+  const trigger = h.find('[aria-label^="更新漏洞状态"]');
+  assert.equal(trigger.getAttribute("aria-label"), `更新漏洞状态：${item.name}`);
+  assert.ok(trigger.classList.contains("focus-visible:ring-3") && !trigger.classList.contains("focus-visible:ring-0"));
+  await choose(trigger, statusMeta("finding", "confirmed").label);
+  assert.deepEqual(h.statuses, [[item, "confirmed"]]);
+  assert.deepEqual(h.selections, [[item.finding_id, true]]);
+  assert.deepEqual(h.toggles, [item]);
+  await click(link.closest("tr"));
+  assert.deepEqual(h.toggles, [item, item]);
+});
 
-  const checkbox = table.find(
-    (node) => node.type === "Checkbox" && node.props["aria-label"] === `选择漏洞：${item.name}`,
+test("the named keyboard scroll region preserves table semantics and readable title layout", async (t) => {
+  const h = tableHarness(t);
+  await h.render();
+  const region = h.find('[role="region"]');
+  region.focus();
+  assert.equal(document.activeElement, region);
+  assert.equal(region.tabIndex, 0);
+  assert.equal(region.getAttribute("aria-label"), "漏洞发现列表，可横向滚动");
+  assert.ok(region.classList.contains("overflow-x-auto") && region.classList.contains("focus-visible:ring-2"));
+  assert.equal(h.all(".overflow-x-auto").length, 1);
+  const table = h.find("table");
+  assert.ok(
+    !table.hasAttribute("role") && !table.hasAttribute("containerProps") && table.classList.contains("min-w-[68rem]"),
   );
-  checkbox.props.onCheckedChange(true);
-  assert.deepEqual(table.selections, [[item.finding_id, true]]);
-  const status = table.find((node) => node.type === "SelectRoot" && node.props.value === "pending");
-  status.props.onValueChange("confirmed");
-  assert.deepEqual(table.statuses, [[item, "confirmed"]]);
-  const trigger = table.find((node) => node.props["data-slot"] === "select-trigger");
-  assert.equal(trigger.props["aria-label"], `更新漏洞状态：${item.name}`);
-  assert.ok(classNames(trigger).has("focus-visible:ring-3"));
-  assert.equal(classNames(trigger).has("focus-visible:ring-0"), false);
-  const row = table.find((node) => node.type === "tr" && node.props.onClick);
-  row.props.onClick();
-  assert.equal(table.toggles.length, 2);
-});
-
-test("the named keyboard scroll region preserves table semantics and readable title layout", () => {
-  const table = tableHarness();
-  const tree = table.render();
-  const scroll = table.find((node) => node.props["data-slot"] === "table-container");
-  assert.equal(scroll.type, "div");
-  assert.equal(scroll.props.role, "region");
-  assert.equal(scroll.props.tabIndex, 0);
-  assert.equal(scroll.props["aria-label"], "漏洞发现列表，可横向滚动");
-  assert.ok(classNames(scroll).has("overflow-x-auto"));
-  assert.ok(classNames(scroll).has("focus-visible:ring-2"));
-  assert.equal(elements(tree).filter((node) => classNames(node).has("overflow-x-auto")).length, 1);
-  const nativeTable = table.find((node) => node.type === "table");
-  assert.equal(nativeTable.props.role, undefined);
-  assert.equal(nativeTable.props.containerProps, undefined);
-  assert.ok(classNames(nativeTable).has("min-w-[68rem]"));
-  const titleHeader = table.find((node) => node.type === "th" && node.props.children === "漏洞名称");
-  assert.ok(classNames(titleHeader).has("w-64"));
-  const titlePath = pathTo(tree, (node) => node.type === "a" && node.props.children === finding().name);
-  const title = titlePath.at(-1);
-  const cell = titlePath.findLast((node) => node.type === "td");
-  assert.ok(classNames(title).has("line-clamp-2"));
-  assert.ok(classNames(title).has("break-words"));
-  assert.equal(classNames(title).has("truncate"), false);
-  assert.ok(classNames(cell).has("whitespace-normal"));
-  assert.equal(classNames(cell).has("whitespace-nowrap"), false);
-  const chevron = table.find((node) => node.props["data-icon-name"] === "ChevronRightIcon");
-  assert.ok(classNames(chevron).has("motion-reduce:transition-none"));
-});
-
-test("folders use current table columns and expanded members keep controls without duplicate headers", () => {
-  const table = tableHarness([]);
-  const row = {
-    case: {
-      id: "42",
-      title: "Merged finding",
-      task_id: "1",
-      count: 2,
-      critical: 0,
-      high: 2,
-      medium: 0,
-      low: 0,
-      version: 1,
-      report_version: 1,
-    },
-    matched_ids: [7],
-    task_name: "Name",
-    task_description: "Original task label",
-    assets: [{ id: "8", label: "service.example", type: "host" }],
-    asset_count: 5,
-    last_found_at: "2026-10-09T00:00:00Z",
-  };
-  let tree = table.render({ caseRows: [row] });
-  assert.equal(elements(tree).filter((node) => node.type === "th").length, 9);
-  assert.ok(elements(tree).some((node) => node.type === "span" && node.props.children === "Original task label"));
-  assert.ok(elements(tree).some((node) => node.type === "code" && node.props.children === "service.example"));
-  table
-    .find((node) => node.type === "button" && node.props["aria-controls"] === "finding-table-members-42")
-    .props.onClick();
-  tree = table.render({ caseRows: [row] });
-  const members = table.find((node) => node.type === "FindingCaseMembers");
-  const records = members.props.renderRecords([
-    finding({ finding_id: "7" }),
-    finding({ id: "other", finding_id: "9" }),
-  ]);
-  assert.equal(records.props.hideHeader, true);
-  assert.deepEqual(records.props.matchedIds, [7]);
-  assert.equal(typeof records.props.onRetest, "function");
-  assert.equal(typeof records.props.onSave, "function");
-  assert.equal(typeof records.props.onStatusChange, "function");
-});
-
-test("member selection excludes nonmatches and read-only members retain viewing without mutation controls", () => {
-  const table = tableHarness([finding({ finding_id: "7" }), finding({ id: "other", finding_id: "9" })]);
-  let tree = table.render({ matchedIds: [7], hideHeader: true });
-  assert.equal(elements(tree).filter((node) => node.type === "Checkbox").length, 1);
-  assert.equal(elements(tree).filter((node) => node.type === "th").length, 0);
-  tree = table.render({ readOnly: true });
-  assert.equal(
-    elements(tree).filter((node) => node.type === "Checkbox" && node.props["aria-label"] === "选择该漏洞").length,
-    0,
+  assert.ok(byText(table, "th", "漏洞名称").classList.contains("w-64"));
+  const title = byText(table, "a", finding().name);
+  assert.ok(
+    title.classList.contains("line-clamp-2") &&
+      title.classList.contains("break-words") &&
+      !title.classList.contains("truncate"),
   );
-  assert.equal(elements(tree).filter((node) => node.type === "SelectTrigger").length, 0);
-  assert.equal(
-    elements(tree).filter((node) => node.type === "button" && ["复测", "深入", "保存"].includes(node.props.children))
-      .length,
-    0,
+  assert.ok(
+    title.closest("td").classList.contains("whitespace-normal") &&
+      !title.closest("td").classList.contains("whitespace-nowrap"),
   );
+  assert.ok(h.find(disclosure).querySelector("svg").classList.contains("motion-reduce:transition-none"));
 });
 
-test("a standalone case page has one header and mixed folders preserve row order and selection", () => {
-  const table = tableHarness([]);
+const folder = {
+  case: {
+    id: "42",
+    title: "Merged finding",
+    task_id: "1",
+    count: 2,
+    high: 2,
+    critical: 0,
+    medium: 0,
+    low: 0,
+    version: 1,
+    report_version: 1,
+  },
+  matched_ids: [7, 8],
+  task_description: "Original task label",
+  assets: [{ id: "8", label: "service.example", type: "host" }],
+  asset_count: 5,
+};
+const members = [finding({ finding_id: "7" }), finding({ id: "other", finding_id: "9" })];
+
+test("folders use current table columns and expanded members keep controls without duplicate headers", async (t) => {
+  t.mock.method(api, "findingCaseMembers", async () => ({ items: members, total: 2 }));
+  const h = tableHarness(t, []);
+  const retest = t.mock.fn(),
+    save = t.mock.fn();
+  await h.render({
+    caseRows: [folder],
+    expandedKey: findingRowKey(members[0]),
+    edit: members[0],
+    onRetest: retest,
+    onSave: save,
+  });
+  assert.equal(h.all("th").length, 9);
+  assert.ok(byText(h.container, "span", "Original task label"));
+  assert.ok(byText(h.container, "code", "service.example"));
+  await click(h.find('[aria-controls="finding-table-members-42"]'));
+  const nested = h.find("#finding-table-members-42");
+  assert.equal(nested.querySelectorAll("th").length, 0);
+  assert.equal(nested.querySelectorAll('[aria-label^="选择漏洞"]').length, 1);
+  assert.equal(nested.querySelectorAll('[aria-label^="更新漏洞状态"]').length, 2);
+  await click(byText(nested, "button", "复测"));
+  await click(byText(nested, "button", "保存"));
+  await choose(nested.querySelector('[aria-label^="更新漏洞状态"]'), statusMeta("finding", "confirmed").label);
+  assert.deepEqual(
+    retest.mock.calls.map((call) => call.arguments),
+    [[members[0]]],
+  );
+  assert.deepEqual(
+    save.mock.calls.map((call) => call.arguments),
+    [[members[0]]],
+  );
+  assert.deepEqual(h.statuses, [[members[0], "confirmed"]]);
+});
+
+test("member selection excludes nonmatches and read-only members retain viewing without mutation controls", async (t) => {
+  const h = tableHarness(t, members);
+  await h.render({ matchedIds: [7], hideHeader: true });
+  assert.equal(h.all('[role="checkbox"]').length, 1);
+  assert.equal(h.all("th").length, 0);
+  await h.render({ readOnly: true });
+  assert.ok(h.find(disclosure));
+  assert.equal(h.all('[aria-label^="选择漏洞"],[role="combobox"]').length, 0);
+  assert.ok(!h.all("button").some((node) => ["复测", "深入", "保存"].includes(node.textContent)));
+});
+
+test("a standalone case page has one header and mixed folders preserve row order and selection", async (t) => {
+  const h = tableHarness(t, []);
   const singles = Array.from({ length: 17 }, (_, i) => ({
     finding: finding({ id: String(i), finding_id: String(i), name: `Report ${i}` }),
     matched_ids: [],
   }));
-  let tree = table.render({ caseRows: singles });
-  assert.equal(elements(tree).filter((node) => node.type === "table").length, 1);
-  assert.equal(elements(tree).filter((node) => node.type === "thead").length, 1);
-  assert.equal(elements(tree).filter((node) => node.type === "th").length, 9);
-  const folder = {
-    case: {
-      id: "42",
-      title: "Merged",
-      count: 2,
-      task_id: "1",
-      version: 1,
-      report_version: 1,
-      critical: 0,
-      high: 2,
-      medium: 0,
-      low: 0,
-    },
-    matched_ids: [7, 8],
-  };
+  await h.render({ caseRows: singles });
+  assert.equal(h.all("table").length, 1);
+  assert.equal(h.all("thead").length, 1);
+  assert.equal(h.all("th").length, 9);
   let selected;
-  tree = table.render({
+  await h.render({
     caseRows: [singles[0], folder, singles[1]],
     onToggleSelectedPage: (ids) => {
       selected = ids;
     },
   });
-  const links = elements(tree).filter(
-    (node) => node.type === "a" && /function\/findings\/(detail|case)/.test(node.props.href ?? ""),
-  );
   assert.deepEqual(
-    links.slice(0, 3).map((node) => node.props.href),
+    h
+      .all('a[href*="/findings/"]')
+      .slice(0, 3)
+      .map((a) => a.getAttribute("href")),
     ["/function/findings/detail?id=0", "/function/findings/case?id=42", "/function/findings/case?id=42"],
   );
-  const header = table.find((node) => node.type === "Checkbox" && node.props["aria-label"] === "选择当前页全部");
-  header.props.onCheckedChange(true);
-  assert.deepEqual(Array.from(selected), ["0", "7", "8", "1"]);
-  assert.equal(elements(tree).filter((node) => node.type === "thead").length, 1);
-  assert.equal(elements(tree).filter((node) => node.type === "SelectTrigger").length, 2);
+  await click(h.find('[aria-label="选择当前页全部"]'));
+  assert.deepEqual([...selected], ["0", "7", "8", "1"]);
+  assert.equal(h.all("thead").length, 1);
+  assert.equal(h.all('[role="combobox"]').length, 2);
 });

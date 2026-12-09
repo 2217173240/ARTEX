@@ -1,3 +1,4 @@
+import { replaceProperty } from "../../test/property.mjs";
 import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -31,9 +32,8 @@ class MockEventSource {
 test("openEventStream attaches credentials, routes lifecycle and named events, and closes idempotently", (t) => {
   const previous = process.env.NEXT_PUBLIC_SSE_BASE;
   process.env.NEXT_PUBLIC_SSE_BASE = "https://example.test";
-  globalThis.EventSource = MockEventSource;
+  replaceProperty(t, globalThis, "EventSource", MockEventSource);
   t.after(() => {
-    delete globalThis.EventSource;
     if (previous === undefined) delete process.env.NEXT_PUBLIC_SSE_BASE;
     else process.env.NEXT_PUBLIC_SSE_BASE = previous;
   });

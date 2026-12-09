@@ -639,7 +639,7 @@ export default function FindingsPage() {
       )
         continue;
       const lastPage = Math.max(1, Math.ceil(state.total / state.pageSize));
-      if (state.page > lastPage) void loadGroup(key, lastPage, state.pageSize);
+      if (state.page > lastPage) void loadGroup(key, lastPage, state.pageSize, false);
     }
   }, [filterFingerprint, groupFindings, loadGroup]);
 
@@ -1650,7 +1650,7 @@ export default function FindingsPage() {
                               page={state.page}
                               pageSize={state.pageSize}
                               total={state.total}
-                              onPageChange={(nextPage) => void loadGroup(key, nextPage, state.pageSize)}
+                              onPageChange={(nextPage) => void loadGroup(key, nextPage, state.pageSize, false)}
                               onPageSizeChange={(nextSize) => void loadGroup(key, 1, nextSize)}
                             />
                           </>

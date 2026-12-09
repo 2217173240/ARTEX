@@ -7,6 +7,7 @@ const dom = new JSDOM("<!doctype html><html lang='zh-CN'><body></body></html>", 
   url: "http://localhost/",
   pretendToBeVisual: true,
 });
+export const { cookieJar } = dom;
 const { window } = dom;
 for (const name of [
   "window",
@@ -26,6 +27,9 @@ for (const name of [
 ]) {
   Object.defineProperty(globalThis, name, { configurable: true, value: window[name] });
 }
+window.matchMedia = (media) => Object.assign(new window.EventTarget(), { media, matches: false });
+// JSDOM has no layout engine. Radix calls this when keyboard focus moves between options.
+window.HTMLElement.prototype.scrollIntoView = () => undefined;
 globalThis.ResizeObserver = (await import("resize-observer-polyfill")).default;
 globalThis.requestAnimationFrame = window.requestAnimationFrame.bind(window);
 globalThis.cancelAnimationFrame = window.cancelAnimationFrame.bind(window);
