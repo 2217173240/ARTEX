@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"log"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -245,19 +243,12 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 	return out
 }
 
-// statusRe pulls the HTTP status out of the SDK's error text, which is formatted
-// as "<prefix>: status <code>: <body>" (norma/llm/retry.go). The SDK exposes no
-// typed error, so the string is what we have.
-var statusRe = regexp.MustCompile(`status (\d{3})`)
-
-// statusOf returns the HTTP status carried by err, or 0 if it isn't one.
+// statusOf returns the HTTP status carried by err, or 0 if it isn't one. Typed
+// provider errors (*llm.APIError) carry it structurally; llm.Classify owns the
+// single fallback for third-party wrappers that flattened the chain to text.
 func statusOf(err error) int {
-	m := statusRe.FindStringSubmatch(err.Error())
-	if m == nil {
-		return 0
-	}
-	code, _ := strconv.Atoi(m[1])
-	return code
+	status, _ := llm.Classify(err)
+	return status
 }
 
 // shouldFailover reports whether err justifies trying the next profile.
@@ -305,21 +296,8 @@ func shouldFailover(ctx context.Context, err error) bool {
 // Matches specific refusal codes rather than loose words like "safety" so
 // request-shape 400s (e.g. safety_identifier / safety_settings) do not fail over.
 func isContentPolicyRefusal(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := strings.ToLower(err.Error())
-	for _, code := range []string{
-		"cyber_policy",             // OpenAI offensive-security refusal
-		"content_policy_violation", // OpenAI moderation refusal
-		"invalid_prompt",           // OpenAI flagged-prompt refusal
-		"content_filter",           // Azure OpenAI content filter
-	} {
-		if strings.Contains(s, code) {
-			return true
-		}
-	}
-	return false
+	_, kind := llm.Classify(err)
+	return kind == llm.KindContentPolicy
 }
 
 // IsContentPolicyRefusal is the exported form of isContentPolicyRefusal for

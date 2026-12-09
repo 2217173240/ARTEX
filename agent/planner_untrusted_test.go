@@ -43,7 +43,7 @@ func TestRenderTriggersIntentSummaryRealPostgres(t *testing.T) {
 				if err := json.Unmarshal([]byte(encoded), &payload); err != nil || payload.Source != "intent_summary" || payload.Data != summary || strings.ContainsAny(encoded, "<>&") {
 					t.Fatalf("summary round trip or HTML escaping failed: %+v, %v", payload, err)
 				}
-				fragments := []string{fmt.Sprintf("意图 #%d", id), "完整细节可 node_detail / get_worker_output / list_findings 再查"}
+				fragments := []string{fmt.Sprintf("意图 #%d", id), "完整细节可 node_detail / worker_trace / list_findings 再查"}
 				switch ev.Kind {
 				case "finding":
 					fragments = append(fragments, "的 worker 报告了一个 finding："+WrapUntrustedData("worker_finding", ev.Detail))

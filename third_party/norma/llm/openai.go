@@ -448,16 +448,13 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage *openaiUsageUpdate `json:"usage"`
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
+		Error *inBandError       `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Message{}, "", Usage{}, fmt.Errorf("openai: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil {
-		return Message{}, "", Usage{}, fmt.Errorf("openai: %s", r.Error.Message)
+		return Message{}, "", Usage{}, newInBandError("openai", string(r.Error.Code), r.Error.Type, r.Error.Message, strings.TrimSpace(string(raw)))
 	}
 	var usage Usage
 	if r.Usage != nil {

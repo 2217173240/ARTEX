@@ -52,6 +52,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
+	evaluator       EvaluatorGate    // optional isolated judges for findings / goal proofs
 	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs              *db.CompanyStore // company store (optional)
 	ts              *db.ExplorationStore
@@ -357,6 +358,9 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 // an empty context and always needs this first).
 func (t *ToolSet) graphOverviewData() map[string]any {
 	out := map[string]any{}
+	if t.ts == nil {
+		return out
+	}
 	queryErrors := map[string]string{}
 	queryError := func(field string, err error) {
 		if err != nil {
@@ -586,7 +590,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
-					m["note"] = "coverage资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。容器型资产/大量枚举会让它偏低，勿据此认为已测完；可用 add_task_scope 增补本任务范围、list_untested_assets 看未测资产【通常不调用list_untested_assets，按照任务推进即可】；"
+					m["note"] = "coverage资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。容器型资产/大量枚举会让它偏低，勿据此认为已测完；需要扩范围时用 add_task_scope；确需补测时再用 list_untested_assets 查看具体未测资产。"
 					if cov.Denominator == 0 {
 						m["pct"] = nil
 						m["status"] = "范围未锚定"
@@ -1262,18 +1266,49 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 		})
 }
 
+func requirementsSchema() map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": "可选：目标的量化验收条件，系统用实测值核对（未知值视为未满足）",
+		"items": obj(map[string]any{
+			"metric":   map[string]any{"type": "string", "enum": []string{MetricCoveragePct, MetricFindingsTotal, MetricFactsTotal}},
+			"op":       map[string]any{"type": "string", "enum": []string{">=", "=="}},
+			"required": map[string]any{"type": "number"},
+		}, "metric", "required"),
+	}
+}
+
+func (t *ToolSet) openCriticalIntents() []int64 {
+	if t.ts == nil {
+		return nil
+	}
+	intents, err := t.ts.ListByKind(db.KindIntent, 500)
+	if err != nil {
+		return nil
+	}
+	var openCrit []int64
+	for _, n := range intents {
+		if (n.State == "open" || n.State == "running") && n.Priority >= 8 {
+			openCrit = append(openCrit, n.ID)
+		}
+	}
+	return openCrit
+}
+
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
+	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。目标含量化条件时写进 requirements，系统用实测值核对，未满足则拒绝。",
 		obj(map[string]any{
-			"goal_id":     idp("目标节点 id"),
-			"evidence_id": idp("证明它的发现/事实节点 id"),
-			"reason":      str("为什么这个证据满足该目标"),
+			"goal_id":      idp("目标节点 id"),
+			"evidence_id":  idp("证明它的发现/事实节点 id"),
+			"reason":       str("为什么这个证据满足该目标"),
+			"requirements": requirementsSchema(),
 		}, "goal_id", "evidence_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				GoalID     json.RawMessage `json:"goal_id"`
-				EvidenceID json.RawMessage `json:"evidence_id"`
-				Reason     string          `json:"reason"`
+				GoalID       json.RawMessage `json:"goal_id"`
+				EvidenceID   json.RawMessage `json:"evidence_id"`
+				Reason       string          `json:"reason"`
+				Requirements []Requirement   `json:"requirements"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid prove_goal input: %v", err)), nil
@@ -1282,25 +1317,51 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if goal == 0 || ev == 0 {
 				return actool.Errorf("goal_id 和 evidence_id 必填"), nil
 			}
+			note, err := t.guardGoalProof(ctx, goal, ev, a.Reason, a.Requirements)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("prove_goal 被拒绝：%v；目标保持未达成，继续派意图补差", err)), nil
+			}
 			proof, err := t.ts.ProveGoal(ctx, goal, ev)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("prove_goal: %v", err)), nil
 			}
+			if note != "" {
+				note = "\n" + note
+			}
 			if proof.AllMet {
 				t.GoalMet = true
 				t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", proof.Total, goal)
-				return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
+				return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成%s", goal, note)), nil
 			}
-			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
+			return actool.Text(fmt.Sprintf("goal %d marked met%s", goal, note)), nil
 		})
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
 	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
-		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
+		obj(map[string]any{
+			"reason":       str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）"),
+			"requirements": requirementsSchema(),
+		}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct{ Reason string }
+			var a struct {
+				Reason       string        `json:"reason"`
+				Requirements []Requirement `json:"requirements"`
+			}
 			_ = json.Unmarshal(in, &a)
+			if t.evaluator.Goal != nil {
+				// With an evaluator gate every goal must pass the per-goal review;
+				// a global bypass would defeat it.
+				return actool.Errorf("已启用独立目标复核：请对每个目标调用 prove_goal，goal_met 不可绕过复核"), nil
+			}
+			if len(a.Requirements) > 0 {
+				if err := checkRequirements(a.Requirements, measuredMetrics(t.graphOverviewData())); err != nil {
+					return actool.Errorf(fmt.Sprintf("goal_met 被拒绝：%v；继续派意图补差", err)), nil
+				}
+			}
+			if crit := t.openCriticalIntents(); len(crit) > 0 {
+				return actool.Errorf(fmt.Sprintf("goal_met 被拒绝：仍有未完成的高优先级关键意图 %v", crit)), nil
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
 			return actool.Text("acknowledged: goal marked met"), nil
@@ -1314,6 +1375,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
+		"activity_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：触发并证明该漏洞的本意图工具结果（activity）ID；系统核验其属于本任务本意图，并把来源附在证据后"},
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
@@ -1324,6 +1386,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			ActivityIDs                                  []json.RawMessage `json:"activity_ids"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1348,6 +1411,18 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			return actool.Errorf(err.Error()), nil
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		if len(a.ActivityIDs) > 0 {
+			provenance, err := t.findingProvenance(a.ActivityIDs, input.IntentID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			input.Evidence = strings.TrimSpace(input.Evidence + "\n" + provenance)
+		}
+		if verdict, err := t.evaluateFinding(ctx, input, len(refs)); err != nil {
+			return actool.Errorf(err.Error()), nil
+		} else if verdict != "" {
+			input.Evidence = strings.TrimSpace(input.Evidence + "\n" + verdict)
+		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1398,6 +1473,47 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	})
 }
 
+// findingProvenance validates cited tool results (existence, this exploration,
+// the reporting intent, actual tool_result rows) and renders a provenance line.
+func (t *ToolSet) findingProvenance(raw []json.RawMessage, intent int64) (string, error) {
+	ids, err := activityIDs(raw)
+	if err != nil {
+		return "", err
+	}
+	if intent <= 0 {
+		intent = t.ownerNode
+	}
+	acts, err := t.ts.ActivityByIDs(ids)
+	if err != nil {
+		return "", err
+	}
+	return validateFindingActivities(acts, ids, intent)
+}
+
+// validateFindingActivities is the pure ownership check behind
+// findingProvenance: every requested id must be a local tool_result row of the
+// reporting intent.
+func validateFindingActivities(acts []db.Activity, ids []int64, intent int64) (string, error) {
+	byID := make(map[int64]db.Activity, len(acts))
+	for _, a := range acts {
+		byID[a.ID] = a
+	}
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		a, ok := byID[id]
+		switch {
+		case !ok || a.Inherited:
+			return "", fmt.Errorf("activity_ids #%d 不是本任务的工具结果", id)
+		case a.Kind != "tool_result":
+			return "", fmt.Errorf("activity_ids #%d 不是工具结果（kind=%s）", id, a.Kind)
+		case intent > 0 && (a.NodeID == nil || *a.NodeID != intent):
+			return "", fmt.Errorf("activity_ids #%d 不属于意图 #%d", id, intent)
+		}
+		parts = append(parts, fmt.Sprintf("#%d(%s)", id, a.Tool))
+	}
+	return "来源工具结果：" + strings.Join(parts, " "), nil
+}
+
 // recordFact writes a general exploration RESULT/conclusion (not a vuln, not a
 // new asset) into the EXPLORATION graph, chained to the intent that produced it.
 // This is the home for observations and — importantly — negative results
@@ -1415,6 +1531,9 @@ type factItem struct {
 	ConclusionKind string            `json:"conclusion_kind"`
 	ContextKey     string            `json:"context_key"`
 	AuditID        json.RawMessage   `json:"audit_id"`
+	// ActivityIDs cites saved tool results of the producing intent directly;
+	// record_fact turns them into observations and an audit in one call.
+	ActivityIDs []json.RawMessage `json:"activity_ids"`
 }
 
 func parseRecordFactInput(in json.RawMessage) ([]factItem, bool, json.RawMessage, error) {
@@ -1427,7 +1546,7 @@ func parseRecordFactInput(in json.RawMessage) ([]factItem, bool, json.RawMessage
 	}
 	raw, batch := fields["facts"]
 	if batch {
-		for _, key := range []string{"summary", "detail", "evidence", "confidence", "asset_ids", "observation_ids", "conclusion_kind", "context_key", "audit_id"} {
+		for _, key := range []string{"summary", "detail", "evidence", "confidence", "asset_ids", "observation_ids", "conclusion_kind", "context_key", "audit_id", "activity_ids"} {
 			if _, present := fields[key]; present {
 				return nil, true, nil, fmt.Errorf("facts 批量模式不能包含顶层 %s；请将事实字段放入 facts 各项，顶层仅支持 intent_id 默认值", key)
 			}
@@ -1478,6 +1597,30 @@ func (t *ToolSet) recordOneFactContext(ctx context.Context, it factItem, default
 			return 0, fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
+	activities, err := activityIDs(it.ActivityIDs)
+	if err != nil {
+		return 0, err
+	}
+	if len(activities) > 0 {
+		if len(observations) > 0 || pid(it.AuditID) > 0 {
+			return 0, fmt.Errorf("activity_ids 与 observation_ids/audit_id 二选一")
+		}
+		if intent <= 0 {
+			return 0, fmt.Errorf("activity_ids 需要 intent_id（来源必须是该意图的工具结果）")
+		}
+		if strings.TrimSpace(it.ContextKey) == "" {
+			it.ContextKey = fmt.Sprintf("intent:%d", intent)
+		}
+		if strings.TrimSpace(it.ConclusionKind) == "" {
+			it.ConclusionKind = "observation"
+		}
+		audit, obs, err := t.qualifyFromActivities(ctx, it, intent, activities)
+		if err != nil {
+			return 0, err
+		}
+		observations = obs
+		it.AuditID = json.RawMessage(strconv.FormatInt(audit, 10))
+	}
 	id, err := t.ts.RecordFactWithEvidence(ctx, db.FactEvidenceInput{
 		QualificationInput: db.QualificationInput{TaskID: t.taskID, IntentID: intent, Summary: it.Summary, Detail: it.Detail, ConclusionKind: it.ConclusionKind, ContextKey: it.ContextKey, ObservationIDs: observations, Worker: t.worker},
 		AuditID:            pid(it.AuditID), Evidence: it.Evidence, Confidence: it.Confidence, AssetIDs: pidList(it.AssetIDs),
@@ -1489,8 +1632,54 @@ func (t *ToolSet) recordOneFactContext(ctx context.Context, it factItem, default
 	return id, nil
 }
 
+// activityIDs parses cited tool-result ids, rejecting non-positive values.
+func activityIDs(raw []json.RawMessage) ([]int64, error) {
+	ids := make([]int64, 0, len(raw))
+	seen := map[int64]bool{}
+	for _, value := range raw {
+		id := pid(value)
+		if id <= 0 {
+			return nil, fmt.Errorf("activity_ids 必须是有效的正整数")
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// qualifyFromActivities runs the observation → validity-audit steps in Go for
+// facts that cite saved tool results directly. The store enforces that every
+// activity is a real tool result of this intent in this exploration.
+func (t *ToolSet) qualifyFromActivities(ctx context.Context, it factItem, intent int64, activities []int64) (int64, []int64, error) {
+	assets := pidList(it.AssetIDs)
+	observations := make([]int64, 0, len(activities))
+	for _, aid := range activities {
+		node, err := t.ts.RecordObservation(ctx, db.ObservationInput{
+			TaskID: t.taskID, IntentID: intent, Summary: it.Summary, Detail: it.Detail,
+			SourceKind: "activity", SourceID: strconv.FormatInt(aid, 10), ContextKey: it.ContextKey,
+			AssetIDs: assets, Worker: t.worker,
+		})
+		if err != nil {
+			return 0, nil, fmt.Errorf("activity_ids #%d: %w", aid, err)
+		}
+		t.writes.Observations++
+		observations = append(observations, node.ID)
+	}
+	audit, err := t.ts.AuditFactValidity(ctx, db.QualificationInput{
+		TaskID: t.taskID, IntentID: intent, Summary: it.Summary, Detail: it.Detail,
+		ConclusionKind: it.ConclusionKind, ContextKey: it.ContextKey, ObservationIDs: observations, Worker: t.worker,
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	t.writes.Qualifications++
+	return audit.ID, observations, nil
+}
+
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。结构化证据先record_observation，再audit_fact_validity，最后使用完全相同的summary/detail/conclusion_kind/context_key/observation_ids和audit_id记录结论。observation类型须满足来源资格；不足时保存inconclusive。资格仅核查来源，不确认业务语义；旧调用标legacy_unchecked。用于记录指纹/枚举等探索结果。\n"+
+	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。要让结论可溯源，用 activity_ids 直接引用本意图已保存的工具结果，系统会核验来源归属并完成资格审计；旧的 observation_ids + audit_id 流程仍兼容。用于记录指纹/枚举等探索结果。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★省略 facts 使用单条模式。提供 facts 时必须是非空数组，顶层仅可提供 intent_id 默认值，不能混入任何单条事实字段（包括 null/空值）；各条可覆盖 intent_id。返回 ids 数组，与 facts 等长同序，失败项为 0，errors 按索引说明。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
@@ -1504,10 +1693,11 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"detail":          str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
 			"evidence":        str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
 			"confidence":      str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
-			"observation_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "结构化原始观察ID；提供时必须有与本summary/detail/context匹配的audit_id"},
+			"activity_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：支撑本结论的本意图工具结果（activity）ID；系统核验其属于本任务本意图后自动生成观察与资格审计"},
+			"observation_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "兼容旧流程：结构化原始观察ID，需配合匹配的audit_id；与 activity_ids 二选一"},
 			"conclusion_kind": str("observation/inference/negative/inconclusive/security_claim；业务否定与安全判断缺少语义判定器时拒绝，使用inconclusive"),
-			"context_key":     str("与原始观察、审计一致的目标/身份/对象/用途"),
-			"audit_id":        idp("audit_fact_validity返回的节点id，绑定本claim及观察版本；一次使用"),
+			"context_key":     str("目标/身份/对象/用途上下文（结构化结论用；activity_ids 省略时默认 intent:<id>）"),
+			"audit_id":        idp("兼容旧流程：audit_fact_validity 返回的节点 id"),
 			"asset_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1879,65 +2069,60 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 		})
 }
 
-// getWorkerOutput returns a work's final (or截至中止时的) conclusion text by intent id.
-func (t *ToolSet) getWorkerOutput() actool.CoreTool {
-	return t.readExpTool("get_worker_output", "取本任务或直接关联任务某条意图(work)的最终输出结论。关联任务结果带 source_task_id/inherited=true 且只读。正常结束返回其总结；被终止(stopped)/异常的 work 返回其截至中止时的最后输出。",
-		obj(map[string]any{"intent_id": idp("意图 id（= work 句柄）")}, "intent_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct {
-				IntentID json.RawMessage `json:"intent_id"`
-			}
-			_ = json.Unmarshal(in, &a)
-			id := pid(a.IntentID)
-			if id <= 0 {
-				return actool.Errorf("intent_id 必填"), nil
-			}
-			intentNode, err := t.ts.GetNodeWithSources(id)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			if intentNode == nil || intentNode.Kind != db.KindIntent {
-				return actool.Errorf("intent_id 不属于本任务或其直接关联任务"), nil
-			}
-			acts, _, err := t.ts.ActivityListWithSources(id, 0, 1000)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			var chosen, fallback *db.Activity
-			for i := range acts {
-				switch acts[i].Kind {
-				case "result":
-					chosen = &acts[i]
-					fallback = &acts[i]
-				case "text":
-					fallback = &acts[i]
-				}
-			}
-			pick := chosen
-			if pick == nil {
-				pick = fallback
-			}
-			if pick == nil {
-				if intentNode.Inherited {
-					return jsonResult(inheritedMap(map[string]any{
-						"intent_id": id, "final_text": "（该 work 尚无任何输出）",
-					}, intentNode.SourceTaskID))
-				}
-				return actool.Text("（该 work 尚无任何输出）"), nil
-			}
-			detail, _ := t.ts.ActivityDetailWithSources(pick.ID)
-			if detail == "" {
-				detail = pick.Summary
-			}
-			result := map[string]any{
-				"intent_id": id, "final_text": detail,
-				"summary": pick.Summary, "is_error": pick.IsError,
-			}
-			if intentNode.Inherited {
-				inheritedMap(result, intentNode.SourceTaskID)
-			}
-			return jsonResult(result)
-		})
+// Worker-trace read model. One implementation backs the unified worker_trace
+// tool and the legacy per-mode tools (still exported for server delegation via
+// get_task_worker_trace / list_task_worker_traces / search_task_worker_traces).
+
+// workerOutputResult returns a work's final (or 截至中止时的) conclusion by intent id.
+func (t *ToolSet) workerOutputResult(id int64) (actool.Result, error) {
+	if id <= 0 {
+		return actool.Errorf("intent_id 必填"), nil
+	}
+	intentNode, err := t.ts.GetNodeWithSources(id)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if intentNode == nil || intentNode.Kind != db.KindIntent {
+		return actool.Errorf("intent_id 不属于本任务或其直接关联任务"), nil
+	}
+	acts, _, err := t.ts.ActivityListWithSources(id, 0, 1000)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	var chosen, fallback *db.Activity
+	for i := range acts {
+		switch acts[i].Kind {
+		case "result":
+			chosen = &acts[i]
+			fallback = &acts[i]
+		case "text":
+			fallback = &acts[i]
+		}
+	}
+	pick := chosen
+	if pick == nil {
+		pick = fallback
+	}
+	if pick == nil {
+		if intentNode.Inherited {
+			return jsonResult(inheritedMap(map[string]any{
+				"intent_id": id, "final_text": "（该 work 尚无任何输出）",
+			}, intentNode.SourceTaskID))
+		}
+		return actool.Text("（该 work 尚无任何输出）"), nil
+	}
+	detail, _ := t.ts.ActivityDetailWithSources(pick.ID)
+	if detail == "" {
+		detail = pick.Summary
+	}
+	result := map[string]any{
+		"intent_id": id, "final_text": detail,
+		"summary": pick.Summary, "is_error": pick.IsError,
+	}
+	if intentNode.Inherited {
+		inheritedMap(result, intentNode.SourceTaskID)
+	}
+	return jsonResult(result)
 }
 
 // traceSteps renders summary-only trace rows, re-truncating each summary to 100
@@ -1958,9 +2143,240 @@ func traceSteps(acts []db.Activity) []map[string]any {
 	return steps
 }
 
-// getWorkerTrace exposes a work's execution PROCESS (not just its final output):
-// list step summaries, keyword-search within one work, or pull full detail of a
-// few specific steps. Thinking steps are excluded everywhere.
+// maxTraceStepIDs bounds one detail drill-down: detail is returned untruncated.
+const maxTraceStepIDs = 5
+
+// workerStepsResult exposes a work's execution PROCESS: step summaries
+// (optionally keyword-filtered) or the full detail of a few specific steps.
+// Thinking steps are excluded by the store.
+func (t *ToolSet) workerStepsResult(id int64, q string, rawStepIDs []json.RawMessage, limit int) (actool.Result, error) {
+	if id <= 0 {
+		return actool.Errorf("intent_id 必填"), nil
+	}
+	intentNode, nodeErr := t.ts.GetNodeWithSources(id)
+	if nodeErr != nil {
+		return actool.Errorf(nodeErr.Error()), nil
+	}
+	if intentNode == nil || intentNode.Kind != db.KindIntent {
+		return actool.Errorf("intent_id 不属于本任务或其直接关联任务"), nil
+	}
+	if len(rawStepIDs) > 0 {
+		// Dedup + drop invalid ids first so garbage/duplicates don't eat into the
+		// per-call cap; over the cap serve the first N and name the deferred ids.
+		var ids []int64
+		seen := make(map[int64]bool)
+		for _, raw := range rawStepIDs {
+			if v := pid(raw); v > 0 && !seen[v] {
+				seen[v] = true
+				ids = append(ids, v)
+			}
+		}
+		var omitted []int64
+		if len(ids) > maxTraceStepIDs {
+			omitted = append(omitted, ids[maxTraceStepIDs:]...)
+			ids = ids[:maxTraceStepIDs]
+		}
+		acts, err := t.ts.ActivityByIDsWithSources(ids)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		steps := make([]map[string]any, 0, len(acts))
+		for i := range acts {
+			if acts[i].NodeID == nil || *acts[i].NodeID != id || acts[i].Inherited != intentNode.Inherited ||
+				(acts[i].Inherited && acts[i].SourceTaskID != intentNode.SourceTaskID) {
+				continue
+			}
+			step := map[string]any{
+				"step_id": acts[i].ID, "kind": acts[i].Kind, "tool": acts[i].Tool,
+				"is_error": acts[i].IsError, "detail": acts[i].Detail,
+			}
+			if acts[i].Inherited {
+				inheritedMap(step, acts[i].SourceTaskID)
+			}
+			steps = append(steps, step)
+		}
+		result := map[string]any{"intent_id": id, "steps": steps, "returned_step_ids": ids}
+		if len(omitted) > 0 {
+			result["omitted_step_ids"] = omitted
+			result["notice"] = fmt.Sprintf(
+				"每次最多取 %d 个步骤的完整内容，本次已返回前 %d 个（%v），未取的 %d 个为 %v。"+
+					"若这些内容已足够定位，则无需再取剩余步骤；确需继续时，用这些 step_id 再调一次。",
+				maxTraceStepIDs, len(ids), ids, len(omitted), omitted)
+		}
+		if intentNode.Inherited {
+			inheritedMap(result, intentNode.SourceTaskID)
+		}
+		return jsonResult(result)
+	}
+	var acts []db.Activity
+	var err error
+	if strings.TrimSpace(q) != "" {
+		acts, err = t.ts.ActivityTraceSearchWithSources(id, q, limit)
+	} else {
+		acts, err = t.ts.ActivityTraceWithSources(id, limit)
+	}
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	result := map[string]any{"intent_id": id, "steps": traceSteps(acts)}
+	if intentNode.Inherited {
+		inheritedMap(result, intentNode.SourceTaskID)
+	}
+	return jsonResult(result)
+}
+
+// searchTracesResult keyword-searches every OTHER work's process in this task —
+// for finding what a worker saw but never wrote back as a fact.
+func (t *ToolSet) searchTracesResult(q string, limit int) (actool.Result, error) {
+	if strings.TrimSpace(q) == "" {
+		return actool.Errorf("q 必填"), nil
+	}
+	// 排除调用者自身这条意图的步骤（worker 的自有 trace 已在其上下文里）。
+	acts, err := t.ts.ActivityTraceSearchAllWithSources(t.ownerNode, q, limit)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	hits := make([]map[string]any, 0, len(acts))
+	for i := range acts {
+		var intent int64
+		if acts[i].NodeID != nil {
+			intent = *acts[i].NodeID
+		}
+		hit := map[string]any{
+			"intent_id": intent, "step_id": acts[i].ID, "worker": acts[i].Worker,
+			"kind": acts[i].Kind, "tool": acts[i].Tool, "is_error": acts[i].IsError,
+			"summary": firstLine(acts[i].Summary, 100),
+		}
+		if acts[i].Inherited {
+			inheritedMap(hit, acts[i].SourceTaskID)
+		}
+		hits = append(hits, hit)
+	}
+	return jsonResult(map[string]any{"query": q, "hits": hits})
+}
+
+// listWorksResult indexes the works that have run in this task (intent_id +
+// one-line summary + state). Still-open intents have no process and are skipped.
+func (t *ToolSet) listWorksResult(q string, limitArg int) (actool.Result, error) {
+	limit := clampToolLimit(limitArg, 50)
+	all, err := t.ts.ListByKindWithSources(db.KindIntent, 500)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	q = strings.ToLower(strings.TrimSpace(q))
+	out := make([]map[string]any, 0, limit)
+	for _, n := range all {
+		if n.Inherited && n.State == "running" {
+			continue
+		}
+		switch n.State {
+		case "running", "done", "exhausted", "blocked", "stopped": // has run → has a process
+		default:
+			continue
+		}
+		var p map[string]any
+		_ = json.Unmarshal(n.Payload, &p)
+		summary, _ := p["summary"].(string)
+		if q != "" && !strings.Contains(strings.ToLower(summary), q) {
+			continue
+		}
+		item := map[string]any{"intent_id": n.ID, "summary": summary, "state": n.State}
+		if n.Inherited {
+			inheritedMap(item, n.SourceTaskID)
+		}
+		out = append(out, item)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return jsonResult(map[string]any{"works": out})
+}
+
+// workerTraceArgs is the unified worker_trace input. Mode is optional and
+// inferred from the other fields when omitted.
+type workerTraceArgs struct {
+	Mode     string            `json:"mode"`
+	IntentID json.RawMessage   `json:"intent_id"`
+	Q        string            `json:"q"`
+	StepIDs  []json.RawMessage `json:"step_ids"`
+	Limit    int               `json:"limit"`
+}
+
+// resolveMode picks the operation: explicit mode wins; otherwise step_ids →
+// detail, intent_id → steps, q → search, nothing → list.
+func (a workerTraceArgs) resolveMode() string {
+	if m := strings.TrimSpace(a.Mode); m != "" {
+		return m
+	}
+	switch {
+	case len(a.StepIDs) > 0:
+		return "detail"
+	case pid(a.IntentID) > 0:
+		return "steps"
+	case strings.TrimSpace(a.Q) != "":
+		return "search"
+	}
+	return "list"
+}
+
+// workerTrace is the single read tool over other works: index, final output,
+// step stream, step detail and cross-work search. It replaces the four
+// overlapping trace tools in the planner/worker/main toolsets.
+func (t *ToolSet) workerTrace() actool.CoreTool {
+	return t.readExpTool("worker_trace",
+		"读取本任务（及直接关联任务，结果带 source_task_id/inherited=true、只读）中 work（意图）的执行记录。mode：\n"+
+			"list — 已跑过的 work 索引（intent_id/summary/state，q 过滤 summary）；\n"+
+			"output — intent_id 的最终输出结论（中止的 work 给出截至中止时的最后输出）；\n"+
+			"steps — intent_id 的步骤摘要流（每步 ≤100 字，带 step_id；q 在摘要与完整输出里过滤）；\n"+
+			"detail — intent_id + step_ids 的完整内容（每次最多 5 个，其余列在 omitted_step_ids）；\n"+
+			"search — 按 q 在其他所有 work 的步骤里检索（排除你自己这条意图），命中带 intent_id。\n"+
+			"省略 mode 时按参数推断：step_ids→detail，intent_id→steps，仅 q→search，都没有→list。不含思考步骤。",
+		obj(map[string]any{
+			"mode":      map[string]any{"type": "string", "enum": []string{"list", "output", "steps", "detail", "search"}, "description": "可选；省略时按参数推断"},
+			"intent_id": idp("意图 id（= work 句柄）；output/steps/detail 必填"),
+			"q":         str("关键字：list 过滤 summary；steps 过滤本 work 步骤；search 检索所有其他 work"),
+			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "detail 模式要取完整内容的 step_id（来自 steps/search 返回）"},
+			"limit":     intp("返回上限（可选）"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a workerTraceArgs
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(fmt.Sprintf("invalid worker_trace input: %v", err)), nil
+			}
+			switch mode := a.resolveMode(); mode {
+			case "list":
+				return t.listWorksResult(a.Q, a.Limit)
+			case "output":
+				return t.workerOutputResult(pid(a.IntentID))
+			case "steps":
+				return t.workerStepsResult(pid(a.IntentID), a.Q, nil, a.Limit)
+			case "detail":
+				if len(a.StepIDs) == 0 {
+					return actool.Errorf("detail 模式需要 step_ids"), nil
+				}
+				return t.workerStepsResult(pid(a.IntentID), "", a.StepIDs, a.Limit)
+			case "search":
+				return t.searchTracesResult(a.Q, a.Limit)
+			default:
+				return actool.Errorf(fmt.Sprintf("未知 mode %q（可选 list/output/steps/detail/search）", mode)), nil
+			}
+		})
+}
+
+// Legacy single-mode trace tools. They are no longer in any built-in toolset
+// (worker_trace replaces them) but stay constructible for the server's
+// cross-task delegation tools, which reuse their exact schemas.
+
+func (t *ToolSet) getWorkerOutput() actool.CoreTool {
+	return t.readExpTool("get_worker_output", "取本任务或直接关联任务某条意图(work)的最终输出结论。关联任务结果带 source_task_id/inherited=true 且只读。正常结束返回其总结；被终止(stopped)/异常的 work 返回其截至中止时的最后输出。",
+		obj(map[string]any{"intent_id": idp("意图 id（= work 句柄）")}, "intent_id"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a workerTraceArgs
+			_ = json.Unmarshal(in, &a)
+			return t.workerOutputResult(pid(a.IntentID))
+		})
+}
+
 func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 	return t.readExpTool("get_worker_trace",
 		"查看某条意图(work)的【执行过程】（区别于 get_worker_output 只给最终结论）。三种用法：\n"+
@@ -2067,9 +2483,6 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 		})
 }
 
-// searchAllWorkerTraces keyword-searches EVERY work's process in this task — for
-// finding what a worker saw but never wrote back as a fact. Returns only matching
-// summaries (≤100 chars), each tagged with its intent_id for follow-up drill-down.
 func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 	return t.readExpTool("search_all_worker_traces",
 		"【通常不推荐使用，因为系统中已经给了大部分信息了】在【本任务其他 work 的执行过程】里按关键字(q)检索——用于找回某个 worker 见过、却没写进 fact 的东西（某路径/token/报错等）。"+
@@ -2113,12 +2526,6 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 		})
 }
 
-// listWorkerTraces gives a worker (which has no graph_overview and can't see the
-// intent graph) a lightweight index of the works in this task — intent_id +
-// one-line summary + state — so it can DISCOVER which works to inspect via
-// get_worker_trace. Without this a worker only knows intent_ids that come back
-// from search_all_worker_traces hits. Excludes still-open intents (not yet run →
-// no process to inspect).
 func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 	return t.readExpTool("list_worker_traces",
 		"【通常不推荐使用，因为系统中已经给了大部分信息了】列出本任务里【已跑过的 work（意图）】索引：intent_id + 一句话方向(summary) + 状态。"+

@@ -55,13 +55,11 @@ type WebSearchOpts struct {
 }
 
 type Worker struct {
+	AgentRuntimeConfig
 	findingRecorder FindingRecorder
 	prov            llm.Provider
 	model           string
 	workDir         string
-	proxyAddr       string
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
 	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
 	window          int               // context window in tokens (for compaction)
 	windowFn        func() int        // optional dynamic task-chain minimum
@@ -77,17 +75,6 @@ type Worker struct {
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
 	injectConstraints func() bool
-	// nonStreamingFn resolves whether this run uses the non-streaming (Complete)
-	// path. Read per run so a profile/task toggle takes effect without rebuilding
-	// the agent. nil = streaming (default).
-	nonStreamingFn func() bool
-	// noaEnabledFn resolves whether this run uses the experimental noa context-
-	// compression mechanism. Read per run, like nonStreaming. nil = off (built-in
-	// compaction).
-	noaEnabledFn func() bool
-	// maxTokensFn resolves the per-reply output cap in tokens, on the same
-	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
-	maxTokensFn func() int
 }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
@@ -112,29 +99,6 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 		}
 	}
 	return false
-}
-
-// SetNonStreaming wires a resolver deciding whether runs use the non-streaming
-// model path (true = non-streaming). nil/unset = streaming (default). Read per
-// run so a profile or task-chain toggle takes effect without rebuilding.
-func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
-
-func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
-
-// SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
-// context-compression mechanism. nil/unset = off (built-in compaction). Read per
-// run so the settings toggle takes effect without rebuilding the agent.
-func (w *Worker) SetNoaEnabled(fn func() bool) { w.noaEnabledFn = fn }
-
-// SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
-// send no cap and let the endpoint decide. Read per run, like nonStreaming.
-func (w *Worker) SetMaxTokens(fn func() int) { w.maxTokensFn = fn }
-
-func (w *Worker) maxTokens() int {
-	if w.maxTokensFn == nil {
-		return 0
-	}
-	return w.maxTokensFn()
 }
 
 // SetConstraintInject wires a resolver deciding whether this task's operation
@@ -185,14 +149,6 @@ func (w *Worker) compactionWindow() int {
 	}
 	return w.window
 }
-
-// SetProxy configures the recording proxy address that workers route target
-// traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
-// that MITM proxy. Empty addr disables the hint.
-func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
-
-// SetWebSearch selects the web_search backend for this worker (off by default).
-func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
 // wgetRCPathFor 在已存在的 MITM CA 证书同级目录生成 wgetrc，使 wget 信任录制代理 CA。
 // 拒绝含换行/NUL 的路径以及不存在的测试占位路径，防止注入指令或在工作目录残留文件。
@@ -343,7 +299,7 @@ func buildWorkerSystemPrompt(staticSys, constraints string, def DeferredInfo, ru
 	if intentAssetsJSON != "" {
 		system = append(system, "本意图 asset_ids 对应的目标资产：\n"+WrapUntrustedData("intent_assets", intentAssetsJSON))
 	}
-	system = append(system, "开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。")
+	system = append(system, "开始执行上面这条意图：围绕它完成探测与写回（assets / fact / finding），联想到的跨意图线索写进 fact 交规划者，完成后停止返回。")
 	return system, boundary
 }
 
@@ -368,7 +324,7 @@ func intentAssetIDs(intent *db.Node) []int64 {
 }
 
 func renderIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
+	return fmt.Sprintf("\n\n【你领到的意图（本次执行范围）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
@@ -416,6 +372,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
+	tsx.SetEvaluatorGate(w.evaluator)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
 	if as != nil {
@@ -432,6 +389,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx = WithFindingRefStore(ctx, ts)
 	tools, def, cleanup, err := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 	if err != nil {
@@ -494,25 +452,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
-		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
-		EnableWebFetch: true,
-		WebFetchProxy:  w.proxyAddr,
-		WebFetchCACert: w.proxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       w.webSearch.Enabled,
-		WebSearchBackend:      w.webSearch.Backend,
-		BraveSearchAPIKey:     w.webSearch.BraveKey,
-		TavilySearchAPIKey:    w.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
-		WebSearchProxy:        w.webSearch.Proxy,
-		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
-		WorkingDir: runDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		WorkingDir:      runDir,
+		MaxTurns:        w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
 		// 距 deadline 剩余),让本 run 在任务到点时自然进收尾(见 taskclock.go)。
 		MaxDuration: maxDur,
@@ -525,9 +466,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
 		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
-		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
 	}
+	// WebFetch/web_search/Bash 走记录代理并信任其 CA（经 MITM 重签的 HTTPS 正常校验）、
+	// 流式模式、输出上限与基线 guard 统一装配；引擎传入的任务级 hooks 优先。
+	w.applyRuntime(&opts, w.webSearch)
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
 	}
