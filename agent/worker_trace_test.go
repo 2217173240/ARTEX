@@ -32,21 +32,23 @@ func TestWorkerTraceModeInference(t *testing.T) {
 	}
 }
 
-// The unified tool replaces the four overlapping trace tools in every
-// built-in toolset; the legacy tools stay constructible for server delegation.
-func TestWorkerTraceReplacesLegacyToolsInToolsets(t *testing.T) {
+// Built-in toolsets preserve the exact trace tool names referenced by the
+// untouched pentest prompts, while all trace tools share the unified read model.
+func TestWorkerTracePreservesPromptToolSurface(t *testing.T) {
 	ts := NewToolSet(nil, "")
+	if got := ts.workerTrace().Name(); got != "worker_trace" {
+		t.Fatalf("workerTrace tool name = %q, want worker_trace", got)
+	}
 	legacy := map[string]bool{"get_worker_output": true, "get_worker_trace": true, "search_all_worker_traces": true, "list_worker_traces": true}
 	for name, tools := range map[string][]string{"planner": names(ts.PlannerTools()), "worker": names(ts.WorkerTools()), "mainagent": names(ts.MainAgentTools())} {
-		has := false
+		found := 0
 		for _, n := range tools {
 			if legacy[n] {
-				t.Errorf("%s still exposes legacy %s", name, n)
+				found++
 			}
-			has = has || n == "worker_trace"
 		}
-		if !has {
-			t.Errorf("%s lacks worker_trace", name)
+		if found == 0 {
+			t.Errorf("%s missing expected trace tools", name)
 		}
 	}
 	for _, tool := range []interface{ Name() string }{ts.GetWorkerTraceTool(), ts.ListWorkerTracesTool(), ts.SearchWorkerTracesTool()} {

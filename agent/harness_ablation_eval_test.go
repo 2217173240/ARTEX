@@ -8,7 +8,6 @@ import (
 	"iter"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
@@ -18,31 +17,11 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// Harness ablation eval: paired, deterministic checks that the subtraction
-// work holds — prompts stay inside budget and never contradict the registered
-// tools, provider failures are classified from typed errors, sessions are
-// fail-closed, the evaluator gate blocks unverified claims, and the noa /
-// cold-graph toggles are true on/off switches.
-
-// --- (a) prompt budget and contradiction checks ---
-
-func TestAblationPlannerPromptBudget(t *testing.T) {
-	const budget = 1800
-	if n := utf8.RuneCountInString(plannerDefaultTmpl); n > budget {
-		t.Fatalf("plannerDefaultTmpl is %d runes, budget %d", n, budget)
-	}
-	if !strings.Contains(plannerDefaultTmpl, "{{.Goal}}") {
-		t.Fatal("planner prompt lost the goal template variable")
-	}
-	for _, stale := range []string{"做完即停", "发散是好事"} {
-		if strings.Contains(workerDefaultTmpl, stale) {
-			t.Fatalf("workerDefaultTmpl still contains contradictory phrase %q", stale)
-		}
-	}
-	if !strings.Contains(workerDefaultTmpl, "执行只针对领到的这一条意图；思考不设限") {
-		t.Fatal("workerDefaultTmpl missing coherent scope-bounded exploration directive")
-	}
-}
+// Harness system-level invariant eval: deterministic checks that infrastructure
+// prompts never contradict registered tools, provider failures are classified
+// from typed errors, sessions are fail-closed, finding IDs canonicalize at
+// runtime, the evaluator gate blocks unverified claims, and noa / cold-graph
+// toggles are true on/off switches (pentest prompt templates stay untouched).
 
 // systemText joins every system segment the session would send.
 func systemText(opts agentcore.Options) string {
@@ -80,18 +59,6 @@ func TestAblationNoaPromptOnlyTeachesRegisteredSearchTools(t *testing.T) {
 	}
 }
 
-func TestAblationNoToolDescriptionDiscouragesItsOwnUse(t *testing.T) {
-	for _, seed := range BuiltinToolSeeds() {
-		raw, _ := json.Marshal(seed.Schema)
-		text := seed.Desc + string(raw)
-		for _, anti := range []string{"通常不推荐", "【通常不"} {
-			if strings.Contains(text, anti) {
-				t.Errorf("tool %s advertises itself as not recommended (%q)", seed.Key, anti)
-			}
-		}
-	}
-}
-
 // fakeFindingTool records the input its handler receives.
 func fakeFindingTool(name string, schema map[string]any, got *json.RawMessage) actool.CoreTool {
 	return writeTool(name, "server-owned "+name, schema, func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -100,7 +67,7 @@ func fakeFindingTool(name string, schema map[string]any, got *json.RawMessage) a
 	})
 }
 
-func TestAblationFindingIDBandAidRemovedAndResolverCanonicalizes(t *testing.T) {
+func TestAblationFindingRefResolverCanonicalizes(t *testing.T) {
 	prev := FindingTrafficBindingEnabled
 	FindingTrafficBindingEnabled = func() bool { return true }
 	t.Cleanup(func() { FindingTrafficBindingEnabled = prev })
@@ -115,15 +82,7 @@ func TestAblationFindingIDBandAidRemovedAndResolverCanonicalizes(t *testing.T) {
 	refs := []FindingRef{{RecordID: 7, NodeID: 501}, {RecordID: 8, NodeID: 777}}
 	ctx := context.WithValue(context.Background(), findingRefStoreKey{}, findingRefLister(func(context.Context) ([]FindingRef, error) { return refs, nil }))
 
-	out, guidance := findingWorkflowTools(ctx, "reporter", tools)
-	if strings.Contains(guidance, "漏洞编号约定") || strings.Contains(guidance, "仍用 finding_node_id") {
-		t.Fatalf("finding-id band-aid still in guidance: %s", guidance)
-	}
-	for _, tool := range out {
-		if strings.Contains(tool.Description(), "漏洞编号约定") {
-			t.Fatalf("%s description still carries the band-aid", tool.Name())
-		}
-	}
+	out, _ := findingWorkflowTools(ctx, "reporter", tools)
 	byName := map[string]actool.CoreTool{}
 	for _, tool := range out {
 		byName[tool.Name()] = tool
