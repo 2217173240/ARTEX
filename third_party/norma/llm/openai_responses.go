@@ -195,11 +195,13 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 			IncompleteDetails *struct {
 				Reason string `json:"reason"`
 			} `json:"incomplete_details"`
-			Usage *orUsage `json:"usage"`
+			Usage *orUsage     `json:"usage"`
+			Error *inBandError `json:"error"` // response.failed carries it here
 		} `json:"response"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error *inBandError `json:"error"`
+		// A top-level "error" event carries code/message at the root.
+		Code    errorCode `json:"code"`
+		Message string    `json:"message"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
 		return StreamEvent{}, false, nil // tolerate keepalives / non-JSON
@@ -235,11 +237,19 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		}
 		return ev, true, nil
 	case "response.failed", "error":
-		msg := "stream error"
-		if f.Error != nil {
-			msg = f.Error.Message
+		msg, code, typ := "stream error", "", ""
+		switch {
+		case f.Error != nil:
+			msg, code, typ = f.Error.Message, string(f.Error.Code), f.Error.Type
+		case f.Response.Error != nil:
+			msg, code, typ = f.Response.Error.Message, string(f.Response.Error.Code), f.Response.Error.Type
+		case f.Message != "" || f.Code != "":
+			msg, code = f.Message, string(f.Code)
+			if msg == "" {
+				msg = "stream error"
+			}
 		}
-		return StreamEvent{}, false, fmt.Errorf("openai-responses: %s", msg)
+		return StreamEvent{}, false, newInBandError("openai-responses", code, typ, msg, data)
 	}
 	return StreamEvent{}, false, nil
 }
@@ -309,16 +319,14 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 		IncompleteDetails *struct {
 			Reason string `json:"reason"`
 		} `json:"incomplete_details"`
-		Usage *orUsage `json:"usage"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Usage *orUsage     `json:"usage"`
+		Error *inBandError `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Message{}, "", Usage{}, fmt.Errorf("openai-responses: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil {
-		return Message{}, "", Usage{}, fmt.Errorf("openai-responses: %s", r.Error.Message)
+		return Message{}, "", Usage{}, newInBandError("openai-responses", string(r.Error.Code), r.Error.Type, r.Error.Message, strings.TrimSpace(string(raw)))
 	}
 	var usage Usage
 	if r.Usage != nil {

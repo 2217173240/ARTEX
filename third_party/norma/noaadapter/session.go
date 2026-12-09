@@ -97,6 +97,10 @@ type Session struct {
 	root     string
 	now      func() time.Time
 	onWarn   func(string)
+	// toolNames are the session's registered tool names, captured at Enable,
+	// so nudges only teach archive access through tools that exist. nil (a
+	// session built outside Enable) keeps the legacy guidance.
+	toolNames []string
 }
 
 func newSession(o Options) (*Session, error) {
@@ -205,7 +209,7 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	view := res.Messages
 	s.nudgedLastTurn = false
 	if res.Nudge != nil && s.nudgeAllowed(tokens) {
-		voice, text := noa.RenderNudgeText(*res.Nudge, noa.NudgeSections{})
+		voice, text := noa.RenderNudgeText(*res.Nudge, noa.NudgeSections{Tools: s.toolNames})
 		_ = voice
 		view = append(view, noa.CoreMessage{
 			ID: noa.NudgeMessageID, Role: noa.RoleUser, ContentType: noa.CTText, Text: text,

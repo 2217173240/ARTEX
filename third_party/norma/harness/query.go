@@ -57,13 +57,17 @@ type QueryInput struct {
 	// tool turns so the model learns when background work finishes.
 	Tasks *tool.Manager
 
-	// Todos, when non-nil, enables todo system-reminders: when the model hasn't
-	// used TodoWrite for TodoReminderTurnsSinceWrite turns (and it's been at least
+	// Todos is the session's todo store. With TodoReminders set it enables todo
+	// system-reminders: when the model hasn't used TodoWrite for
+	// TodoReminderTurnsSinceWrite turns (and it's been at least
 	// TodoReminderTurnsBetweenReminder turns since the last reminder), the current
 	// list is re-surfaced as a <system-reminder> user message. Throttle turns are
 	// derived by scanning the API-visible history, so it survives compaction and
 	// resume. 0 thresholds default to 10/10 (mirrors claude-code).
-	Todos                            *tool.TodoStore
+	Todos *tool.TodoStore
+	// TodoReminders opts in to the todo system-reminders above. Default off:
+	// a non-nil Todos alone injects nothing.
+	TodoReminders                    bool
 	TodoReminderTurnsSinceWrite      int
 	TodoReminderTurnsBetweenReminder int
 
@@ -89,10 +93,13 @@ type QueryInput struct {
 	// recorded transcript is the raw, full-fidelity history.
 	Recorder Recorder
 
-	// TokenBudget, when > 0, enables budget-driven continuation: after a turn
-	// with no tool calls, the agent is nudged to keep working until ~90% of the
-	// budget (output tokens), stopping early on diminishing returns.
+	// TokenBudget is the output-token budget used by TokenBudgetNudges.
 	TokenBudget int
+	// TokenBudgetNudges, when true with TokenBudget > 0, enables budget-driven
+	// continuation: after a turn with no tool calls, the agent is nudged to keep
+	// working until ~90% of the budget (output tokens), stopping early on
+	// diminishing returns. Default off: TokenBudget alone injects nothing.
+	TokenBudgetNudges bool
 	// EscalateMaxTokens, when true, first retries a max_tokens truncation with a
 	// raised output cap (64k) before falling back to resume-recovery.
 	EscalateMaxTokens bool
@@ -230,9 +237,9 @@ type loop struct {
 	toolCtx   context.Context
 	toolCtxMu sync.RWMutex
 	in        QueryInput
-	deps    QueryDeps
-	yield   func(Event, error) bool
-	sem     chan struct{} // bounds concurrent tool execution
+	deps      QueryDeps
+	yield     func(Event, error) bool
+	sem       chan struct{} // bounds concurrent tool execution
 
 	messages        []llm.Message
 	usage           llm.Usage
@@ -529,7 +536,7 @@ func (l *loop) run() {
 				continue
 			}
 			// Token budget: nudge to keep working until ~90% / diminishing returns.
-			if l.in.TokenBudget > 0 && l.checkBudgetContinue() {
+			if l.in.TokenBudgetNudges && l.in.TokenBudget > 0 && l.checkBudgetContinue() {
 				l.lastContinue = ContinueTokenBudget
 				continue
 			}
@@ -685,7 +692,7 @@ func (l *loop) handleMaxOutputTokens() bool {
 // in diminishing returns; otherwise stops.
 func (l *loop) checkBudgetContinue() bool {
 	budget := l.in.TokenBudget
-	if budget <= 0 || l.in.AgentID != "" { // subagents have no budget
+	if !l.in.TokenBudgetNudges || budget <= 0 || l.in.AgentID != "" { // opt-in; subagents have no budget
 		return false
 	}
 	turnTokens := l.usage.OutputTokens
@@ -733,9 +740,10 @@ func (l *loop) todoTurnsBetween() int {
 // history when the model has gone long enough without touching TodoWrite and
 // without a recent reminder. Throttle turns are derived from the API-visible
 // window (post-boundary) so a reminder re-appears after compaction drops the
-// prior one. No-op when todos are disabled or the list is empty.
+// prior one. No-op unless TodoReminders is set, or when todos are disabled or
+// the list is empty.
 func (l *loop) maybeInjectTodoReminder() {
-	if l.in.Todos == nil {
+	if !l.in.TodoReminders || l.in.Todos == nil {
 		return
 	}
 	todos := l.in.Todos.List()

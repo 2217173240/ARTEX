@@ -731,7 +731,11 @@ func isThinkingBetweenToolsError(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
+	msg := err.Error()
+	if ae, ok := llm.AsAPIError(err); ok {
+		msg = ae.Message + " " + ae.Body // the provider's own message, not wrapper text
+	}
+	msg = strings.ToLower(msg)
 	return strings.Contains(msg, "between_tools") && strings.Contains(msg, "thinking")
 }
 

@@ -11,6 +11,11 @@ type Sections struct {
 	NoaTags            SectionOverride
 	SummariesInContext SectionOverride
 	Archive            SectionOverride
+	// Tools names the tools registered in the session. The default archive
+	// guidance then names only those tools (Grep, else Bash for searching;
+	// Read, else Bash for reading; neither Read nor Bash: archives exist but
+	// are unreadable here). nil keeps the legacy Read + Grep text.
+	Tools []string
 }
 
 // The resident prompt holds exactly three sections, and the test for admission
@@ -102,14 +107,15 @@ const SystemPromptHeader = "noa context management"
 
 // BuildSystemPrompt assembles the resident prompt.
 func BuildSystemPrompt(s Sections) string {
+	access := archiveAccessFor(s.Tools)
 	parts := []string{SystemPromptHeader}
 	for _, sec := range []struct {
 		override SectionOverride
 		def      string
 	}{
 		{s.NoaTags, sectionNoaTags},
-		{s.SummariesInContext, sectionSummariesInContext},
-		{s.Archive, sectionArchive},
+		{s.SummariesInContext, renderSummariesSection(access)},
+		{s.Archive, renderArchiveSection(access)},
 	} {
 		text := sec.def
 		if sec.override != nil {

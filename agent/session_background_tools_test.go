@@ -146,19 +146,6 @@ func TestSessionsWithoutBashOfferNoBackgroundTaskTools(t *testing.T) {
 	})
 }
 
-func TestHasBashTool(t *testing.T) {
-	t.Parallel()
-	if hasBashTool(nil) {
-		t.Fatal("nil tool list reported a Bash tool")
-	}
-	if hasBashTool([]actool.CoreTool{dummyCoreTool("Read"), dummyCoreTool("Grep")}) {
-		t.Fatal("a session without Bash reported one")
-	}
-	if !hasBashTool([]actool.CoreTool{dummyCoreTool("Read"), dummyCoreTool("Bash")}) {
-		t.Fatal("a session with Bash was not detected")
-	}
-}
-
 func dummyCoreTool(name string) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name:        name,

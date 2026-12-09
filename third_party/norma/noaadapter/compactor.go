@@ -34,11 +34,20 @@ func (c *Compactor) View(_ context.Context, msgs []llm.Message) []llm.Message {
 	return c.sess.View(msgs)
 }
 
-// IsOverflow reports whether err is a context-overflow rejection. The built-in
-// compaction already recognises every provider's phrasing, so the detection is
-// borrowed rather than duplicated.
+// IsOverflow reports whether err is a context-overflow rejection. Detection is
+// the shared llm.Classify boundary (typed provider errors first), borrowed via
+// compaction rather than duplicated.
+//
+// It is also the one harness-facing method that sees the error, so it is where
+// the provider-reported window is learned: Reactive, which runs next, then arms
+// the valve against that window instead of the configured one the provider
+// just rejected.
 func (c *Compactor) IsOverflow(err error) bool {
-	return compaction.New(compaction.Config{}, nil).IsOverflow(err)
+	if !compaction.IsOverflow(err) {
+		return false
+	}
+	c.overflow.learn(overflowWindowFromError(err))
+	return true
 }
 
 // Reactive recovers from a prompt-too-long error.

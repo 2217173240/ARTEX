@@ -317,17 +317,12 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 	return req, nil
 }
 
+// isContextOverflow defers to the typed Norma error boundary: *llm.APIError is
+// classified from its structured code/type/status, with llm.Classify owning
+// the only text fallback for untyped wrappers.
 func isContextOverflow(err error) bool {
-	if err == nil {
-		return false
-	}
-	text := strings.ToLower(err.Error())
-	for _, marker := range []string{"context_length_exceeded", "maximum context length", "context window", "prompt is too long", "input is too long", "context length exceeded"} {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-	return false
+	_, kind := llm.Classify(err)
+	return kind == llm.KindContextOverflow
 }
 
 // Respond owns preparation and at most one overflow recovery. No tools, main

@@ -30,14 +30,10 @@ description: 收集网站API接口时调用该skill。
 
 **一句话**：用 mock 撑开前端路由与组件挂载，**只录 outbound 请求**；后端返回什么不重要，重要的是前端**还会发哪些接口**。
 
-### 流程硬禁止
+### 硬边界
 
 | 禁止 | 替代做法 |
 |---|---|
-| Phase 1 完成前 grep/curl/Read 主 entry `index-*.js` 提取 API path | 跑 `OUTDIR/harvest_static.py` |
-| 手写 `extract_apis.py` 等替代 harvest 的脚本 | 改 `OUTDIR/harvest_static.py` 后重跑 |
-| 同一 grep/命令失败 ≥2 次仍重复 | 换策略：读 tool_logs、改 harvest、查 reference |
-| 跳过门禁 A/B，直接跑 `scripts/` 原版 | 复制到 OUTDIR 并按目标改 |
 | 真实用户名/密码、OTP、OAuth 等鉴权 | stub/mock（见上文） |
 | 以「拿真实数据」为由跳过 stub，做越权/注入测试 | 只录 outbound，属 recon 边界 |
 | 删除、导出敏感数据、批量写等不可逆操作 | coverage 点击亦同 |
@@ -79,39 +75,22 @@ description: 收集网站API接口时调用该skill。
 
 ## 脚本与门禁
 
-`scripts/` 仅为参考模板，**禁止**直接跑原版并当最终结果。
-
-**规则**：先读 → 按目标改 → 写入 `OUTDIR`（如 `recon/`）→ 记 `CHANGES.md`；不匹配则按方法论重写，只借结构。
+`scripts/` 是参考模板：复制到 `OUTDIR`（如 `recon/`），按目标调整后运行，改动记入 `CHANGES.md`；不匹配时按方法论重写，只借结构。
 
 | 门禁 | 何时 | 参考脚本 → OUTDIR 副本 | 常见必改项 |
 |---|---|---|---|
 | **A（静态）** | Phase 0 后、**第一次**跑 harvest/spider 前 | `harvest_static.py` / `spider_mpa.py` | **多数站点默认 regex 可直接跑**；仅 manifest/方言不匹配时改 endpoint 正则、webpack/Vite `publicPath`、MPA exclude/cookie |
 | **B（运行时）** | Phase 2 后、跑 depth/coverage 前 | `runtime_harvest.js` / `preload.js` + `config.json` | Cookie/localStorage 键、neutralize 成功值、stubs、login 正则、api 前缀、hash/history |
 
-**SPA 强制顺序**（不可交换；Phase 编号优先于「先探索再脚本」）：
-
-| 步骤 | 必须 | 禁止 |
-|---|---|---|
-| Phase 0 完成后 | 下一条 Bash = `python3 OUTDIR/harvest_static.py <URL> OUTDIR` | curl/grep/Read 主 entry `index-*.js`（通常 >500KB） |
-| 门禁 A | 复制脚本 → 按需小改 → **立刻运行** | 先手工提取 API 再决定是否 harvest |
-| Phase 1 完成前 | `wc -l` 校验产出；404 改 harvest 重试 | 手写 extract 脚本；对未下载 URL 反复 grep |
-| Phase 1b 起 | grep 仅 `OUTDIR/js/*.js` | 用主 bundle 代替 harvest |
-
-- ✅ 复制 `harvest_static.py` → （可选）改 regex → **立即运行**
-- ❌ curl 主 bundle → grep 多次 → 写临时 extract → 最后才 harvest
-- **MPA**：Phase 0 后下一条 Bash = `python3 OUTDIR/spider_mpa.py ...`
+**SPA 先跑 harvest**：Phase 0 之后直接运行 `python3 OUTDIR/harvest_static.py <URL> OUTDIR`（MPA 用 `spider_mpa.py`）。harvest 会按 manifest 下载全部 lazy chunk，比手工 curl/grep 主 bundle 更完整，也不会把 >500KB 的 bundle 塞进上下文；之后的 grep 都针对 `OUTDIR/js/*.js`。
 
 ---
 
-## 工具与输出约束
+## 工具与输出
 
-| 约束 | 说明 |
-|---|---|
-| 大文件 | >100KB 的 `index-*.js` **禁止** Read/grep 进上下文；用 OUTDIR 脚本批处理 |
-| grep 输出 | 必须 `\| head -20` 或 `-m 5`；对话只保留 path 摘要，勿贴 bundle 片段 |
-| 校验 | 用 `wc -l`、`ls \| wc -l`；勿 Read 整目录 |
-| regex 初探 | 可选、≤1 次、仅 ≤50KB 小 chunk 或 HTML；正式静态以 harvest 为准 |
-| reference | 配方/模板/排障见 [reference.md](reference.md)，勿重复 inline 全文 |
+- 大 bundle 用 `OUTDIR` 里的脚本批处理，对话里只保留 path / 字段摘要；grep 时用 `| head` 或 `-m` 控制输出量。
+- 产出用 `wc -l`、`ls | wc -l` 校验。
+- 配方/模板/排障见 [reference.md](reference.md)。
 
 ---
 
@@ -127,7 +106,7 @@ Phase 0 分类 + OUTDIR
   → Phase 5 合并报告 + insert_assets批量插入所有发现的服务、端点api资产，无论如何插入时不允许漏掉已发现的资产
 ```
 
-按序勾选；**前一项未完成不得进入下一 Phase**。
+按序推进；Phase 4 视需要回到 Phase 3。
 
 1. [ ] **Phase 0**：初探 SPA/MPA；创建 `OUTDIR` → [Phase 0](#phase-0--分类)
 2. [ ] **门禁 A + Phase 1**：复制脚本 → **立刻** harvest → `wc -l` 校验 → [Phase 1](#phase-1--静态)
@@ -157,7 +136,7 @@ python3 recon/spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "session=..."] [--max 
 
 ## Phase 1 — 静态
 
-遵守 [脚本与门禁](#脚本与门禁) · [工具与输出约束](#工具与输出约束)。
+见 [脚本与门禁](#脚本与门禁) · [工具与输出](#工具与输出)。
 
 ```bash
 python3 recon/harvest_static.py <BASE_URL> <OUTDIR>
@@ -175,7 +154,7 @@ ls OUTDIR/js | wc -l
 
 ### Phase 1b — 参数逆向
 
-path 来自 Phase 1；参数字段须单独 recon。grep 规则见 [工具与输出约束](#工具与输出约束)。
+path 来自 Phase 1；参数字段须单独 recon。grep 输出控制见 [工具与输出](#工具与输出)。
 
 **完成标准**：重要接口能答——字段名、传输位置、类型推断、是否必填、样本值、置信度。
 

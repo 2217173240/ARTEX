@@ -216,14 +216,12 @@ func (c *Compactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Mes
 func (c *Compactor) IsOverflow(err error) bool { return IsOverflow(err) }
 
 // IsOverflow reports whether err is a context-length / prompt-too-long failure.
+// Typed provider errors (llm.APIError) are classified from their structured
+// code/type/status; only untyped errors fall back to llm.Classify's single
+// legacy-text parser.
 func IsOverflow(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "too long") || strings.Contains(s, "context length") ||
-		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
-		strings.Contains(s, "status 413")
+	_, kind := llm.Classify(err)
+	return kind == llm.KindContextOverflow
 }
 
 // --- working-set geometry ---

@@ -96,14 +96,15 @@ capacity and retry tests are not presented as passing: the full original v0.4.3
 `llm`, `noa`, `noaadapter` test run has the following independently reproduced
 failures on untouched commit `320ae32989da97dd91469bb89164cbfe87d83d5d`:
 
-- `TestDoStreamHonorsConfiguredRetries`: nil HTTPClient panic.
+- `TestDoStreamHonorsConfiguredRetries`: nil HTTPClient panic. Fixed and
+  restored on 2026-12-09 (see "Typed provider errors ..." below).
 - `TestAdaptiveGrowthTracksTheWindow`: equal growth floor/cap prevent adaptation.
 - `TestSuppressionReleaseFitsInsideTheWindow`: suppression growth threshold
   exceeds the small-window pressure band.
 - `TestLongSessionStaysBounded`: last-ten-turn token peak exceeds the bound.
 - `TestLongSessionWithPartiallyCompliantModel`: view token peak exceeds window.
 - `TestOverflowLearningIsWiredIn`: armed floor follows configured rather than
-  provider-reported window.
+  provider-reported window. Fixed and restored on 2026-12-09 (see below).
 - `TestTierTwoIsUnreachableOnSmallWindows`: its limitation assertion fails
   because tier two does fire.
 
@@ -334,3 +335,85 @@ preserving the `PATCH-LICENSE` Apache-2.0 / MIT boundary.
   When `rg` is absent on `PATH` and opt-in is not set, Norma falls back to its
   pure-Go grep implementation with no network side effects.
 - `tool/ripgrep_test.go` verifies opt-in gating and pinned package metadata.
+
+## Typed provider errors, fail-closed tools, opt-in nudges, tool-aware noa prompt (2026-12-09)
+
+Local ARTEX work (no external source). Upstream bytes of every touched retained
+file remain recorded in `UPSTREAM-SHA256.json`, which this change does not edit
+(no repository check reads it).
+
+- Typed LLM error boundary. New `llm/errors.go`: `ErrorKind`, `APIError`
+  (`Provider`, `StatusCode`, `Code`, `Type`, `Message`, `Body`, `Kind`, `Err`),
+  `AsAPIError`, `ClassifyFields`, `Classify`, `IsQuotaExhaustedText`,
+  `NewHTTPError`. `APIError.Error()` keeps the legacy text byte-for-byte
+  (`<provider>: status <N>: <trimmed body>`, or `<provider>: <message>` in-band).
+  `ClassifyFields` uses structured code/type first, then status, then message
+  phrases; quota codes never win under 401/403/5xx. `Classify` trusts an
+  `APIError` and is the only place that parses legacy `status NNN` text for
+  untyped errors. `IsQuotaExhaustedText` carries the host's previous
+  quota-message semantics verbatim. `llm/retry.go` returns `NewHTTPError` for
+  non-200 responses and falls back to the built-in default client when
+  `Config.HTTPClient` is nil (previously a panic). In-band errors in
+  `anthropic.go` (Complete and stream), `openai.go` (Complete) and
+  `openai_responses.go` (Complete and stream) are typed and decode code/type;
+  the Responses stream also reads `response.failed`'s `response.error` and the
+  root `code`/`message` of an `error` event (previously reported as the
+  generic "stream error").
+- `compaction.IsOverflow` delegates to `llm.Classify`. `noaadapter`
+  `Compactor.IsOverflow` uses it and records the provider-reported window
+  (`overflowWindowFromError`: `APIError.Message`, then `Body`, then error text)
+  so `Reactive` arms against that window rather than the configured one.
+- `agentcore.NewSession` is fail-closed: nil `Options.Tools` yields no base
+  tools unless new `Options.UseDefaultTools` is true. Background-task tools
+  (TaskOutput/TaskStop/TaskList/Monitor) and the task manager are added only
+  when the final toolset contains `Bash` and background tasks are enabled.
+  NewSession no longer appends into the caller's `Tools` backing array.
+- New opt-ins `Options.TokenBudgetNudges` / `Options.TodoReminders`, mirrored on
+  `harness.QueryInput`. Default off: `TokenBudget > 0` alone no longer injects
+  the 90% keep-working nudge and non-nil `Todos` alone no longer injects the
+  todo reminder. The two existing `harness/stream_interruption_test.go` cases
+  that set `TokenBudget` now also set `TokenBudgetNudges` to keep their path.
+- noa archive guidance names only registered tools. `noa.Sections.Tools` and
+  `noa.NudgeSections.Tools` (new `noa/archive_access.go`,
+  `HowToCompressRulesFor`): Grep present gives the Grep example, else Bash gives
+  `Bash(command="grep -rn 'refresh token' <archive root>")`; Read present gives
+  Read, else Bash `cat`; neither Read nor Bash says the archives exist on disk
+  but are not readable in this session, with no tool names. A nil list keeps
+  the legacy text, so `BuildSystemPrompt(Sections{})` and `HowToCompressRules`
+  are byte-identical. `noaadapter.Enable` renders from `opts.Tools` at Enable
+  time (resolving nil Tools plus `UseDefaultTools` to `tool.DefaultTools()`
+  first) and passes the same names to nudges.
+- `tool/shell_session.go`, `tool/task.go`: whitespace-only gofmt (Go 1.27)
+  comment alignment so `gofmt -l .` is clean; no code change.
+
+Tests added: `llm/errors_test.go`, `agentcore/agentcore_test.go`,
+`harness/opt_in_nudges_test.go`, `noa/archive_access_test.go`,
+`noaadapter/enable_tools_test.go`.
+
+Upstream tests restored byte-identical from the Go module proxy
+(`github.com/Autumn-27/norma@v0.4.3`, origin hash
+`320ae32989da97dd91469bb89164cbfe87d83d5d`):
+
+- `llm/retry_config_test.go` (sha256 `a9c29a2c8111897d68d0e4c4338c4bbfef570c3577f96b6d070e9a0e3a159efe`),
+  including `TestDoStreamHonorsConfiguredRetries`.
+- `llm/openai_empty_retry_test.go` (sha256 `d439376048da4d44116fbffa3b5f927fd156eb4262fd73794cdd5df6a631244c`),
+  which defines `emptyStop` used by `retry_config_test.go`.
+- `noaadapter/overflow_test.go` (sha256 `655ad57592f946536868c08489fc56346faf3f3f13af23873573789aee156696`),
+  including `TestOverflowLearningIsWiredIn` (passes; its upstream `t.Skip`
+  branch is not taken).
+
+The manifest lists these three under `restored_upstream_tests` (removed from
+`omitted_upstream_tests`) and records the new local files and changed
+production paths above. Still omitted and still failing when
+re-run against this tree: `TestAdaptiveGrowthTracksTheWindow`,
+`TestSuppressionReleaseFitsInsideTheWindow` (`noa/pacing_test.go`),
+`TestLongSessionStaysBounded`, `TestLongSessionWithPartiallyCompliantModel`
+(`noaadapter/longsession_test.go`), `TestTierTwoIsUnreachableOnSmallWindows`
+(`noaadapter/tiering_test.go`).
+
+Follow-up in the same change: `llm.Classify`'s legacy-text fallback decodes the
+body after `status NNN:` with the same parser as `NewHTTPError`, so an untyped
+`"<prefix>: status 400: {"code":"invalid_prompt"}"` keeps its structured
+code; the content-policy phrase list is the four exact refusal codes
+(`cyber_policy`, `content_policy_violation`, `invalid_prompt`, `content_filter`)
+without looser words, matching the host's previous refusal matcher.
