@@ -66,7 +66,7 @@ func TestTokenBudgetAloneInjectsNoNudge(t *testing.T) {
 	}
 }
 
-// The opt-in keeps the original budget-continuation behaviour.
+// ablation-staged: explicit budget nudges retain the legacy continuation behavior.
 func TestTokenBudgetNudgesOptIn(t *testing.T) {
 	turns := 0
 	term := runQuery(t, QueryInput{Tools: tool.NewRegistry(), PermissionMode: permission.ModeBypass, TokenBudget: 10000, TokenBudgetNudges: true}, textModel(&turns))
@@ -141,7 +141,7 @@ func TestTodosAloneInjectNoReminder(t *testing.T) {
 	}
 }
 
-// The opt-in keeps the original reminder behaviour.
+// ablation-staged: periodic todo reminders remain available to callers that opt in.
 func TestTodoRemindersOptIn(t *testing.T) {
 	saw := false
 	runQuery(t, QueryInput{

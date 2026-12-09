@@ -2,10 +2,6 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -14,17 +10,7 @@ import (
 // carries stream:false (and no stream_options), and a single JSON response is
 // parsed into text + thinking + tool_use with usage and stop reason.
 func TestOpenAICompleteNonStreaming(t *testing.T) {
-	var gotBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			t.Errorf("path=%s", r.URL.Path)
-		}
-		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &gotBody)
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"choices":[{"message":{"content":"Hello","reasoning_content":"let me think","tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":4}}}`))
-	}))
-	defer srv.Close()
+	srv, requests := captureWire(t, "/chat/completions", wireJSON(`{"choices":[{"message":{"content":"Hello","reasoning_content":"let me think","tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":4}}}`))
 
 	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m"})
 	msg, stop, usage, err := p.Complete(context.Background(), CompletionRequest{Messages: []Message{UserText("go")}})
@@ -32,6 +18,7 @@ func TestOpenAICompleteNonStreaming(t *testing.T) {
 		t.Fatalf("Complete err: %v", err)
 	}
 	// Wire must be non-streaming.
+	gotBody := <-requests
 	if gotBody["stream"] != false {
 		t.Fatalf("stream=%v, want false", gotBody["stream"])
 	}
@@ -66,11 +53,7 @@ func TestOpenAICompleteNonStreaming(t *testing.T) {
 // empty completion — this is the failure mode that made flaky gateways look like
 // a silently "completed" empty turn on the streaming path.
 func TestOpenAICompleteErrorBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"error":{"message":"content filtered","type":"invalid_request_error"}}`))
-	}))
-	defer srv.Close()
+	srv := fixedWireServer(t, "/chat/completions", wireJSON(`{"error":{"message":"content filtered","type":"invalid_request_error"}}`))
 	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m"})
 	_, _, _, err := p.Complete(context.Background(), CompletionRequest{Messages: []Message{UserText("go")}})
 	if err == nil || !strings.Contains(err.Error(), "content filtered") {
@@ -80,23 +63,14 @@ func TestOpenAICompleteErrorBody(t *testing.T) {
 
 // TestAnthropicCompleteNonStreaming verifies the Messages API non-streaming path.
 func TestAnthropicCompleteNonStreaming(t *testing.T) {
-	var gotBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/messages" {
-			t.Errorf("path=%s", r.URL.Path)
-		}
-		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &gotBody)
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"type":"message","content":[{"type":"thinking","thinking":"hmm","signature":"sig"},{"type":"text","text":"Hi"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2}}`))
-	}))
-	defer srv.Close()
+	srv, requests := captureWire(t, "/v1/messages", wireJSON(`{"type":"message","content":[{"type":"thinking","thinking":"hmm","signature":"sig"},{"type":"text","text":"Hi"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2}}`))
 
-	p, _ := NewProvider(Config{Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "m", APIVersion: "2023-06-01"})
+	p, _ := NewProvider(Config{Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "m", APIVersion: DefaultAnthropicAPIVersion})
 	msg, stop, usage, err := p.Complete(context.Background(), CompletionRequest{Messages: []Message{UserText("go")}})
 	if err != nil {
 		t.Fatalf("Complete err: %v", err)
 	}
+	gotBody := <-requests
 	if gotBody["stream"] != false {
 		t.Fatalf("stream=%v, want false", gotBody["stream"])
 	}

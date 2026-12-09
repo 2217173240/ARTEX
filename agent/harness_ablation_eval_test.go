@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -418,7 +419,7 @@ func TestAblationMainAgentEvaluatorPropagation(t *testing.T) {
 	}
 	m := NewMainAgent(chatProv, "m", t.TempDir(), nil, 100000, 3)
 	m.SetEvaluatorGate(EvaluatorGate{Finding: ev})
-	d := (&w3MockDB{}).open(t)
+	d := strictDB(t, sqlStep{query: constraintsQuery, args: []driver.Value{int64(9)}})
 	reply, err := m.Chat(context.Background(), 1, 0, nil, d.Exploration(9), "test goal", "record finding", nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("MainAgent.Chat failed: %v", err)

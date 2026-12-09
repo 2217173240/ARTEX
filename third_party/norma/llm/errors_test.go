@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"syscall"
 	"testing"
@@ -73,6 +72,7 @@ func TestClassifyTypedErrorWins(t *testing.T) {
 	}
 }
 
+// ablation-staged: legacy providers may still return untyped errors.
 func TestClassifyLegacyTextFallback(t *testing.T) {
 	cases := []struct {
 		text       string
@@ -109,6 +109,7 @@ func TestClassifyLegacyTextFallback(t *testing.T) {
 	}
 }
 
+// ablation-staged: legacy quota errors can lack structured fields.
 func TestIsQuotaExhaustedText(t *testing.T) {
 	positive := []string{
 		`{"error":{"code":"insufficient_quota"}}`,
@@ -171,11 +172,7 @@ func TestNewHTTPErrorDecodesBodies(t *testing.T) {
 // The non-200 boundary returns the typed error with the legacy text intact,
 // and a Config built without NewProvider (nil HTTPClient) no longer panics.
 func TestDoStreamReturnsTypedHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(`{"error":{"message":"This model's maximum context length is 128000 tokens","type":"invalid_request_error","code":"context_length_exceeded"}}`))
-	}))
-	defer srv.Close()
+	srv := fixedWireServer(t, "/", wireError(http.StatusBadRequest, `{"error":{"message":"This model's maximum context length is 128000 tokens","type":"invalid_request_error","code":"context_length_exceeded"}}`))
 	cfg := Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m", MaxRetries: -1, RetryInterval: time.Millisecond}
 	_, err := doStream(context.Background(), cfg, srv.URL, []byte(`{}`), func(*http.Request) {}, "openai")
 	ae, ok := AsAPIError(err)
@@ -208,10 +205,11 @@ func TestProviderInBandErrorsAreTyped(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Write([]byte(tc.body))
-			}))
-			defer srv.Close()
+			reply := wireJSON(tc.body)
+			if tc.stream {
+				reply = wireSSE(tc.body)
+			}
+			srv := fixedWireServer(t, wirePath(t, tc.format), reply)
 			p, err := NewProvider(Config{Format: tc.format, BaseURL: srv.URL, APIKey: "k", Model: "m", EmptyResponseRetries: -1})
 			if err != nil {
 				t.Fatal(err)

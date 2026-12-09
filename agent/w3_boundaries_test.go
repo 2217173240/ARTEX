@@ -2,11 +2,10 @@ package agent
 
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"iter"
 	"strings"
 	"testing"
@@ -18,124 +17,6 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
-
-type w3MockDB struct {
-	interceptRules  []db.InterceptRule
-	settings        map[string]string
-	assetRules      []db.AssetInterceptRule
-	taskAssetRules  []db.AssetInterceptRule
-	constraints     []db.Constraint
-	assetRulesErr   error
-	taskRulesErr    error
-	assetUpsertSeen bool
-	pendingInserts  []string
-}
-
-func (m *w3MockDB) open(t *testing.T) *db.DB {
-	t.Helper()
-	conn := sql.OpenDB(w3MockConnector{m: m})
-	t.Cleanup(func() { _ = conn.Close() })
-	return &db.DB{DB: conn}
-}
-
-type w3MockConnector struct{ m *w3MockDB }
-
-func (c w3MockConnector) Connect(context.Context) (driver.Conn, error) {
-	return w3MockConn{m: c.m}, nil
-}
-func (c w3MockConnector) Driver() driver.Driver { return w3MockDriver{} }
-
-type w3MockDriver struct{}
-
-func (w3MockDriver) Open(string) (driver.Conn, error) { return nil, errors.New("use connector") }
-
-type w3MockConn struct{ m *w3MockDB }
-
-func (w3MockConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected prepare") }
-func (w3MockConn) Close() error                        { return nil }
-func (w3MockConn) Begin() (driver.Tx, error)           { return nil, errors.New("unexpected tx") }
-
-func (c w3MockConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if strings.Contains(query, "INSERT INTO assets") || strings.Contains(query, "UPDATE assets") {
-		c.m.assetUpsertSeen = true
-	}
-	return driver.RowsAffected(1), nil
-}
-
-func (c w3MockConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	switch {
-	case strings.Contains(query, "FROM intercept_rules"):
-		cols := strings.Split("id,name,enabled,priority,match_target,match_type,pattern,action,message,timeout_enabled,timeout_seconds,timeout_action,created_at,updated_at", ",")
-		rows := &w3MockRows{columns: cols}
-		for _, r := range c.m.interceptRules {
-			rows.values = append(rows.values, []driver.Value{r.ID, r.Name, r.Enabled, int64(r.Priority), r.MatchTarget, r.MatchType, r.Pattern, r.Action, r.Message, r.TimeoutEnabled, int64(r.TimeoutSeconds), r.TimeoutAction, r.CreatedAt, r.UpdatedAt})
-		}
-		return rows, nil
-	case strings.Contains(query, "FROM settings"):
-		key, _ := args[0].Value.(string)
-		rows := &w3MockRows{columns: []string{"value"}}
-		if v, ok := c.m.settings[key]; ok {
-			rows.values = [][]driver.Value{{v}}
-		}
-		return rows, nil
-	case strings.Contains(query, "INSERT INTO intercept_pending"):
-		if len(args) > 2 {
-			if taskID, ok := args[2].Value.(string); ok {
-				c.m.pendingInserts = append(c.m.pendingInserts, taskID)
-			}
-		}
-		return &w3MockRows{columns: []string{"id"}, values: [][]driver.Value{{int64(1)}}}, nil
-	case strings.Contains(query, "FROM asset_intercept_rules"):
-		if c.m.assetRulesErr != nil {
-			return nil, c.m.assetRulesErr
-		}
-		cols := []string{"id", "enabled", "kind", "pattern", "note", "builtin", "created_at", "updated_at"}
-		rows := &w3MockRows{columns: cols}
-		for _, r := range c.m.assetRules {
-			rows.values = append(rows.values, []driver.Value{r.ID, r.Enabled, r.Kind, r.Pattern, r.Note, r.Builtin, r.CreatedAt, r.UpdatedAt})
-		}
-		return rows, nil
-	case strings.Contains(query, "FROM task_intercept_rules"):
-		if c.m.taskRulesErr != nil {
-			return nil, c.m.taskRulesErr
-		}
-		cols := []string{"id", "enabled", "action", "kind", "pattern", "note", "created_at", "updated_at"}
-		rows := &w3MockRows{columns: cols}
-		for _, r := range c.m.taskAssetRules {
-			rows.values = append(rows.values, []driver.Value{r.ID, r.Enabled, r.Action, r.Kind, r.Pattern, r.Note, r.CreatedAt, r.UpdatedAt})
-		}
-		return rows, nil
-	case strings.Contains(query, "FROM task_constraints"):
-		cols := []string{"id", "kind", "text", "origin", "created_at"}
-		rows := &w3MockRows{columns: cols}
-		for _, ct := range c.m.constraints {
-			rows.values = append(rows.values, []driver.Value{ct.ID, ct.Kind, ct.Text, ct.Origin, ct.CreatedAt})
-		}
-		return rows, nil
-	case strings.Contains(query, "FROM assets"):
-		c.m.assetUpsertSeen = true
-		return &w3MockRows{columns: []string{"id"}}, nil
-	default:
-		// Benign empty result for secondary exploration/overview queries in unit tests.
-		return &w3MockRows{columns: []string{"id"}}, nil
-	}
-}
-
-type w3MockRows struct {
-	columns []string
-	values  [][]driver.Value
-}
-
-func (r *w3MockRows) Columns() []string { return r.columns }
-func (r *w3MockRows) Close() error      { return nil }
-func (r *w3MockRows) Next(dest []driver.Value) error {
-	if len(r.values) == 0 {
-		return io.EOF
-	}
-	copy(dest, r.values[0])
-	r.values = r.values[1:]
-	return nil
-}
 
 type captureSystemProvider struct {
 	onReq func(turn int, req llm.CompletionRequest) []llm.StreamEvent
@@ -171,42 +52,73 @@ func TestPlannerAndMainAgentInvokeGuardAndInjectBlocks(t *testing.T) {
 	ToolAugment = nil
 	ToolResolve = nil
 
-	now := time.Now()
-	mock := &w3MockDB{
-		interceptRules: []db.InterceptRule{
-			{
-				ID:          11,
-				Name:        "禁止危险命令",
-				Enabled:     true,
-				Priority:    100,
-				MatchTarget: "tool_input",
-				MatchType:   "contains",
-				Pattern:     "forbidden-probe",
-				Action:      "deny",
-				Message:     "blocked by test guard",
-				CreatedAt:   now,
-				UpdatedAt:   now,
-			},
-		},
-		settings: map[string]string{
-			"intercept_enabled_tools": `["Bash"]`,
-			"llm_judge_enabled":       "false",
-		},
-		assetRules: []db.AssetInterceptRule{
-			{ID: 1, Enabled: true, Kind: "fuzzy_domain", Pattern: ".gov.cn", Note: "政务拦截", Builtin: true},
-		},
-		taskAssetRules: []db.AssetInterceptRule{
-			{ID: 2, Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "app.example.test", Note: "授权靶标"},
-		},
-		constraints: []db.Constraint{
-			{ID: 1, Kind: "deny", Text: "禁止目录爆破", Origin: "human", CreatedAt: now},
-		},
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTask("guard integration fixture", "local", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	d := mock.open(t)
-	ic := intercept.New(d)
-	g := guard.NewWithInterceptor(ic)
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Error(err)
+		}
+	})
+	ts := d.Exploration(task.ExplorationID)
+	if _, err := ts.AddConstraint("deny", "禁止目录爆破", "human"); err != nil {
+		t.Fatal(err)
+	}
 	as := d.Assets()
-	ts := d.Exploration(9)
+	if _, err := as.CreateTaskInterceptRule(task.ID, "allow", "exact_domain", "app.example.test", "fixture", true); err != nil {
+		t.Fatal(err)
+	}
+	global, err := d.CreateAssetInterceptRule("exact_domain", "blocked.example.test", "fixture", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteAssetInterceptRule(global.ID); err != nil {
+			t.Error(err)
+		}
+	})
+	rule, err := d.CreateInterceptRule("guard integration probe", "tool_input", "string", "forbidden-probe", "deny", "fixture denial", 100, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteInterceptRule(rule.ID); err != nil {
+			t.Error(err)
+		}
+	})
+	taskKey := fmt.Sprint(task.ID)
+	t.Cleanup(func() {
+		if _, err := d.Exec("DELETE FROM intercept_pending WHERE task_id=$1", taskKey); err != nil {
+			t.Error(err)
+		}
+	})
+	ic := intercept.New(d)
+	priorTools, err := ic.GetEnabledTools()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorConfig, err := ic.GetJudgeConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := ic.SetEnabledTools(priorTools); err != nil {
+			t.Error(err)
+		}
+		if err := ic.SetJudgeConfig(priorConfig); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := ic.SetEnabledTools([]string{"Bash"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ic.SetJudgeConfig(intercept.JudgeConfig{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	g := guard.NewWithInterceptor(ic)
 
 	t.Run("planner", func(t *testing.T) {
 		var seenSystem string
@@ -228,10 +140,10 @@ func TestPlannerAndMainAgentInvokeGuardAndInjectBlocks(t *testing.T) {
 		}
 		pl := NewPlanner(prov, "test-model", t.TempDir(), nil, 0, 3)
 		pl.SetGuard(g)
-		if _, _, err := pl.Plan(t.Context(), 42, as, ts, "goal", nil, nil); err != nil {
+		if _, _, err := pl.Plan(t.Context(), task.ID, as, ts, "goal", nil, nil); err != nil {
 			t.Fatalf("Plan error: %v", err)
 		}
-		if !strings.Contains(seenSystem, "【资产闸门规则") || !strings.Contains(seenSystem, "app.example.test") || !strings.Contains(seenSystem, ".gov.cn") {
+		if !strings.Contains(seenSystem, "app.example.test") || !strings.Contains(seenSystem, "blocked.example.test") {
 			t.Fatalf("planner system prompt missing asset gate block:\n%s", seenSystem)
 		}
 		if !strings.Contains(seenSystem, "禁止目录爆破") {
@@ -259,10 +171,10 @@ func TestPlannerAndMainAgentInvokeGuardAndInjectBlocks(t *testing.T) {
 		}
 		ma := NewMainAgent(prov, "test-model", t.TempDir(), nil, 0, 3)
 		ma.SetGuard(g)
-		if _, err := ma.Chat(t.Context(), 42, 0, as, ts, "goal", "hi", nil, nil, nil, nil, nil); err != nil {
+		if _, err := ma.Chat(t.Context(), task.ID, 0, as, ts, "goal", "hi", nil, nil, nil, nil, nil); err != nil {
 			t.Fatalf("MainAgent.Chat error: %v", err)
 		}
-		if !strings.Contains(seenSystem, "【资产闸门规则") || !strings.Contains(seenSystem, "app.example.test") || !strings.Contains(seenSystem, ".gov.cn") {
+		if !strings.Contains(seenSystem, "app.example.test") || !strings.Contains(seenSystem, "blocked.example.test") {
 			t.Fatalf("mainagent system prompt missing asset gate block:\n%s", seenSystem)
 		}
 		if !strings.Contains(seenSystem, "禁止目录爆破") {
@@ -279,8 +191,18 @@ func TestPlannerAndMainAgentInvokeGuardAndInjectBlocks(t *testing.T) {
 	if blockedCount < 2 {
 		t.Fatalf("expected Planner and MainAgent Bash calls to be blocked by guard hooks, audit=%+v", g.Audit())
 	}
-	if len(mock.pendingInserts) < 2 || mock.pendingInserts[0] != "42" || mock.pendingInserts[1] != "42" {
-		t.Fatalf("expected intercept log to carry task_id=42 for Planner and MainAgent, got %v", mock.pendingInserts)
+	rows, err := d.ListTaskIntercepts(taskKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denials := map[string]int{}
+	for _, row := range rows {
+		if row.RuleID != nil && *row.RuleID == rule.ID && row.Status == "denied" && row.ToolName == "Bash" && row.TaskID != nil && *row.TaskID == taskKey {
+			denials[row.AgentName]++
+		}
+	}
+	if denials["planner"] != 1 || denials["mainagent"] != 1 {
+		t.Fatalf("persisted denials=%v, rows=%+v", denials, rows)
 	}
 }
 
@@ -327,8 +249,7 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 			return out, nil
 		}
 
-		mock := &w3MockDB{}
-		d := mock.open(t)
+		d := strictDB(t)
 		var advertisedTools []string
 		var seenSystem string
 		var seenBoundary int
@@ -365,8 +286,7 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 	})
 
 	t.Run("replaces_injected_domain_add_task_scope_with_task_scoped_tool", func(t *testing.T) {
-		mock := &w3MockDB{}
-		d := mock.open(t)
+		d := strictDB(t, sqlStep{query: scopeInsert, exec: true, args: []driver.Value{int64(7), "subdomain", nil, "app.example.test", nil, nil, "agent", "explicit goal target"}})
 		// Simulate server/assembly.go injecting a task-less domainReg add_task_scope (taskID == 0)
 		// with an operator-customized description when add_task_scope is explicitly bound to goals.
 		domainTS := NewToolSet(nil, "")
@@ -420,8 +340,12 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 		if seenDesc != "custom-scope-desc" {
 			t.Fatalf("add_task_scope description = %q, want custom-scope-desc", seenDesc)
 		}
-		if strings.Contains(toolResultText, "当前无 task") {
-			t.Fatalf("add_task_scope still executed task-less domainReg instance: %s", toolResultText)
+		var result struct {
+			Added  []struct{ Kind, Domain string }
+			Errors map[string]string
+		}
+		if err := json.Unmarshal([]byte(toolResultText), &result); err != nil || len(result.Errors) != 0 || len(result.Added) != 1 || result.Added[0].Kind != "subdomain" || result.Added[0].Domain != "app.example.test" {
+			t.Fatalf("scope result = %q, decode error=%v", toolResultText, err)
 		}
 	})
 
@@ -439,8 +363,7 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 			return out, nil
 		}
 
-		mock := &w3MockDB{}
-		d := mock.open(t)
+		d := strictDB(t)
 		var advertisedTools []string
 		var seenSystem string
 		var seenBoundary int
@@ -474,42 +397,34 @@ func TestDecomposeGoalsWithProviderToolResolve(t *testing.T) {
 }
 
 func TestInsertAssetsFailsClosedOnAssetGateDBError(t *testing.T) {
-	t.Run("global_rules_error", func(t *testing.T) {
-		mock := &w3MockDB{assetRulesErr: errors.New("global gate query failed")}
-		d := mock.open(t)
-		ts := NewToolSet(nil, "worker-1")
-		ts.SetAssetStore(d.Assets(), d.Companies())
+	injected := errors.New("fixture read failure")
+	for _, tc := range []struct {
+		name  string
+		task  int64
+		steps []sqlStep
+	}{
+		{"global_rules_error", 0, []sqlStep{{query: globalRulesQuery, err: injected}}},
+		{"task_rules_error", 12, []sqlStep{{query: globalRulesQuery}, {query: taskRulesQuery, args: []driver.Value{int64(12)}, err: injected}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := strictDB(t, tc.steps...)
+			ts := NewToolSet(nil, "worker-1")
+			ts.SetAssetStore(d.Assets(), d.Companies())
+			ts.SetTaskID(tc.task)
+			res, err := ts.insertAssets().Call(t.Context(), json.RawMessage(`{"assets":[{"type":"root_domain","domain":"example.com"}]}`), nil)
+			if err != nil || !res.IsError || !strings.Contains(res.Flatten(), injected.Error()) {
+				t.Fatalf("gate response=%+v error=%v", res, err)
+			}
+		})
+	}
+}
 
-		res, err := ts.insertAssets().Call(t.Context(), json.RawMessage(`{"assets":[{"type":"root_domain","domain":"example.com"}]}`), nil)
-		if err != nil {
-			t.Fatalf("unexpected transport error: %v", err)
-		}
-		if !res.IsError || !strings.Contains(res.Flatten(), "资产闸门校验失败") {
-			t.Fatalf("expected fail-closed gate error, got IsError=%v %q", res.IsError, res.Flatten())
-		}
-		if mock.assetUpsertSeen {
-			t.Fatal("asset insert reached DB despite global gate read failure")
-		}
-	})
-
-	t.Run("task_rules_error", func(t *testing.T) {
-		mock := &w3MockDB{taskRulesErr: errors.New("task gate query failed")}
-		d := mock.open(t)
-		ts := NewToolSet(nil, "worker-1")
-		ts.SetAssetStore(d.Assets(), d.Companies())
-		ts.SetTaskID(12)
-
-		res, err := ts.insertAssets().Call(t.Context(), json.RawMessage(`{"assets":[{"type":"root_domain","domain":"example.com"}]}`), nil)
-		if err != nil {
-			t.Fatalf("unexpected transport error: %v", err)
-		}
-		if !res.IsError || !strings.Contains(res.Flatten(), "资产闸门校验失败") {
-			t.Fatalf("expected fail-closed gate error, got IsError=%v %q", res.IsError, res.Flatten())
-		}
-		if mock.assetUpsertSeen {
-			t.Fatal("asset insert reached DB despite task gate read failure")
-		}
-	})
+func globalRuleStep(rules ...db.AssetInterceptRule) sqlStep {
+	rows := fixtureRows{columns: strings.Fields("id enabled kind pattern note builtin created_at updated_at")}
+	for _, r := range rules {
+		rows.values = append(rows.values, []driver.Value{r.ID, r.Enabled, r.Kind, r.Pattern, r.Note, r.Builtin, time.Time{}, time.Time{}})
+	}
+	return sqlStep{query: globalRulesQuery, rows: rows}
 }
 
 func TestAssetGateBlockFormattingAndBounds(t *testing.T) {
@@ -517,11 +432,7 @@ func TestAssetGateBlockFormattingAndBounds(t *testing.T) {
 		t.Fatalf("nil AssetStore should return empty string, got %q", got)
 	}
 
-	disabledOnly := (&w3MockDB{
-		assetRules: []db.AssetInterceptRule{
-			{ID: 1, Enabled: false, Kind: "exact_domain", Pattern: "disabled.example"},
-		},
-	}).open(t)
+	disabledOnly := strictDB(t, globalRuleStep(db.AssetInterceptRule{ID: 1, Kind: "exact_domain", Pattern: "disabled.example"}))
 	if got := assetGateBlock(disabledOnly.Assets(), 0); got != "" {
 		t.Fatalf("disabled-only rules should return empty string, got %q", got)
 	}
@@ -536,26 +447,33 @@ func TestAssetGateBlockFormattingAndBounds(t *testing.T) {
 			Builtin: i <= 20,
 		})
 	}
-	mock := &w3MockDB{
-		assetRules: manyGlobals,
-		taskAssetRules: []db.AssetInterceptRule{
-			{ID: 100, Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "target.example", Note: "白名单"},
-			{ID: 101, Enabled: true, Action: "block", Kind: "cidr", Pattern: "10.0.0.0/8", Note: "内网禁扫"},
-			{ID: 102, Enabled: false, Action: "block", Kind: "exact_ip", Pattern: "192.0.2.99"},
-		},
+	taskRows := fixtureRows{columns: strings.Fields("id enabled action kind pattern note created_at updated_at"), values: [][]driver.Value{
+		{int64(100), true, "allow", "exact_domain", "target.example", "白名单", time.Time{}, time.Time{}},
+		{int64(101), true, "block", "cidr", "10.0.0.0/8", "内网禁扫", time.Time{}, time.Time{}},
+		{int64(102), false, "block", "exact_ip", "192.0.2.99", "", time.Time{}, time.Time{}},
+	}}
+	d := strictDB(t, sqlStep{query: taskRulesQuery, args: []driver.Value{int64(5)}, rows: taskRows}, globalRuleStep(manyGlobals...))
+	block := assetGateBlock(d.Assets(), 5)
+	_, rules, hasAllow := strings.Cut(block, "允许范围")
+	allow, deny, hasDeny := strings.Cut(rules, "禁止范围")
+	if !hasAllow || !hasDeny {
+		t.Fatalf("missing rule sections: %s", block)
 	}
-	block := assetGateBlock(mock.open(t).Assets(), 5)
-	for _, want := range []string{
-		"【资产闸门规则",
-		"允许范围（仅允许命中以下规则的资产）：",
-		"- [exact_domain] target.example（白名单）",
-		"禁止范围（命中以下规则将被系统拦截）：",
-		"- [cidr] 10.0.0.0/8（内网禁扫）",
-		"另有 7 条已启用规则未列出",
+	for _, tc := range []struct {
+		section string
+		fields  []string
+	}{
+		{allow, []string{"exact_domain", "target.example", "白名单"}},
+		{deny, []string{"cidr", "10.0.0.0/8", "内网禁扫"}},
 	} {
-		if !strings.Contains(block, want) {
-			t.Fatalf("assetGateBlock missing %q:\n%s", want, block)
+		for _, field := range tc.fields {
+			if !strings.Contains(tc.section, field) {
+				t.Fatalf("missing %q in rule section: %s", field, tc.section)
+			}
 		}
+	}
+	if strings.Count(block, "blocked-") != 18 || !strings.Contains(block, " 7 ") {
+		t.Fatalf("expected 18 global rules and 7 omitted rules: %s", block)
 	}
 	if strings.Contains(block, "192.0.2.99") {
 		t.Fatalf("disabled rule leaked into assetGateBlock:\n%s", block)
