@@ -1,5 +1,7 @@
 import ts from "typescript";
 
+import * as approvalHistory from "./approval-history.ts";
+import * as approvalQueue from "./approval-queue.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -27,8 +29,6 @@ function loadTS(filename, context = {}, cache = new Map()) {
   return module.exports;
 }
 
-const approvalHistory = loadTS(path.join(libDir, "approval-history.ts"));
-const approvalQueue = loadTS(path.join(libDir, "approval-queue.ts"));
 const { approvalRemainingSeconds, isRowDeciding, addDecidingId, removeDecidingId } = approvalQueue;
 
 test("approvalRemainingSeconds computes active, approaching, expired, disabled, and invalid timestamps", () => {
@@ -230,6 +230,12 @@ function queueHarness(options = {}) {
     Fragment: React.Fragment,
   };
 
+  const visibilityPoll = loadTS(path.join(libDir, "visibility-poll.ts"), {
+    document: doc,
+    setInterval: (callback, delay) => schedule(callback, delay, true),
+    clearInterval: (id) => timers.delete(id),
+  });
+
   const module = loadTS(path.join(libDir, "../components/approval-records.tsx"), {
     require: (name) =>
       ({
@@ -241,11 +247,12 @@ function queueHarness(options = {}) {
         "@/lib/chat-send-mode": {
           isImeComposing: (e) => Boolean(e?.nativeEvent?.isComposing || e?.nativeEvent?.keyCode === 229),
         },
-        "@/lib/i18n": { useI18n: () => ({ t: translateUI }) },
+        "@/lib/i18n": { useI18n: () => ({ t: translateUI }), getActiveLocale: () => "zh-CN", tActive: translateUI },
         "@/lib/utils": {
           cn: (...values) => values.filter(Boolean).join(" "),
           copyText: async () => true,
         },
+        "@/lib/visibility-poll": visibilityPoll,
         sonner: {
           toast: {
             success: (msg) => toastMessages.success.push(msg),

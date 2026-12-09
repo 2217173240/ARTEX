@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+
+	"github.com/Autumn-27/norma/llm"
 )
 
 // overflowState remembers what a context-overflow error taught us.
@@ -63,6 +65,24 @@ var windowPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)context (?:window|length) (?:of|is) (\d+)`),
 	regexp.MustCompile(`(?i)max(?:imum)?[ _-]?tokens?[^0-9]{0,20}(\d{4,})`),
 	regexp.MustCompile(`(?i)limit(?:ed)? to (\d{4,}) tokens`),
+}
+
+// overflowWindowFromError extracts the provider-reported window from an
+// overflow error. A typed llm.APIError is read from its structured Message,
+// then its raw Body; only an untyped error falls back to its text.
+func overflowWindowFromError(err error) int {
+	if err == nil {
+		return 0
+	}
+	if ae, ok := llm.AsAPIError(err); ok {
+		if n := ParseOverflowWindow(ae.Message); n > 0 {
+			return n
+		}
+		if n := ParseOverflowWindow(ae.Body); n > 0 {
+			return n
+		}
+	}
+	return ParseOverflowWindow(err.Error())
 }
 
 // ParseOverflowWindow extracts a context window size from an error message.

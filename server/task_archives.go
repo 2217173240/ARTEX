@@ -67,7 +67,7 @@ func (s *Server) startTaskArchiveWorker() {
 				log.Printf("[task-archive] worker: %v", err)
 			}
 			select {
-			case <-s.ctx.Done():
+			case <-s.lifecycleCtx().Done():
 				return
 			case <-s.archiveWake:
 			case <-ticker.C:
@@ -88,7 +88,7 @@ func (s *Server) notifyTaskArchiveWorker() {
 }
 
 func (s *Server) runOneTaskArchiveJob() error {
-	job, err := s.m.pg.ClaimTaskArchiveJob(s.ctx)
+	job, err := s.m.pg.ClaimTaskArchiveJob(s.lifecycleCtx())
 	if err != nil || job == nil {
 		return err
 	}
@@ -126,7 +126,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}
 	}()
 	s.cancelTaskChat(taskID, agent.AbortTaskDeleted)
-	drainCtx, cancel := context.WithTimeout(s.ctx, taskDeleteDrainTimeout)
+	drainCtx, cancel := context.WithTimeout(s.lifecycleCtx(), taskDeleteDrainTimeout)
 	defer cancel()
 	if err := s.waitTaskQuiescent(drainCtx, taskID); err != nil {
 		return errors.New("任务仍有运行中的 Agent，请先暂停后重试归档")
@@ -185,7 +185,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	if err = s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
+	if err = s.evidenceStore().CopySnapshots(s.lifecycleCtx(), evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
@@ -284,7 +284,7 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	return s.evidenceStore().WithInstalledSnapshots(s.ctx, evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
+	return s.evidenceStore().WithInstalledSnapshots(s.lifecycleCtx(), evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
 		return s.restoreTaskArchivePayload(job, &snapshot, extracted)
 	})
 }
@@ -388,7 +388,7 @@ func (s *Server) loadRestoredTask(taskID int64) {
 		s.engine.Pause(id, agent.AbortPausedOnReload)
 	}
 	if !isTerminalStatus(lifecycle.Status) {
-		s.engine.startDeadlineCoordinator(s.ctx, restored)
+		s.engine.startDeadlineCoordinator(s.lifecycleCtx(), restored)
 	}
 }
 
@@ -513,7 +513,7 @@ func (s *Server) queueTaskArchiveDelete(w http.ResponseWriter, r *http.Request) 
 func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) {
 	var request archiveBatchRequest
 	if err := decode(w, r, &request); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	parsed := normalizeBatchTaskIDs(request.TaskIDs)
@@ -553,7 +553,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Request, action string) {
 	var request archiveBatchRequest
 	if err := decode(w, r, &request); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	ids, err := normalizeArchiveIDs(request.ArchiveIDs)

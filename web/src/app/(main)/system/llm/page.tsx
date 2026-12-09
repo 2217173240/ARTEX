@@ -1,8 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-import { DeleteConfirmation } from "@/components/delete-confirmation";
-
 import * as React from "react";
 
 import {
@@ -18,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { DeleteConfirmation } from "@/components/delete-confirmation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -30,8 +28,10 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 
@@ -102,7 +102,10 @@ function healthOf(p: LLMProfile, m: LLMPoolMember | undefined, uiText: ReturnTyp
       hint: m.last_error,
     };
   }
-  return { label: uiText("正常"), cls: "border-emerald-600/50 text-emerald-700 dark:border-emerald-500/50 dark:text-emerald-400" };
+  return {
+    label: uiText("正常"),
+    cls: "border-emerald-600/50 text-emerald-700 dark:border-emerald-500/50 dark:text-emerald-400",
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -126,8 +129,7 @@ function PoolSheet({
   // 冷却倒计时是后端算出的剩余秒数——抽屉开着且有配置不正常时才定时拉，让它走起来。
   React.useEffect(() => {
     if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
-    const t = setInterval(() => void onReload(), 10_000);
-    return () => clearInterval(t);
+    return startVisibilityPoll(onReload, 10_000, { immediate: false });
   }, [open, pool, onReload]);
 
   async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {
@@ -248,7 +250,10 @@ function PoolSheet({
                         </span>
                         <span className="font-medium">{m.name}</span>
                         {m.active && (
-                          <Badge variant="outline" className="border-amber-500/50 text-amber-800 dark:border-amber-400/50 dark:text-amber-400">
+                          <Badge
+                            variant="outline"
+                            className="border-amber-500/50 text-amber-800 dark:border-amber-400/50 dark:text-amber-400"
+                          >
                             {uiText("激活")}
                           </Badge>
                         )}
@@ -490,7 +495,10 @@ function ProfileSheet({
           <SheetTitle className="flex items-center gap-2">
             {isNew ? uiText("新建模型配置") : uiText("编辑：{v0}", { v0: profile?.name })}
             {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-500/50 text-amber-800 dark:border-amber-400/50 dark:text-amber-400">
+              <Badge
+                variant="outline"
+                className="border-amber-500/50 text-amber-800 dark:border-amber-400/50 dark:text-amber-400"
+              >
                 {uiText("激活中")}
               </Badge>
             )}
@@ -901,7 +909,10 @@ export default function LLMPage() {
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
             <ZapIcon /> {uiText("轮询配置")}
             {poolOn && (
-              <Badge variant="outline" className="ml-1 border-emerald-600/50 text-emerald-700 dark:border-emerald-500/50 dark:text-emerald-400">
+              <Badge
+                variant="outline"
+                className="ml-1 border-emerald-600/50 text-emerald-700 dark:border-emerald-500/50 dark:text-emerald-400"
+              >
                 {uiText("已开启")}
               </Badge>
             )}
@@ -923,7 +934,6 @@ export default function LLMPage() {
             {profiles.map((p) => {
               const h = healthOf(p, health.get(p.id), uiText);
               return (
-                // biome-ignore lint/a11y/useSemanticElements: 卡片内含自己的操作按钮，用原生 <button> 会造成按钮嵌套（非法 HTML）
                 <Card
                   key={p.id}
                   role="button"
@@ -1005,16 +1015,22 @@ export default function LLMPage() {
                       >
                         {p.is_default ? uiText("已激活") : uiText("设为激活")}
                       </Button>
-                      <DeleteConfirmation name={p.name} description={uiText("模型配置将被移除；引用它的任务配置链和回退选择会调整，可能影响现有任务。当前激活的配置不能删除。")} onConfirm={() => remove(p)}>
-                      <Button
-                        size="icon"
-                        variant="outline"
-                        disabled={p.is_default}
-                        aria-label={uiText("删除配置")}
-                        onClick={(e) => e.stopPropagation()}
+                      <DeleteConfirmation
+                        name={p.name}
+                        description={uiText(
+                          "模型配置将被移除；引用它的任务配置链和回退选择会调整，可能影响现有任务。当前激活的配置不能删除。",
+                        )}
+                        onConfirm={() => remove(p)}
                       >
-                        <Trash2Icon className="text-destructive" />
-                      </Button>
+                        <Button
+                          size="icon"
+                          variant="outline"
+                          disabled={p.is_default}
+                          aria-label={uiText("删除配置")}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Trash2Icon className="text-destructive" />
+                        </Button>
                       </DeleteConfirmation>
                     </div>
                   </CardContent>

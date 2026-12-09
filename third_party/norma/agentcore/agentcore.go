@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,8 +37,13 @@ type Options struct {
 	AppendSystemPrompt []string
 	DynamicBoundary    int
 
-	// Tools the agent may call. Defaults to tool.DefaultTools().
+	// Tools the agent may call. Fail-closed: nil means NO base tools unless
+	// UseDefaultTools is set. Feature options (Plan, Memory, Skills, WebFetch,
+	// WebSearch, Todos, AskUser, DeferredTools) still add their own tools.
 	Tools []tool.CoreTool
+	// UseDefaultTools, when true and Tools is nil, uses tool.DefaultTools() as
+	// the base toolset. Ignored when Tools is non-nil.
+	UseDefaultTools bool
 
 	// DeferredTools names tools whose schemas are withheld from the model (only
 	// their names surface, e.g. via tool.RenderDeferredToolsBlock placed in the
@@ -180,20 +186,27 @@ type Options struct {
 	// back via Session.SessionID).
 	SessionID string
 
-	// TokenBudget, when > 0, lets the agent keep working (with budget nudges)
-	// after it would otherwise stop, until ~90% of the output-token budget or
-	// diminishing returns.
+	// TokenBudget is the output-token budget for budget nudges. It has no
+	// effect unless TokenBudgetNudges is also set.
 	TokenBudget int
+	// TokenBudgetNudges, when true with TokenBudget > 0, lets the agent keep
+	// working (with "keep going" nudges) after it would otherwise stop, until
+	// ~90% of the output-token budget or diminishing returns. Default off.
+	TokenBudgetNudges bool
+	// TodoReminders, when true with Todos set, re-surfaces the todo list as a
+	// <system-reminder> after the model goes 10 turns without TodoWrite.
+	// Default off: Todos alone only adds the TodoWrite tool.
+	TodoReminders bool
 	// EscalateMaxTokens retries a max_tokens truncation with a raised output cap
 	// before falling back to resume-recovery.
 	EscalateMaxTokens bool
 
 	// DisableBackgroundTasks, when true, prevents the SDK from injecting the
 	// background-task management tools (TaskOutput, TaskStop, TaskList, Monitor)
-	// into this session's registry. Use for focused single-purpose agents (e.g.
-	// goal decomposers, structured-output callers) that should only see the tools
-	// explicitly provided in Options.Tools. The global AGENT_CORE_DISABLE_BACKGROUND_TASKS
-	// env var disables them for every session; this field is the per-session equivalent.
+	// into this session's registry. Those tools and the task manager are only
+	// ever added when the final toolset contains Bash (the only tool that starts
+	// background tasks). The global AGENT_CORE_DISABLE_BACKGROUND_TASKS env var
+	// disables them for every session; this field is the per-session equivalent.
 	DisableBackgroundTasks bool
 
 	// NonStreaming runs every model call as a single non-streaming request
@@ -246,10 +259,11 @@ type Session struct {
 	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
 }
 
-// NewSession builds a Session, applying defaults.
+// NewSession builds a Session. The base toolset is fail-closed: nil
+// Options.Tools yields no base tools unless Options.UseDefaultTools is set.
 func NewSession(opts Options) *Session {
-	tools := opts.Tools
-	if tools == nil {
+	tools := append([]tool.CoreTool(nil), opts.Tools...)
+	if opts.Tools == nil && opts.UseDefaultTools {
 		tools = tool.DefaultTools()
 	}
 	if opts.PermissionMode == "" {
@@ -312,9 +326,11 @@ func NewSession(opts Options) *Session {
 		s.sessionID = transcript.NewSessionID()
 	}
 	// Background task execution: a per-session manager plus the tools that read and
-	// control it. Disabled by the global AGENT_CORE_DISABLE_BACKGROUND_TASKS env var
-	// or by setting Options.DisableBackgroundTasks for this session only.
-	if !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
+	// control it. Monitor starts a shell, so automatic background tools require
+	// a directly available Bash grant.
+	directBash := hasTool(tools, bashToolName) && !slices.Contains(opts.DeferredTools, bashToolName) &&
+		!permission.MatchesRule(opts.DisallowedTools, bashToolName)
+	if directBash && !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
 		if mgr, err := tool.NewManager(s.sessionID); err == nil {
 			s.tasks = mgr
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
@@ -337,6 +353,18 @@ func NewSession(opts Options) *Session {
 		s.writer = s.store.NewWriter(s.sessionID, "")
 	}
 	return s
+}
+
+// bashToolName is the registered name of tool.NewBash.
+const bashToolName = "Bash"
+
+func hasTool(tools []tool.CoreTool, name string) bool {
+	for _, t := range tools {
+		if t != nil && t.Name() == name {
+			return true
+		}
+	}
+	return false
 }
 
 // Close releases session resources, killing any background tasks and removing
@@ -517,6 +545,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		Hooks:              s.opts.Hooks,
 		Compactor:          s.compactor,
 		TokenBudget:        s.opts.TokenBudget,
+		TokenBudgetNudges:  s.opts.TokenBudgetNudges,
+		TodoReminders:      s.opts.TodoReminders,
 		EscalateMaxTokens:  s.opts.EscalateMaxTokens,
 		NonStreaming:       s.opts.NonStreaming,
 	}

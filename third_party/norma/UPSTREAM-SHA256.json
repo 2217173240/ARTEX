@@ -136,7 +136,16 @@
     "harness/event.go",
     "harness/query.go",
     "harness/streaming.go",
-    "harness/tools.go"
+    "harness/tools.go",
+    "llm/retry.go",
+    "llm/openai_responses.go",
+    "compaction/compaction.go",
+    "noaadapter/compactor.go",
+    "noaadapter/overflow.go",
+    "noaadapter/noa.go",
+    "agentcore/agentcore.go",
+    "noa/prompts_system.go",
+    "noa/nudgetext.go"
   ],
   "local_or_rc_derived_files": [
     "PATCHES.md",
@@ -145,7 +154,14 @@
     "noaadapter/continuity_helpers_test.go",
     "llm/continuity_wire_test.go",
     "harness/stream_interruption_test.go",
-    "llm/anthropic_usage_test.go"
+    "llm/anthropic_usage_test.go",
+    "llm/errors.go",
+    "llm/errors_test.go",
+    "agentcore/agentcore_test.go",
+    "harness/opt_in_nudges_test.go",
+    "noa/archive_access.go",
+    "noa/archive_access_test.go",
+    "noaadapter/enable_tools_test.go"
   ],
   "extracted_test_helpers": {
     "noaadapter/longsession_test.go": "69c6bc71d08147b9419dde851a68feb731f132b64bbb8fa22be90d52fbc9602b",
@@ -154,8 +170,6 @@
   "omitted_upstream_tests": [
     "coordinator/coordinator_test.go",
     "llm/todomsg_test.go",
-    "llm/retry_config_test.go",
-    "llm/openai_empty_retry_test.go",
     "llm/openai_maxtokens_field_test.go",
     "noa/toolpairs_test.go",
     "noa/fuzz_test.go",
@@ -216,7 +230,6 @@
     "harness/contextview_test.go",
     "noaadapter/tiering_test.go",
     "noaadapter/chaos_test.go",
-    "noaadapter/overflow_test.go",
     "noaadapter/sentview_test.go",
     "noaadapter/toolgate_test.go",
     "noaadapter/nudge_test.go",
@@ -248,7 +261,16 @@
     "harness/event.go",
     "harness/query.go",
     "harness/streaming.go",
-    "harness/tools.go"
+    "harness/tools.go",
+    "llm/retry.go",
+    "llm/openai_responses.go",
+    "compaction/compaction.go",
+    "noaadapter/compactor.go",
+    "noaadapter/overflow.go",
+    "noaadapter/noa.go",
+    "agentcore/agentcore.go",
+    "noa/prompts_system.go",
+    "noa/nudgetext.go"
   ],
   "local_security_patches": {
     "allocation_capacity": {
@@ -257,6 +279,26 @@
         "llm/anthropic.go"
       ],
       "scope": "Use one existing slice length as initial capacity; append grows without unchecked length arithmetic. Local ARTEX safety repair, not RC-derived."
+    },
+    "typed_errors_fail_closed_session": {
+      "paths": [
+        "llm/retry.go",
+        "llm/openai.go",
+        "llm/anthropic.go",
+        "llm/openai_responses.go",
+        "compaction/compaction.go",
+        "noaadapter/compactor.go",
+        "noaadapter/overflow.go",
+        "noaadapter/noa.go",
+        "noaadapter/session.go",
+        "agentcore/agentcore.go",
+        "harness/query.go",
+        "noa/prompts_system.go",
+        "noa/nudgetext.go",
+        "llm/errors.go",
+        "noa/archive_access.go"
+      ],
+      "scope": "Typed llm.APIError at provider boundaries (legacy Error() text kept), fail-closed agentcore.NewSession (nil Tools = empty unless UseDefaultTools; background-task tools only with Bash), opt-in TokenBudgetNudges/TodoReminders (default off), noa archive guidance rendered from registered tools. Local ARTEX work, not RC-derived. See PATCHES.md (2026-12-09)."
     }
   },
   "additional_derived_patches": {
@@ -265,8 +307,12 @@
       "source_commit": "5ce2fc9d670180711a577ad07baca755a5922691",
       "author": "sharenjun",
       "spdx": "AGPL-3.0",
-      "paths": ["llm/anthropic.go"],
-      "local_tests": ["llm/anthropic_usage_test.go"],
+      "paths": [
+        "llm/anthropic.go"
+      ],
+      "local_tests": [
+        "llm/anthropic_usage_test.go"
+      ],
       "scope": "Convert cumulative optional streaming usage snapshots into signed normalized corrections using iterator-local state. Preserve the existing initial-output compatibility policy and nonstream parsing."
     }
   },
@@ -287,5 +333,10 @@
       ],
       "scope": "Discard interrupted unsubmitted input; preserve dispatched exchanges and real results; no automatic replay after dispatch. Locally scope tool cancellation to one executor, freeze interrupted receipts against late writes, preserve tool Extra messages, distinguish queued not-invoked receipts, and remove unfinished block by position rather than ID. Typed ToolResultDisposition metadata lets hosts distinguish actual results from interrupted/not-invoked receipts; permission and hook callbacks use the same child context."
     }
-  }
+  },
+  "restored_upstream_tests": [
+    "llm/retry_config_test.go",
+    "llm/openai_empty_retry_test.go",
+    "noaadapter/overflow_test.go"
+  ]
 }

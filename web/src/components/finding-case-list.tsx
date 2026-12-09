@@ -18,7 +18,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
 import { findingReportHref } from "@/lib/finding-navigation";
-import { useI18n } from "@/lib/i18n";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import type {
   Finding,
   FindingCase,
@@ -655,7 +655,7 @@ export function FindingCaseList({
                       ) : null}
                       {row.last_found_at ? (
                         <time dateTime={row.last_found_at}>
-                          {uiText("最近上报")} {new Date(row.last_found_at).toLocaleString()}
+                          {uiText("最近上报")} {new Date(row.last_found_at).toLocaleString(getActiveLocale())}
                         </time>
                       ) : null}
                     </div>
@@ -679,7 +679,7 @@ export function FindingCaseList({
                 <CardContent
                   id={`finding-case-members-${group.id}`}
                   role="region"
-                  aria-label={`${group.title}的原始子报告`}
+                  aria-label={uiText("{v0}的原始子报告", { v0: group.title })}
                   className="border-t bg-muted/20 px-4 py-4 sm:px-6"
                 >
                   <p className="mb-3 text-muted-foreground text-xs">{uiText("原始子报告 · 各自等级和证据保留")}</p>

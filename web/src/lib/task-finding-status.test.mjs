@@ -1,62 +1,42 @@
-import ts from "typescript";
+import { act, createElement, useLayoutEffect } from "react";
 
+import { mount } from "../../test/render.mjs";
+import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
 
-// Execute the production callback in isolation; task rows and finding DTOs have
-// independent identifiers even when their numeric values happen to collide.
-function statusHarness(initialRows) {
-  let rows = initialRows;
-  const source = readFileSync(
-    new URL("../app/(main)/function/tasks/detail/_tabs/findings-tab.tsx", import.meta.url),
-    "utf8",
-  );
-  const file = ts.createSourceFile("findings-tab.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let callback;
-  const visit = (node) => {
-    if (ts.isVariableDeclaration(node) && node.name.getText(file) === "onStatus")
-      callback = node.initializer.arguments[0].getText(file);
-    ts.forEachChild(node, visit);
-  };
-  visit(file);
-  assert.ok(callback, "missing real task status callback");
+const { useTaskFindings } = loadWebModule("../hooks/use-task-findings.ts", import.meta.url);
+const { api } = loadWebModule("./api.ts", import.meta.url);
+
+async function statusHarness(t, initialRows) {
   const requests = [];
-  const module = { exports: {} };
-  const body = ts.transpileModule(`module.exports = ${callback};`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  runInNewContext(body, {
-    module,
-    requestVersion: { current: 0 },
-    setFindings: (update) => {
-      rows = update(rows);
-    },
-    taskId: "task-context",
-    uiText: (value) => value,
-    statusMeta: (_domain, value) => ({ label: value }),
-    toast: {
-      success() {
-        /* Toast presentation is covered elsewhere. */
-      },
-      error() {
-        /* Preserve callback error handling. */
-      },
-    },
-    api: {
-      setFindingStatus(id, status, context) {
-        let resolve, reject;
-        const promise = new Promise((yes, no) => {
-          resolve = yes;
-          reject = no;
-        });
-        requests.push({ id, status, context, resolve, reject });
-        return promise;
-      },
-    },
+  t.mock.method(api, "findings", async () => initialRows);
+  t.mock.method(api, "setFindingStatus", (id, status, context) => {
+    const request = { id, status, context, ...Promise.withResolvers() };
+    requests.push(request);
+    return request.promise;
   });
-  return { rows: () => rows, requests, change: (row, status) => module.exports(row, status) };
+  const { render } = mount(t);
+  let view;
+  function Probe() {
+    const state = useTaskFindings("task-context");
+    useLayoutEffect(() => {
+      view = state;
+    });
+    return null;
+  }
+  await render(createElement(Probe));
+  return {
+    rows: () => view.findings,
+    requests,
+    change(row, status) {
+      let pending;
+      act(() => {
+        pending = view.onStatus(row, status);
+      });
+      return pending;
+    },
+  };
 }
 
 const taskRow = (nodeId, findingId) => ({
@@ -94,15 +74,17 @@ const updated = (id, status) => ({
   evidence: "Finding evidence",
 });
 
-test("task status DTO merge preserves node identity and provenance despite a colliding finding ID", async () => {
+test("task status DTO merge preserves node identity and provenance despite a colliding finding ID", async (t) => {
   const first = taskRow("7", "101"),
     second = taskRow("101", "202");
-  const h = statusHarness([first, second]);
+  const h = await statusHarness(t, [first, second]);
   const pending = h.change(first, "confirmed");
   assert.equal(h.requests[0].id, "101");
   assert.equal(h.requests[0].context, "task-context");
-  h.requests[0].resolve(updated("101", "confirmed"));
-  await pending;
+  await act(async () => {
+    h.requests[0].resolve(updated("101", "confirmed"));
+    await pending;
+  });
   const row = h.rows()[0];
   for (const key of [
     "id",
@@ -129,8 +111,10 @@ test("task status DTO merge preserves node identity and provenance despite a col
   const next = h.change(h.rows()[1], "ignored");
   assert.equal(h.requests[1].id, "202");
   assert.equal(h.rows()[0].status, "confirmed");
-  h.requests[1].resolve(updated("202", "ignored"));
-  await next;
+  await act(async () => {
+    h.requests[1].resolve(updated("202", "ignored"));
+    await next;
+  });
   assert.equal(h.rows()[0].status, "confirmed");
   assert.equal(h.rows()[0].reviewed_status, "confirmed");
   assert.equal(h.rows()[1].id, "101");

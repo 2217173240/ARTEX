@@ -7,6 +7,8 @@ on:
       - scripts/artex-offline
       - scripts/test_offline_lifecycle.py
       - Makefile
+      - Dockerfile
+      - cmd/artex/**
   push:
     branches: [main]
     paths:
@@ -15,6 +17,8 @@ on:
       - scripts/artex-offline
       - scripts/test_offline_lifecycle.py
       - Makefile
+      - Dockerfile
+      - cmd/artex/**
   workflow_dispatch:
     inputs:
       version:

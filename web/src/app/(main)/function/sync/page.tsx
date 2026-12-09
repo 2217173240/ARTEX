@@ -81,8 +81,12 @@ function ScopeSentryPanel() {
 
   return (
     <div className="space-y-4">
-      <p className="text-muted-foreground text-sm">{uiText("数据源仅保存配置草稿；请前往 MCP 页面显式授权后再同步。")}</p>
-      <a className="text-sm underline" href="/system/mcp">{uiText("前往 MCP 授权")}</a>
+      <p className="text-muted-foreground text-sm">
+        {uiText("数据源仅保存配置草稿；请前往 MCP 页面显式授权后再同步。")}
+      </p>
+      <a className="text-sm underline" href="/system/mcp">
+        {uiText("前往 MCP 授权")}
+      </a>
       <DataSourceCard status={status} loading={loadingStatus} onChanged={loadStatus} />
       {ready ? (
         <SyncWorkbench />
@@ -134,7 +138,11 @@ function DataSourceCard({
     if (!url.trim()) return toast.error(uiText("请填写 MCP 地址"));
     setBusy(true);
     try {
-      await api.ssDatasource({ url: url.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}), revision: status?.revision });
+      await api.ssDatasource({
+        url: url.trim(),
+        ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+        revision: status?.revision,
+      });
       toast.success(uiText("数据源草稿已保存，请前往 MCP 页面核对并授权。"));
       setApiKey("");
       onChanged();

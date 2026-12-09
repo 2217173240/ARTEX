@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, Loader2Icon, SearchIcon, TerminalIcon } from "lucide-react";
@@ -15,11 +13,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import type { CommandRecord, ToolStat } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN", {
+  return new Date(ts).toLocaleString(getActiveLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -73,15 +72,14 @@ export default function CommandsPage() {
 
   // Debounce search input.
   React.useEffect(() => {
-    const t = setTimeout(() => setQueryQ(query.trim()), 300);
+    const next = query.trim();
+    if (next === queryQ) return;
+    const t = setTimeout(() => {
+      setPage(0);
+      setQueryQ(next);
+    }, 300);
     return () => clearTimeout(t);
-  }, [query]);
-
-  // Reset page on filter change.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: every filter change intentionally resets pagination.
-  React.useEffect(() => {
-    setPage(0);
-  }, [queryQ, taskFilter, size]);
+  }, [query, queryQ]);
 
   // Load data.
   React.useEffect(() => {
@@ -153,9 +151,23 @@ export default function CommandsPage() {
           placeholder={uiText("任务 ID")}
           className="h-8 w-28"
           value={taskFilter}
-          onChange={(e) => setTaskFilter(e.target.value.replace(/\D/g, ""))}
+          onChange={(e) => {
+            const next = e.target.value.replace(/\D/g, "");
+            if (next !== taskFilter) {
+              setPage(0);
+              setTaskFilter(next);
+            }
+          }}
         />
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
+        <Select
+          value={String(size)}
+          onValueChange={(v) => {
+            if (Number(v) !== size) {
+              setPage(0);
+              setSize(Number(v));
+            }
+          }}
+        >
           <SelectTrigger size="sm" className="w-28">
             <SelectValue />
           </SelectTrigger>

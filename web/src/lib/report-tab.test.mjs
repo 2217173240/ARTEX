@@ -1,178 +1,46 @@
-import ts from "typescript";
+import { act, createElement } from "react";
 
+import { mount } from "../../test/render.mjs";
+import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
 
-const source = readFileSync(
-  new URL("../app/(main)/function/tasks/detail/_tabs/report-tab.tsx", import.meta.url),
-  "utf8",
-);
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-}).outputText;
-function elements(node) {
-  if (Array.isArray(node)) return node.flatMap(elements);
-  if (node && typeof node === "object") return [node, ...elements(node.props?.children)];
-  return [];
-}
-function text(node) {
-  if (Array.isArray(node)) return node.map(text).join("");
-  if (node && typeof node === "object") return text(node.props?.children);
-  return node == null || node === false ? "" : String(node);
-}
-const sameDeps = (a, b) => a && b && a.length === b.length && a.every((item, index) => Object.is(item, b[index]));
+const { api } = loadWebModule("./api.ts", import.meta.url);
+const { ReportTab } = loadWebModule("../app/(main)/function/tasks/detail/_tabs/report-tab.tsx", import.meta.url);
 
-function reportHarness(initialTask = "one") {
-  const requests = [],
-    copies = [],
-    effects = [];
-  let hooks = [],
-    index = 0,
-    dirty = true,
-    tree,
-    taskId = initialTask,
-    mountedKey;
-  const React = {
-    useState(initial) {
-      const i = index++;
-      hooks[i] ??= { value: initial };
-      const slot = hooks[i];
-      return [
-        slot.value,
-        (update) => {
-          const next = typeof update === "function" ? update(slot.value) : update;
-          if (!Object.is(next, slot.value)) {
-            slot.value = next;
-            dirty = true;
-          }
-        },
-      ];
-    },
-    useEffect(callback, deps) {
-      const i = index++,
-        before = hooks[i];
-      if (!sameDeps(before?.deps, deps)) {
-        hooks[i] = { deps, cleanup: before?.cleanup };
-        effects.push(() => {
-          hooks[i].cleanup?.();
-          hooks[i].cleanup = callback();
-        });
-      }
-    },
+async function reportHarness(t) {
+  const { container, render } = mount(t);
+  const requests = [];
+  const copies = [];
+  t.mock.method(api, "report", (scope) => new Promise((resolve, reject) => requests.push({ scope, resolve, reject })));
+  document.execCommand = () => {
+    copies.push(document.activeElement.value);
+    return true;
   };
-  const components = new Proxy({}, { get: (_, name) => name });
-  const api = {
-    report(scope) {
-      let resolve, reject;
-      const promise = new Promise((yes, no) => {
-        resolve = yes;
-        reject = no;
-      });
-      requests.push({ scope, resolve, reject });
-      return promise;
-    },
-  };
-  const module = { exports: {} };
-  runInNewContext(compiled, {
-    module,
-    exports: module.exports,
-    require: (name) =>
-      ({
-        react: React,
-        "react/jsx-runtime": {
-          jsx: (type, props, key) => ({ type, props, key }),
-          jsxs: (type, props, key) => ({ type, props, key }),
-        },
-        "@/lib/api": { api },
-        "@/lib/i18n": { useI18n: () => ({ t: (value) => value }) },
-        "@/lib/utils": {
-          copyText: async (value) => {
-            copies.push(value);
-            return true;
-          },
-        },
-        sonner: { toast: { success: () => undefined, error: () => undefined } },
-      })[name] ?? components,
-    setTimeout: () => 1,
+  t.after(() => {
+    delete document.execCommand;
   });
-  function render() {
-    const child = module.exports.ReportTab({ taskId });
-    if (mountedKey !== child.key) {
-      hooks.forEach((hook) => {
-        hook.cleanup?.();
-      });
-      hooks = [];
-      mountedKey = child.key;
-    }
-    index = 0;
-    dirty = false;
-    tree = child.type(child.props);
-  }
-  async function flush() {
-    for (let turn = 0; turn < 20; turn++) {
-      if (dirty) {
-        render();
-        effects.splice(0).forEach((effect) => {
-          effect();
-        });
-      }
-      await Promise.resolve();
-    }
-    assert.equal(dirty, false);
-  }
+  const button = (label) => [...container.querySelectorAll("button")].find((el) => el.textContent.trim() === label);
+  const task = (taskId) => render(createElement(ReportTab, { taskId }));
+  await task("one");
   return {
     requests,
     copies,
-    flush,
-    text: () => text(tree),
-    roles: () =>
-      elements(tree)
-        .map((node) => node.props.role)
-        .filter(Boolean),
-    report: () => elements(tree).find((node) => node.type === "Markdown")?.props.text,
-    copyVisible: () => elements(tree).some((node) => node.type === "Button" && text(node).trim() === "复制"),
-    async copy() {
-      await elements(tree)
-        .find((node) => node.type === "Button" && text(node).trim() === "复制")
-        .props.onClick();
-      await flush();
-    },
-    async retry() {
-      elements(tree)
-        .find((node) => node.type === "Button" && text(node) === "重试")
-        .props.onClick();
-      await flush();
-    },
-    async resolve(i, value) {
-      requests[i].resolve(value);
-      await flush();
-    },
-    async reject(i) {
-      requests[i].reject(new Error("report fetch failed"));
-      await flush();
-    },
-    async task(value) {
-      taskId = value;
-      dirty = true;
-      render();
-      effects.splice(0).forEach((effect) => {
-        effect();
-      });
-      return flush();
-    },
-    unmount() {
-      hooks.forEach((hook) => {
-        hook.cleanup?.();
-      });
-    },
+    task,
+    text: () => container.textContent,
+    roles: () => [...container.querySelectorAll("[role]")].map((el) => el.getAttribute("role")),
+    report: () => container.querySelector("[data-slot='card-content'] p")?.textContent,
+    heading: () => container.querySelector("h2")?.textContent,
+    copyVisible: () => Boolean(button("复制")),
+    copy: () => act(async () => button("复制").click()),
+    retry: () => act(async () => button("重试").click()),
+    resolve: (i, value) => act(async () => requests[i].resolve(value)),
+    reject: (i) => act(async () => requests[i].reject(new Error("offline"))),
   };
 }
 
-test("failed fetch has an accessible error and retry; successful empty report remains distinct", async () => {
-  const report = reportHarness();
-  await report.flush();
+test("failed fetch has an accessible error and retry; successful empty report remains distinct", async (t) => {
+  const report = await reportHarness(t);
   assert.ok(report.roles().includes("status"));
   await report.reject(0);
   assert.match(report.text(), /报告加载失败，请重试。/);
@@ -188,22 +56,21 @@ test("failed fetch has an accessible error and retry; successful empty report re
   assert.equal(report.copyVisible(), false);
 });
 
-test("a recovered report is rendered and copied verbatim", async () => {
-  const report = reportHarness();
-  await report.flush();
+test("a recovered report is rendered and copied verbatim", async (t) => {
+  const report = await reportHarness(t);
   await report.reject(0);
   await report.retry();
   const content = "# Raw report\n\n中文用户证据";
   await report.resolve(1, content);
-  assert.equal(report.report(), content);
+  assert.equal(report.heading(), "Raw report");
+  assert.equal(report.report(), "中文用户证据");
   assert.equal(report.copyVisible(), true);
   await report.copy();
   assert.deepEqual(report.copies, [content]);
 });
 
-test("task key removes previous content and copy immediately, and stale responses cannot replace the new report", async () => {
-  const report = reportHarness();
-  await report.flush();
+test("task key removes previous content and copy immediately, and stale responses cannot replace the new report", async (t) => {
+  const report = await reportHarness(t);
   await report.resolve(0, "old report");
   await report.task("two");
   assert.equal(report.report(), undefined);
@@ -217,13 +84,11 @@ test("task key removes previous content and copy immediately, and stale response
   assert.deepEqual(report.copies, ["current report"]);
 });
 
-test("late failures from an unmounted task do not change the current task", async () => {
-  const report = reportHarness();
-  await report.flush();
+test("late failures from an unmounted task do not change the current task", async (t) => {
+  const report = await reportHarness(t);
   await report.task("two");
   await report.resolve(1, "current report");
   await report.reject(0);
   assert.equal(report.report(), "current report");
   assert.equal(report.roles().includes("alert"), false);
-  report.unmount();
 });

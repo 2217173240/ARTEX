@@ -1,18 +1,6 @@
-import ts from "typescript";
-
+import { findingReportHref, findingReturnHref, returnTaskId, taskTab, taskTabHref } from "./finding-navigation.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
-
-const source = readFileSync(new URL("./finding-navigation.ts", import.meta.url), "utf8");
-const module = { exports: {} };
-runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
-  module,
-  exports: module.exports,
-  URLSearchParams,
-});
-const { findingReportHref, findingReturnHref, returnTaskId, taskTab, taskTabHref } = module.exports;
 
 test("task return accepts positive int64 registry IDs and rejects arbitrary destinations", () => {
   for (const value of ["1", "42", "9223372036854775807"]) {

@@ -55,6 +55,7 @@ import type {
   Severity,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
 import {
@@ -821,8 +822,7 @@ export default function FindingsPage() {
     };
     refresh(true);
     if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    return startVisibilityPoll(() => refresh(false), 5000, { immediate: false });
   }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
@@ -854,11 +854,10 @@ export default function FindingsPage() {
           // Keep the previous aggregate snapshot until the next poll.
         });
     };
-    load();
-    const t = setInterval(load, 5000);
+    const stop = startVisibilityPoll(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, []);
 
@@ -1393,86 +1392,86 @@ export default function FindingsPage() {
 
         <TabsContent value="asset" className="mt-0">
           {view === "asset" && (
-          <div className="grid min-h-0 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
-            <Card className="gap-0 py-3 lg:sticky lg:top-4">
-              <CardContent className="flex flex-col px-3">
-                {(assetTree.queryKey !== filterFingerprint || (!assetTree.loaded && !assetTree.error)) && (
-                  <div
-                    className="flex min-h-36 items-center justify-center gap-2 text-muted-foreground text-sm"
-                    role="status"
-                  >
-                    <Spinner aria-hidden="true" />
-                    {uiText("正在加载资产树…")}
-                  </div>
-                )}
-                {assetTree.queryKey === filterFingerprint && assetTree.error && !assetTree.loaded && (
-                  <div
-                    className="flex min-h-36 flex-col items-center justify-center gap-3 p-3 text-center"
-                    role="alert"
-                  >
-                    <p className="font-medium">{uiText("资产树加载失败")}</p>
-                    <p className="text-muted-foreground text-sm">{assetTree.error}</p>
-                    <Button size="sm" variant="outline" onClick={() => void loadAssetTree()}>
-                      {uiText("重新加载资产树")}
-                    </Button>
-                  </div>
-                )}
-                {assetTree.queryKey === filterFingerprint && assetTree.loaded && (
-                  <>
-                    {assetTree.error && (
-                      <div className="flex flex-col items-start gap-2 border-b pb-3 text-sm" role="status">
-                        <span>{uiText("资产树更新失败，正在显示上次结果。")}</span>
-                        <Button size="sm" variant="outline" onClick={() => void loadAssetTree()}>
-                          {uiText("重试资产树")}
-                        </Button>
-                      </div>
-                    )}
-                    <AssetTree
-                      nodes={assetTree.nodes}
-                      selected={assetScope}
-                      onSelect={setAssetScope}
-                      loading={assetTree.loading}
-                      truncated={assetTree.truncated}
-                      droppedKinds={assetTree.droppedKinds}
-                      findingTotal={assetTree.findingTotal}
-                      onRefresh={() => void loadAssetTree()}
-                    />
-                  </>
-                )}
-              </CardContent>
-            </Card>
-            <div className="flex min-w-0 flex-col gap-2">
-              <div className="flex min-w-0 flex-wrap items-center gap-1 text-muted-foreground text-sm">
-                <button
-                  type="button"
-                  className={cn("hover:text-foreground", assetScope === null && "font-medium text-foreground")}
-                  onClick={() => setAssetScope(null)}
-                >
-                  {uiText("全部资产")}
-                </button>
-                {assetPath.map((node) => (
-                  <React.Fragment key={node.key}>
-                    <ChevronRightIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className={cn(
-                        "max-w-[16rem] truncate hover:text-foreground",
-                        node.key === assetScope && "font-medium text-foreground",
-                      )}
-                      title={node.label}
-                      onClick={() => setAssetScope(node.key)}
+            <div className="grid min-h-0 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
+              <Card className="gap-0 py-3 lg:sticky lg:top-4">
+                <CardContent className="flex flex-col px-3">
+                  {(assetTree.queryKey !== filterFingerprint || (!assetTree.loaded && !assetTree.error)) && (
+                    <div
+                      className="flex min-h-36 items-center justify-center gap-2 text-muted-foreground text-sm"
+                      role="status"
                     >
-                      {node.display}
-                    </button>
-                  </React.Fragment>
-                ))}
-                <span className="ml-auto shrink-0 text-xs tabular-nums">
-                  {uiText("共")} {flat.total} {uiText("条")}
-                </span>
+                      <Spinner aria-hidden="true" />
+                      {uiText("正在加载资产树…")}
+                    </div>
+                  )}
+                  {assetTree.queryKey === filterFingerprint && assetTree.error && !assetTree.loaded && (
+                    <div
+                      className="flex min-h-36 flex-col items-center justify-center gap-3 p-3 text-center"
+                      role="alert"
+                    >
+                      <p className="font-medium">{uiText("资产树加载失败")}</p>
+                      <p className="text-muted-foreground text-sm">{assetTree.error}</p>
+                      <Button size="sm" variant="outline" onClick={() => void loadAssetTree()}>
+                        {uiText("重新加载资产树")}
+                      </Button>
+                    </div>
+                  )}
+                  {assetTree.queryKey === filterFingerprint && assetTree.loaded && (
+                    <>
+                      {assetTree.error && (
+                        <div className="flex flex-col items-start gap-2 border-b pb-3 text-sm" role="status">
+                          <span>{uiText("资产树更新失败，正在显示上次结果。")}</span>
+                          <Button size="sm" variant="outline" onClick={() => void loadAssetTree()}>
+                            {uiText("重试资产树")}
+                          </Button>
+                        </div>
+                      )}
+                      <AssetTree
+                        nodes={assetTree.nodes}
+                        selected={assetScope}
+                        onSelect={setAssetScope}
+                        loading={assetTree.loading}
+                        truncated={assetTree.truncated}
+                        droppedKinds={assetTree.droppedKinds}
+                        findingTotal={assetTree.findingTotal}
+                        onRefresh={() => void loadAssetTree()}
+                      />
+                    </>
+                  )}
+                </CardContent>
+              </Card>
+              <div className="flex min-w-0 flex-col gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1 text-muted-foreground text-sm">
+                  <button
+                    type="button"
+                    className={cn("hover:text-foreground", assetScope === null && "font-medium text-foreground")}
+                    onClick={() => setAssetScope(null)}
+                  >
+                    {uiText("全部资产")}
+                  </button>
+                  {assetPath.map((node) => (
+                    <React.Fragment key={node.key}>
+                      <ChevronRightIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className={cn(
+                          "max-w-[16rem] truncate hover:text-foreground",
+                          node.key === assetScope && "font-medium text-foreground",
+                        )}
+                        title={node.label}
+                        onClick={() => setAssetScope(node.key)}
+                      >
+                        {node.display}
+                      </button>
+                    </React.Fragment>
+                  ))}
+                  <span className="ml-auto shrink-0 text-xs tabular-nums">
+                    {uiText("共")} {flat.total} {uiText("条")}
+                  </span>
+                </div>
+                {flatListCard}
               </div>
-              {flatListCard}
             </div>
-          </div>
           )}
         </TabsContent>
 
@@ -1490,198 +1489,198 @@ export default function FindingsPage() {
         </TabsContent>
         <TabsContent value="grouped" className="mt-0">
           {view === "grouped" && (
-          <div className="flex flex-col gap-3">
-            {(groupList.queryKey !== groupsQueryKey || (!groupList.loaded && !groupList.error)) && (
-              <Card>
-                <CardContent
-                  className="flex min-h-36 items-center justify-center gap-2 text-muted-foreground text-sm"
+            <div className="flex flex-col gap-3">
+              {(groupList.queryKey !== groupsQueryKey || (!groupList.loaded && !groupList.error)) && (
+                <Card>
+                  <CardContent
+                    className="flex min-h-36 items-center justify-center gap-2 text-muted-foreground text-sm"
+                    role="status"
+                  >
+                    <Spinner aria-hidden="true" />
+                    {uiText("正在加载任务分组…")}
+                  </CardContent>
+                </Card>
+              )}
+              {groupList.queryKey === groupsQueryKey && groupList.error && !groupList.loaded && (
+                <Card>
+                  <CardContent
+                    className="flex min-h-36 flex-col items-center justify-center gap-3 p-6 text-center"
+                    role="alert"
+                  >
+                    <p className="font-medium">{uiText("任务分组加载失败")}</p>
+                    <p className="text-muted-foreground text-sm">{groupList.error}</p>
+                    <Button size="sm" variant="outline" onClick={() => void refreshGroups()}>
+                      {uiText("重新加载")}
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+              {groupList.queryKey === groupsQueryKey && groupList.error && groupList.loaded && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-4 py-3 text-sm"
                   role="status"
                 >
-                  <Spinner aria-hidden="true" />
-                  {uiText("正在加载任务分组…")}
-                </CardContent>
-              </Card>
-            )}
-            {groupList.queryKey === groupsQueryKey && groupList.error && !groupList.loaded && (
-              <Card>
-                <CardContent
-                  className="flex min-h-36 flex-col items-center justify-center gap-3 p-6 text-center"
-                  role="alert"
-                >
-                  <p className="font-medium">{uiText("任务分组加载失败")}</p>
-                  <p className="text-muted-foreground text-sm">{groupList.error}</p>
+                  <span>{uiText("任务分组更新失败，正在显示上次结果。")}</span>
                   <Button size="sm" variant="outline" onClick={() => void refreshGroups()}>
-                    {uiText("重新加载")}
+                    {uiText("重试任务分组")}
                   </Button>
-                </CardContent>
-              </Card>
-            )}
-            {groupList.queryKey === groupsQueryKey && groupList.error && groupList.loaded && (
-              <div
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-4 py-3 text-sm"
-                role="status"
-              >
-                <span>{uiText("任务分组更新失败，正在显示上次结果。")}</span>
-                <Button size="sm" variant="outline" onClick={() => void refreshGroups()}>
-                  {uiText("重试任务分组")}
-                </Button>
-              </div>
-            )}
-            {groups.map((group) => {
-              const key = findingGroupKey(group);
-              const groupOpen = expandedGroups.has(key);
-              const state = groupFindings[key] ?? {
-                items: [],
-                total: group.count,
-                page: 1,
-                pageSize: 10,
-                loaded: false,
-                loading: false,
-                queryKey: JSON.stringify([filterFingerprint, key, 1, 10]),
-                error: null,
-              };
-              return (
-                <Card key={key} className="gap-0 py-0">
-                  <CardHeader className="px-4 py-3">
-                    <div className="flex min-w-0 flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                        aria-expanded={groupOpen}
-                        onClick={() => toggleGroup(key)}
-                      >
-                        <ChevronRightIcon
-                          className={cn(
-                            "size-4 shrink-0 text-muted-foreground transition-transform",
-                            groupOpen && "rotate-90",
-                          )}
-                        />
-                        <div className="flex min-w-0 flex-col gap-1">
-                          <CardTitle className="truncate text-sm">
-                            {group.task_id === null
-                              ? uiText("未关联 / 任务已删除")
-                              : group.task_name
-                                ? uiText("{v0}（任务 #{v1}）", { v0: group.task_name, v1: group.task_id })
-                                : uiText("任务 #{v0}", { v0: group.task_id })}
-                          </CardTitle>
-                          <CardDescription className="truncate" title={group.task_description}>
-                            {group.task_description || uiText("来源任务不可用")}
-                          </CardDescription>
-                        </div>
-                      </button>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {group.task_status && <StatusBadge domain="task" value={group.task_status} dot />}
-                        {SEVERITIES.map((level) => {
-                          const count = group[level];
-                          if (count === 0) return null;
-                          return (
-                            <span key={level} className="inline-flex items-center gap-1">
-                              <StatusBadge domain="severity" value={level} dot />
-                              <span className="text-muted-foreground text-xs tabular-nums">{count}</span>
-                            </span>
-                          );
-                        })}
-                        <span className="text-muted-foreground text-xs tabular-nums">
-                          {fmtTime(group.last_found_at)}
-                        </span>
-                        {group.task_id !== null && (
-                          <Button size="icon-sm" variant="ghost" asChild>
-                            <Link
-                              href={`/function/tasks/detail?id=${group.task_id}`}
-                              aria-label={uiText("查看任务 #{v0}", { v0: group.task_id })}
-                            >
-                              <ArrowUpRightIcon />
-                            </Link>
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  </CardHeader>
-                  {groupOpen && (
-                    <CardContent className="px-0" aria-busy={state.loading}>
-                      {!state.loaded && !state.error && (
-                        <div
-                          className="flex min-h-36 items-center justify-center gap-2 text-muted-foreground text-sm"
-                          role="status"
+                </div>
+              )}
+              {groups.map((group) => {
+                const key = findingGroupKey(group);
+                const groupOpen = expandedGroups.has(key);
+                const state = groupFindings[key] ?? {
+                  items: [],
+                  total: group.count,
+                  page: 1,
+                  pageSize: 10,
+                  loaded: false,
+                  loading: false,
+                  queryKey: JSON.stringify([filterFingerprint, key, 1, 10]),
+                  error: null,
+                };
+                return (
+                  <Card key={key} className="gap-0 py-0">
+                    <CardHeader className="px-4 py-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                          aria-expanded={groupOpen}
+                          onClick={() => toggleGroup(key)}
                         >
-                          <Spinner aria-hidden="true" />
-                          {uiText("正在加载本组发现…")}
-                        </div>
-                      )}
-                      {state.error && !state.loaded && (
-                        <div
-                          className="flex min-h-36 flex-col items-center justify-center gap-3 p-6 text-center"
-                          role="alert"
-                        >
-                          <p className="font-medium">{uiText("本组发现加载失败")}</p>
-                          <p className="text-muted-foreground text-sm">{state.error}</p>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => void loadGroup(key, state.page, state.pageSize)}
-                          >
-                            {uiText("重新加载")}
-                          </Button>
-                        </div>
-                      )}
-                      {state.loaded && (
-                        <>
-                          {state.error && (
-                            <div
-                              className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-sm"
-                              role="status"
-                            >
-                              <span>{uiText("本组发现更新失败，正在显示上次结果。")}</span>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => void loadGroup(key, state.page, state.pageSize)}
+                          <ChevronRightIcon
+                            className={cn(
+                              "size-4 shrink-0 text-muted-foreground transition-transform",
+                              groupOpen && "rotate-90",
+                            )}
+                          />
+                          <div className="flex min-w-0 flex-col gap-1">
+                            <CardTitle className="truncate text-sm">
+                              {group.task_id === null
+                                ? uiText("未关联 / 任务已删除")
+                                : group.task_name
+                                  ? uiText("{v0}（任务 #{v1}）", { v0: group.task_name, v1: group.task_id })
+                                  : uiText("任务 #{v0}", { v0: group.task_id })}
+                            </CardTitle>
+                            <CardDescription className="truncate" title={group.task_description}>
+                              {group.task_description || uiText("来源任务不可用")}
+                            </CardDescription>
+                          </div>
+                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {group.task_status && <StatusBadge domain="task" value={group.task_status} dot />}
+                          {SEVERITIES.map((level) => {
+                            const count = group[level];
+                            if (count === 0) return null;
+                            return (
+                              <span key={level} className="inline-flex items-center gap-1">
+                                <StatusBadge domain="severity" value={level} dot />
+                                <span className="text-muted-foreground text-xs tabular-nums">{count}</span>
+                              </span>
+                            );
+                          })}
+                          <span className="text-muted-foreground text-xs tabular-nums">
+                            {fmtTime(group.last_found_at)}
+                          </span>
+                          {group.task_id !== null && Number.isFinite(Number(group.task_id)) && (
+                            <Button size="icon-sm" variant="ghost" asChild>
+                              <Link
+                                href={`/function/tasks/detail?id=${Math.trunc(Number(group.task_id))}`}
+                                aria-label={uiText("查看任务 #{v0}", { v0: group.task_id })}
                               >
-                                {uiText("重试本组发现")}
-                              </Button>
-                            </div>
+                                <ArrowUpRightIcon />
+                              </Link>
+                            </Button>
                           )}
-                          <FindingsTable
-                            caseRows={state.caseRows}
-                            items={state.items}
-                            selectAllLabel={uiText("选择本组当前页全部")}
-                            {...rowProps}
-                          />
-                          <TablePagination
-                            page={state.page}
-                            pageSize={state.pageSize}
-                            total={state.total}
-                            onPageChange={(nextPage) => void loadGroup(key, nextPage, state.pageSize)}
-                            onPageSizeChange={(nextSize) => void loadGroup(key, 1, nextSize)}
-                          />
-                        </>
-                      )}
-                    </CardContent>
-                  )}
+                        </div>
+                      </div>
+                    </CardHeader>
+                    {groupOpen && (
+                      <CardContent className="px-0" aria-busy={state.loading}>
+                        {!state.loaded && !state.error && (
+                          <div
+                            className="flex min-h-36 items-center justify-center gap-2 text-muted-foreground text-sm"
+                            role="status"
+                          >
+                            <Spinner aria-hidden="true" />
+                            {uiText("正在加载本组发现…")}
+                          </div>
+                        )}
+                        {state.error && !state.loaded && (
+                          <div
+                            className="flex min-h-36 flex-col items-center justify-center gap-3 p-6 text-center"
+                            role="alert"
+                          >
+                            <p className="font-medium">{uiText("本组发现加载失败")}</p>
+                            <p className="text-muted-foreground text-sm">{state.error}</p>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => void loadGroup(key, state.page, state.pageSize)}
+                            >
+                              {uiText("重新加载")}
+                            </Button>
+                          </div>
+                        )}
+                        {state.loaded && (
+                          <>
+                            {state.error && (
+                              <div
+                                className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-sm"
+                                role="status"
+                              >
+                                <span>{uiText("本组发现更新失败，正在显示上次结果。")}</span>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => void loadGroup(key, state.page, state.pageSize)}
+                                >
+                                  {uiText("重试本组发现")}
+                                </Button>
+                              </div>
+                            )}
+                            <FindingsTable
+                              caseRows={state.caseRows}
+                              items={state.items}
+                              selectAllLabel={uiText("选择本组当前页全部")}
+                              {...rowProps}
+                            />
+                            <TablePagination
+                              page={state.page}
+                              pageSize={state.pageSize}
+                              total={state.total}
+                              onPageChange={(nextPage) => void loadGroup(key, nextPage, state.pageSize)}
+                              onPageSizeChange={(nextSize) => void loadGroup(key, 1, nextSize)}
+                            />
+                          </>
+                        )}
+                      </CardContent>
+                    )}
+                  </Card>
+                );
+              })}
+              {groupList.queryKey === groupsQueryKey && groupList.loaded && groups.length === 0 && (
+                <Card>
+                  <CardContent className="py-12 text-center text-muted-foreground text-sm">
+                    {uiText("没有匹配的发现。")}
+                  </CardContent>
                 </Card>
-              );
-            })}
-            {groupList.queryKey === groupsQueryKey && groupList.loaded && groups.length === 0 && (
-              <Card>
-                <CardContent className="py-12 text-center text-muted-foreground text-sm">
-                  {uiText("没有匹配的发现。")}
-                </CardContent>
-              </Card>
-            )}
-            {groupList.queryKey === groupsQueryKey && groupList.loaded && (
-              <TablePagination
-                page={page}
-                pageSize={pageSize}
-                total={groupList.total}
-                onPageChange={setPage}
-                onPageSizeChange={(nextPageSize) => {
-                  setPageSize(nextPageSize);
-                  setPage(1);
-                }}
-                pageSizeOptions={[5, 10, 20]}
-              />
-            )}
-          </div>
+              )}
+              {groupList.queryKey === groupsQueryKey && groupList.loaded && (
+                <TablePagination
+                  page={page}
+                  pageSize={pageSize}
+                  total={groupList.total}
+                  onPageChange={setPage}
+                  onPageSizeChange={(nextPageSize) => {
+                    setPageSize(nextPageSize);
+                    setPage(1);
+                  }}
+                  pageSizeOptions={[5, 10, 20]}
+                />
+              )}
+            </div>
           )}
         </TabsContent>
       </div>

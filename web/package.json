@@ -14,6 +14,8 @@
     "prepare": "cd .. && husky web/.husky",
     "test": "node --test src/lib/*.test.mjs src/lib/i18n/i18n.test.mjs",
     "typecheck": "tsc --noEmit",
+    "check:dto": "node scripts/check-dto-contract.mjs",
+    "check:ui-invariants": "node scripts/ui-invariants.mjs",
     "i18n:audit": "node scripts/i18n-audit.mjs",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts"
   },
@@ -69,10 +71,13 @@
     "@types/topojson-client": "^3.1.5",
     "babel-plugin-react-compiler": "^1.0.0",
     "husky": "^9.1.7",
+    "jsdom": "26.1.0",
     "lefthook": "2.2.2",
     "postcss": "^8.5.23",
+    "resize-observer-polyfill": "1.5.1",
     "tailwindcss": "^4.1.5",
     "ts-node": "^10.9.2",
+    "tsx": "4.23.15",
     "tw-animate-css": "^1.4.0",
     "typescript": "^5.9.3"
   }

@@ -149,7 +149,7 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 // goroutine so we never spawn many stdio servers (npx) at once, and never blocks
 // startup. Best-effort: a failure leaves the cache empty to retry next start.
 func (s *Server) discoverEmptyMCPsOnStartup() {
-	servers, err := s.m.pg.ListMCPContext(s.ctx)
+	servers, err := s.m.pg.ListMCPContext(s.lifecycleCtx())
 	if err != nil {
 		log.Printf("[mcp] 启动自动发现: 读取列表失败: %v", err)
 		return
@@ -158,7 +158,7 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		if !m.Enabled || !m.Approved || len(m.Tools) > 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, mcpSetupTimeout)
+		ctx, cancel := context.WithTimeout(s.lifecycleCtx(), mcpSetupTimeout)
 		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
 			logMCPFailure(m.Name, "启动自动发现", err)
 		}

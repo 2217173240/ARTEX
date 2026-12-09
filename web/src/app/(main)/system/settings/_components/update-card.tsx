@@ -16,7 +16,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
-import { api, sseUrl } from "@/lib/api";
+import { api } from "@/lib/api";
+import { openEventStream } from "@/lib/event-stream";
 import { useI18n } from "@/lib/i18n";
 import type { UpdateCheck, UpdateProgress } from "@/lib/types";
 
@@ -85,15 +86,12 @@ export function UpdateCard() {
       while (Date.now() < deadline) {
         await sleep(2000);
         try {
-          const r = await fetch("/api/health", { cache: "no-store" });
-          if (r.ok) {
-            const j = (await r.json()) as { version?: string };
-            if (j.version && j.version !== fromVersion) {
-              toast.success(uiText("已更新到 {v0}，正在重新加载页面", { v0: j.version }));
-              await sleep(800);
-              window.location.reload();
-              return;
-            }
+          const j = await api.health();
+          if (j.version && j.version !== fromVersion) {
+            toast.success(uiText("已更新到 {v0}，正在重新加载页面", { v0: j.version }));
+            await sleep(800);
+            window.location.reload();
+            return;
           }
         } catch {
           // 重启窗口内连不上是预期的，继续轮询。
@@ -108,32 +106,33 @@ export function UpdateCard() {
   // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
   const openStream = React.useCallback(
     (fromVersion: string) => {
-      const es = new EventSource(sseUrl("/api/update/stream"), { withCredentials: true });
-      es.onmessage = (ev) => {
-        let p: UpdateProgress;
-        try {
-          p = JSON.parse(ev.data) as UpdateProgress;
-        } catch {
-          return;
-        }
-        setProgress(p);
-        if (p.phase === "failed") {
-          es.close();
-          setBusy(false);
-          toast.error(uiText("更新失败：") + (p.error || p.message));
-          return;
-        }
-        if (p.phase === "staged") {
-          es.close();
-          void waitForNewVersion(fromVersion);
-        }
-      };
-      es.onerror = () => {
-        // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
-        // 交给 /api/health 轮询继续判定即可。
-        es.close();
-      };
-      return es;
+      const stream = openEventStream("/api/update/stream", {
+        onMessage: (ev) => {
+          let p: UpdateProgress;
+          try {
+            p = JSON.parse(ev.data) as UpdateProgress;
+          } catch {
+            return;
+          }
+          setProgress(p);
+          if (p.phase === "failed") {
+            stream.close();
+            setBusy(false);
+            toast.error(uiText("更新失败：") + (p.error || p.message));
+            return;
+          }
+          if (p.phase === "staged") {
+            stream.close();
+            void waitForNewVersion(fromVersion);
+          }
+        },
+        onError: () => {
+          // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
+          // 交给 /api/health 轮询继续判定即可。
+          stream.close();
+        },
+      });
+      return stream;
     },
     [waitForNewVersion, uiText],
   );
@@ -142,7 +141,7 @@ export function UpdateCard() {
     if (!info || info.mode === "managed") return;
     const from = info.current;
     const ok = window.confirm(
-      `确定更新到 ${info.latest}？\n\n` +
+      uiText("确定更新到 {v0}？\n\n", { v0: info.latest }) +
         uiText("更新会重启程序，正在运行的任务会被中断。\n") +
         (info.mode === "docker"
           ? uiText("\n注意：容器内更新只替换程序本身，不会更新镜像里的 playwright / nmap 等工具链；") +

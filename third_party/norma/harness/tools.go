@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -30,6 +31,9 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 	if err := toolCtx.Err(); err != nil {
 		return llm.ToolResultText(use.ID, "tool execution interrupted before invocation", true), nil
 	}
+	if slices.Contains(l.in.DeferredTools, use.Name) {
+		return llm.ToolResultText(use.ID, "Tool call was not permitted directly", true), nil
+	}
 	t, ok := l.in.Tools.Get(use.Name)
 	if !ok {
 		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q", use.Name), true), nil
@@ -48,24 +52,7 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 		}
 	}
 
-	mode := l.in.PermissionMode
-	if l.in.PermissionModeFunc != nil {
-		mode = l.in.PermissionModeFunc()
-	}
-	pc := permission.Context{
-		Mode:       mode,
-		WorkingDir: l.in.WorkingDir,
-		Allowed:    l.in.Allowed,
-		Disallowed: l.in.Disallowed,
-	}
-	dec := permission.Evaluate(toolCtx, permission.Request{
-		ToolName:     use.Name,
-		Input:        input,
-		IsReadOnly:   t.IsReadOnly(input),
-		ToolDecision: t.CheckPermissions(toolCtx, input, pc),
-		Ctx:          pc,
-		Ask:          l.in.CanUseTool,
-	})
+	dec := l.toolPermission(toolCtx, t, input)
 	if dec.Behavior != permission.Allow {
 		msg := dec.Message
 		if msg == "" {
@@ -87,14 +74,15 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 	}
 
 	tc := &tool.ToolContext{
-		WorkingDir:     l.in.WorkingDir,
-		AgentID:        l.in.AgentID,
-		ToolUseID:      use.ID,
-		Emit:           emitProgress,
-		OutputDir:      l.in.ToolOutputDir,
-		MaxOutputChars: l.in.MaxToolOutputChars,
-		Tasks:          l.in.Tasks,
-		Env:            l.in.BashEnv,
+		WorkingDir:         l.in.WorkingDir,
+		AgentID:            l.in.AgentID,
+		ToolUseID:          use.ID,
+		Emit:               emitProgress,
+		OutputDir:          l.in.ToolOutputDir,
+		MaxOutputChars:     l.in.MaxToolOutputChars,
+		Tasks:              l.in.Tasks,
+		Env:                l.in.BashEnv,
+		DeferredPermission: l.deferredPermission,
 	}
 	// toolCtx carries the run's MaxDuration deadline, so a tool that overruns the
 	// wall-clock budget is interrupted here (the turn loop then enters wrap-up). During
@@ -124,6 +112,34 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 		content = []llm.ContentBlock{llm.TextBlock("(no output)")}
 	}
 	return llm.ContentBlock{Type: llm.BlockToolResult, ToolUseID: use.ID, Content: content, IsError: res.IsError}, res.Extra
+}
+
+func (l *loop) deferredPermission(ctx context.Context, t tool.CoreTool, input json.RawMessage) permission.Decision {
+	if !slices.Contains(l.in.DeferredTools, t.Name()) {
+		return permission.Denied("tool is outside this session's deferred list")
+	}
+	return l.toolPermission(ctx, t, input)
+}
+
+func (l *loop) toolPermission(ctx context.Context, t tool.CoreTool, input json.RawMessage) permission.Decision {
+	mode := l.in.PermissionMode
+	if l.in.PermissionModeFunc != nil {
+		mode = l.in.PermissionModeFunc()
+	}
+	pc := permission.Context{
+		Mode:       mode,
+		WorkingDir: l.in.WorkingDir,
+		Allowed:    l.in.Allowed,
+		Disallowed: l.in.Disallowed,
+	}
+	return permission.Evaluate(ctx, permission.Request{
+		ToolName:     t.Name(),
+		Input:        input,
+		IsReadOnly:   t.IsReadOnly(input),
+		ToolDecision: t.CheckPermissions(ctx, input, pc),
+		Ctx:          pc,
+		Ask:          l.in.CanUseTool,
+	})
 }
 
 // capOutput runs every text block of a tool result through the idempotent

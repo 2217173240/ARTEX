@@ -166,8 +166,12 @@ test("a delayed write 401 preserves a newer login and never replays the write", 
 test("password rotation supersedes an old session response and a pending write 401", async () => {
   let resolveOldSession;
   let resolveOldWrite;
-  const oldSession = new Promise((resolve) => { resolveOldSession = resolve; });
-  const oldWrite = new Promise((resolve) => { resolveOldWrite = resolve; });
+  const oldSession = new Promise((resolve) => {
+    resolveOldSession = resolve;
+  });
+  const oldWrite = new Promise((resolve) => {
+    resolveOldWrite = resolve;
+  });
   let sessionReads = 0;
   const client = apiHarness((url) => {
     if (url === "/api/auth/session") {
@@ -188,7 +192,10 @@ test("password rotation supersedes an old session response and a pending write 4
   assert.equal(client.location.href, "/function/tasks");
   assert.equal(client.auth.getCurrentUser().username, "ARTEX");
   assert.equal(client.requests.filter(({ url }) => url === "/api/intercept/tool-config").length, 1);
-  assert.equal([...client.storage.values()].some((value) => String(value).includes("password")), false);
+  assert.equal(
+    [...client.storage.values()].some((value) => String(value).includes("password")),
+    false,
+  );
 });
 
 test("a rejected password change preserves the current session generation", async () => {
@@ -202,8 +209,14 @@ test("initialization sends ownership proof only in the JSON body", async () => {
   const client = apiHarness(new Response('{"token":"fixture-session"}'));
   await client.api.initPassword("fixture-new-password", "fixture-ownership-proof");
   assert.equal(client.requests[0].url, "/api/auth/init");
-  assert.deepEqual(JSON.parse(client.requests[0].init.body), { password: "fixture-new-password", setup_token: "fixture-ownership-proof" });
-  assert.equal([...client.storage.values()].some((value) => String(value).includes("ownership-proof")), false);
+  assert.deepEqual(JSON.parse(client.requests[0].init.body), {
+    password: "fixture-new-password",
+    setup_token: "fixture-ownership-proof",
+  });
+  assert.equal(
+    [...client.storage.values()].some((value) => String(value).includes("ownership-proof")),
+    false,
+  );
 });
 
 test("401 revalidates a cookie session established by another tab", async () => {

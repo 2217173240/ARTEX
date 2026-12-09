@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import {
@@ -60,8 +58,10 @@ import {
 } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useAssetListControls } from "@/hooks/use-asset-list-controls";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import { useI18n } from "@/lib/i18n";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -124,12 +124,10 @@ export default function AssetsPage() {
   const [total, setTotal] = React.useState(0);
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [counts, setCounts] = React.useState<Record<string, number>>({});
-  const [tab, setTab] = React.useState("company");
-  const [query, setQuery] = React.useState("");
   const [loaded, setLoaded] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
-  const [page, setPage] = React.useState(0);
-  const [size, setSize] = React.useState(50);
+  const { tab, query, page, size, setPage, changeTab, changeQuery, changeSize } =
+    useAssetListControls<string>("company");
   const [dslError, setDslError] = React.useState("");
   const [refreshKey, setRefreshKey] = React.useState(0);
   const assetsRequestRef = React.useRef(0);
@@ -222,8 +220,8 @@ export default function AssetsPage() {
       const res = await api.deleteCompany(companyDeleteTarget.id, companyDeleteAssets);
       const msg =
         companyDeleteAssets && res.assets_deleted > 0
-          ? `已删除企业，同时删除 ${res.assets_deleted} 条资产`
-          : "已删除企业";
+          ? uiText("已删除企业，同时删除 {v0} 条资产", { v0: res.assets_deleted })
+          : uiText("已删除企业");
       toast.success(msg);
       refresh();
     } catch (e) {
@@ -239,20 +237,16 @@ export default function AssetsPage() {
     loadMeta();
   }, [loadMeta]);
 
-  // Reset query + page + selection when switching tabs
-  // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
-  React.useEffect(() => {
-    setQuery("");
+  function selectTab(next: string) {
+    if (next === tab) return;
+    changeTab(next);
     setDslError("");
     setSelected(new Set());
     setRows([]);
     setRowsTab("");
     setTotal(0);
     setLoaded(false);
-  }, [tab]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
-  React.useEffect(() => setPage(0), [tab, size, query]);
+  }
 
   const dslMode = query.trim() !== "";
 
@@ -296,7 +290,7 @@ export default function AssetsPage() {
     if (tab === "company") return;
     const lastPage = Math.max(0, Math.ceil(total / size) - 1);
     if (page > lastPage) setPage(lastPage);
-  }, [page, size, tab, total]);
+  }, [page, size, tab, total, setPage]);
 
   const companyById = React.useMemo(() => {
     const m = new Map<number, string>();
@@ -317,7 +311,7 @@ export default function AssetsPage() {
   const searchBox = (
     <AssetDslSearch
       query={query}
-      onChange={setQuery}
+      onChange={changeQuery}
       loading={loading}
       error={dslError}
       count={dslMode ? total : undefined}
@@ -348,7 +342,7 @@ export default function AssetsPage() {
         </div>
       </div>
 
-      <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
+      <Tabs value={tab} onValueChange={selectTab} className="flex min-h-0 flex-1 flex-col gap-4">
         <div className="overflow-x-auto overflow-y-hidden">
           <TabsList variant="default">
             {TABS.map((t) => (
@@ -439,7 +433,7 @@ export default function AssetsPage() {
             total={total}
             page={page}
             size={size}
-            onSize={setSize}
+            onSize={changeSize}
             onPage={setPage}
             rows={currentRows}
             selected={selected}
@@ -480,7 +474,7 @@ export default function AssetsPage() {
             total={total}
             page={page}
             size={size}
-            onSize={setSize}
+            onSize={changeSize}
             onPage={setPage}
             rows={currentRows}
             selected={selected}
@@ -527,7 +521,7 @@ export default function AssetsPage() {
             total={total}
             page={page}
             size={size}
-            onSize={setSize}
+            onSize={changeSize}
             onPage={setPage}
             rows={currentRows}
             selected={selected}
@@ -569,7 +563,7 @@ export default function AssetsPage() {
             total={total}
             page={page}
             size={size}
-            onSize={setSize}
+            onSize={changeSize}
             onPage={setPage}
             rows={currentRows}
             selected={selected}
@@ -609,7 +603,7 @@ export default function AssetsPage() {
             total={total}
             page={page}
             size={size}
-            onSize={setSize}
+            onSize={changeSize}
             onPage={setPage}
             rows={currentRows}
             selected={selected}
@@ -706,7 +700,7 @@ export default function AssetsPage() {
             total={total}
             page={page}
             size={size}
-            onSize={setSize}
+            onSize={changeSize}
             onPage={setPage}
             rows={currentRows}
             selected={selected}
@@ -849,7 +843,7 @@ function AssetCard({
   total: number;
   page: number;
   size: number;
-  onSize: React.Dispatch<React.SetStateAction<number>>;
+  onSize: (size: number) => void;
   onPage: React.Dispatch<React.SetStateAction<number>>;
   rows?: Asset[];
   selected?: Set<number>;

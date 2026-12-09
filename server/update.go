@@ -57,11 +57,18 @@ func bootUpdateState() selfupdate.State {
 // 顶栏的"有新版本"提示会在每次整页加载时查一次，而未认证的 GitHub API 是
 // 每 IP 每小时 60 次——不缓存的话，多开几个标签页或刷几次页面就把配额耗光了，
 // 之后真想更新时反而查不动。用户显式点"检查更新"时可以 force 绕过缓存。
+type releaseFlight struct {
+	done chan struct{}
+	rel  *selfupdate.Release
+	err  error
+}
+
 type releaseCache struct {
-	mu  sync.Mutex
-	rel *selfupdate.Release
-	err error
-	at  time.Time
+	mu       sync.Mutex
+	rel      *selfupdate.Release
+	err      error
+	at       time.Time
+	inFlight *releaseFlight
 	// fetch 是取数函数，仅为测试留的注入点；为 nil 时走真正的 GitHub 查询。
 	fetch func(context.Context, *http.Client) (*selfupdate.Release, error)
 }
@@ -79,36 +86,70 @@ var relCache = &releaseCache{}
 
 // get 返回最新 Release，命中缓存则不访问网络。
 //
-// 取数期间一直持有锁：并发请求会排队等同一次查询的结果，而不是各自去打 GitHub
-// （页面刚加载时多个标签页同时来查，正是最容易触发限流的时刻）。
+// 使用单飞（singleflight）去重而不是持锁做网络 I/O：并发请求共享同一次 GitHub
+// 查询，而 c.mu 在 20 秒网络等待期间保持释放，避免阻塞缓存读取或已取消的调用方。
+// 共享查询在独立超时上下文上执行，首个请求断开不会连累仍在等待的并发调用方。
 func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool) (*selfupdate.Release, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if !force {
 		ttl := releaseTTL
 		if c.err != nil {
 			ttl = releaseErrTTL
 		}
 		if !c.at.IsZero() && time.Since(c.at) < ttl {
-			return c.rel, c.err
+			rel, err := c.rel, c.err
+			c.mu.Unlock()
+			return rel, err
 		}
 	}
-
+	cachedRel := c.rel
+	if fl := c.inFlight; fl != nil {
+		c.mu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.rel, fl.err
+		case <-ctx.Done():
+			return cachedRel, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return cachedRel, err
+	}
+	fl := &releaseFlight{done: make(chan struct{})}
+	c.inFlight = fl
 	fetch := c.fetch
+	c.mu.Unlock()
+
 	if fetch == nil {
 		fetch = selfupdate.FetchLatest
 	}
-	ctx, cancel := context.WithTimeout(ctx, releaseTimeout)
-	defer cancel()
-	rel, err := fetch(ctx, client)
-	// 请求被取消（用户关了标签页）不代表 GitHub 有问题，别把它写进缓存，
-	// 否则下一个访客会拿到一条莫名其妙的"已取消"错误。
-	if err != nil && ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
-		return c.rel, err
+
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+		defer cancel()
+		rel, err := fetch(fetchCtx, client)
+
+		c.mu.Lock()
+		if c.inFlight == fl {
+			c.inFlight = nil
+		}
+		if err != nil && errors.Is(err, context.Canceled) {
+			fl.rel, fl.err = cachedRel, err
+		} else {
+			c.rel, c.err, c.at = rel, err, time.Now()
+			fl.rel, fl.err = rel, err
+		}
+		close(fl.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-fl.done:
+		return fl.rel, fl.err
+	case <-ctx.Done():
+		return cachedRel, ctx.Err()
 	}
-	c.rel, c.err, c.at = rel, err, time.Now()
-	return rel, err
 }
 
 // updateProgress 是推给前端的一条进度。
@@ -331,9 +372,9 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 		if tr, ok := client.Transport.(*http.Transport); ok {
 			defer tr.CloseIdleConnections()
 		}
-		// 刻意用 s.ctx 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
+		// 刻意用 s.lifecycleCtx() 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
 		// 挂在它上面下载会立刻被取消。
-		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
+		err := selfupdate.Stage(s.lifecycleCtx(), client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
 			updHub.publish(ph, pct, msg)
 		})
 		updHub.finish(err)
@@ -396,8 +437,9 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
+	lifecycle := s.lifecycleCtx()
 	// 先补一条当前状态，页面刷新后能立刻看到进行中的升级。
-	if s.ctx != nil && s.ctx.Err() != nil {
+	if lifecycle.Err() != nil {
 		return
 	}
 	cur, _ := updHub.snapshot()
@@ -407,10 +449,7 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 	send(cur)
 
 	ctx := r.Context()
-	var serverDone <-chan struct{}
-	if s.ctx != nil {
-		serverDone = s.ctx.Done()
-	}
+	serverDone := lifecycle.Done()
 	ping := time.NewTicker(streamAuthInterval)
 	defer ping.Stop()
 	for {
@@ -423,7 +462,7 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if s.ctx != nil && s.ctx.Err() != nil {
+			if lifecycle.Err() != nil {
 				return
 			}
 			if !authorized(false) {

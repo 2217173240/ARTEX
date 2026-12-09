@@ -22,6 +22,7 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  LogLine,
   NotificationMeta,
   ScopeRow,
   Task,
@@ -1028,7 +1029,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       stats: {
         channels: mockNotificationChannels.length,
         channels_on: mockNotificationChannels.filter((channel) => channel.enabled).length,
-        pending: 0, failed: 0, sent_today: 0, backlog_age_ms: 0,
+        pending: 0,
+        failed: 0,
+        sent_today: 0,
+        backlog_age_ms: 0,
       },
     } satisfies NotificationMeta;
   }
@@ -1046,7 +1050,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       const number = Number(value);
       return Number.isSafeInteger(number) && number > 0 ? number : fallback;
     };
-    return { deliveries: [], total: 0, page: positiveInt(q.get("page"), 1), page_size: positiveInt(q.get("page_size"), 50) };
+    return {
+      deliveries: [],
+      total: 0,
+      page: positiveInt(q.get("page"), 1),
+      page_size: positiveInt(q.get("page_size"), 50),
+    };
   }
   if (seg[0] === "notify") throw new Error("Notification mock supports reading and deleting demo channels only");
 
@@ -2460,7 +2469,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/tools/custom/test") return { output: "（demo）工具执行输出示例。", is_error: false };
 
   // ── MCP: saved revisions and explicit authorization ──
-  const mcpResult = (row: (typeof D.mcpServers)[number]) => ({ id: row.id, revision: row.revision, approved: row.approved, enabled: row.enabled });
+  const mcpResult = (row: (typeof D.mcpServers)[number]) => ({
+    id: row.id,
+    revision: row.revision,
+    approved: row.approved,
+    enabled: row.enabled,
+  });
   const checkRevision = (row: (typeof D.mcpServers)[number]) => {
     if (b.revision !== row.revision) throw Object.assign(new Error("配置版本已变化，请重新核对配置"), { status: 409 });
   };
@@ -2471,21 +2485,38 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const next = {
       id: existing?.id ?? Math.max(0, ...D.mcpServers.map((row) => row.id)) + 1,
       revision: (existing?.revision ?? 0) + 1,
-      name: String(input.name ?? ""), transport: (input.transport ?? "stdio") as "stdio" | "http" | "sse",
-      command: String(input.command ?? ""), args: (input.args ?? []) as string[],
-      env: (input.env ?? existing?.env ?? {}) as Record<string, string>, url: String(input.url ?? ""),
-      insecure: Boolean(input.insecure), approved: false, enabled: false, tools: existing?.tools ?? [],
+      name: String(input.name ?? ""),
+      transport: (input.transport ?? "stdio") as "stdio" | "http" | "sse",
+      command: String(input.command ?? ""),
+      args: (input.args ?? []) as string[],
+      env: (input.env ?? existing?.env ?? {}) as Record<string, string>,
+      url: String(input.url ?? ""),
+      insecure: Boolean(input.insecure),
+      approved: false,
+      enabled: false,
+      tools: existing?.tools ?? [],
     };
     const keys = ["name", "transport", "command", "args", "env", "url", "insecure"] as const;
-    const comparable = (key: typeof keys[number], value: unknown) => JSON.stringify(
-      key === "env" ? Object.entries((value ?? {}) as Record<string, string>).sort(([left], [right]) => left.localeCompare(right)) : value ?? (key === "insecure" ? false : ""),
-    );
+    const comparable = (key: (typeof keys)[number], value: unknown) =>
+      JSON.stringify(
+        key === "env"
+          ? Object.entries((value ?? {}) as Record<string, string>).sort(([left], [right]) => left.localeCompare(right))
+          : (value ?? (key === "insecure" ? false : "")),
+      );
     const changed = !existing || keys.some((key) => comparable(key, next[key]) !== comparable(key, existing[key]));
-    if (existing && !changed) { next.revision = existing.revision; next.approved = existing.approved; next.enabled = existing.enabled; }
-    if (existing) Object.assign(existing, next); else D.mcpServers.push(next);
+    if (existing && !changed) {
+      next.revision = existing.revision;
+      next.approved = existing.approved;
+      next.enabled = existing.enabled;
+    }
+    if (existing) Object.assign(existing, next);
+    else D.mcpServers.push(next);
     return mcpResult(next);
   };
-  if (path === "/mcp" && m === "GET") return { servers: D.mcpServers.map(({ env, ...row }) => ({ ...structuredClone(row), env_keys: Object.keys(env ?? {}) })) };
+  if (path === "/mcp" && m === "GET")
+    return {
+      servers: D.mcpServers.map(({ env, ...row }) => ({ ...structuredClone(row), env_keys: Object.keys(env ?? {}) })),
+    };
   if (path === "/mcp" && m === "POST") return saveMcp(b);
   if (seg[0] === "mcp" && seg[2] === "tools") return { tools: D.mcpToolsById[Number(seg[1])] ?? [] };
   if (seg[0] === "mcp" && ["approve", "disable", "refresh"].includes(seg[2])) {
@@ -2508,20 +2539,33 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   const ss = D.mcpServers.find((row) => row.name === "scopesentry");
-  if (path === "/sync/scopesentry/status") return {
-    exists: !!ss, configured: !!ss?.url && !!ss?.env?.Authorization, approved: !!ss?.approved,
-    id: ss?.id, revision: ss?.revision, enabled: !!ss?.enabled,
-    reachable: !!ss?.approved && !!ss?.enabled, url: ss?.url, tools: ss?.tools ?? [],
-  };
-  if (path === "/sync/scopesentry/datasource") return saveMcp({
-    ...ss, name: "scopesentry", transport: "http", url: b.url ?? ss?.url ?? "", revision: b.revision,
-    env: b.api_key ? { ...ss?.env, Authorization: `Bearer ${String(b.api_key)}` } : ss?.env ?? {},
-  });
+  if (path === "/sync/scopesentry/status")
+    return {
+      exists: !!ss,
+      configured: !!ss?.url && !!ss?.env?.Authorization,
+      approved: !!ss?.approved,
+      id: ss?.id,
+      revision: ss?.revision,
+      enabled: !!ss?.enabled,
+      reachable: !!ss?.approved && !!ss?.enabled,
+      url: ss?.url,
+      tools: ss?.tools ?? [],
+    };
+  if (path === "/sync/scopesentry/datasource")
+    return saveMcp({
+      ...ss,
+      name: "scopesentry",
+      transport: "http",
+      url: b.url ?? ss?.url ?? "",
+      revision: b.revision,
+      env: b.api_key ? { ...ss?.env, Authorization: `Bearer ${String(b.api_key)}` } : (ss?.env ?? {}),
+    });
   if (path.startsWith("/sync/scopesentry/")) {
     if (!ss?.approved || !ss?.enabled) throw new Error("ScopeSentry requires MCP authorization");
     if (path === "/sync/scopesentry/projects") return { projects: [], tag: {} };
     if (path === "/sync/scopesentry/tasks") return { tasks: [] };
-    if (path === "/sync/scopesentry/sync") return { status: "success", truncated: false, synced: {}, companies: null, warnings: null, errors: null };
+    if (path === "/sync/scopesentry/sync")
+      return { status: "success", truncated: false, synced: {}, companies: null, warnings: null, errors: null };
   }
 
   // ── skills ──
@@ -2665,3 +2709,74 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     ? []
     : {};
 }
+
+export function mockReport(_task?: string): string {
+  return `# ARTEX 渗透测试报告 — Acme Corp
+
+## 概览
+- 范围：acme.com（含 www / admin / api / shop / vpn 子域）
+- 已确认发现：6 项（高危 3 · 中危 3 · 低危 2）
+- 引擎模式：exploring
+
+## 关键发现
+1. **[高] 后台默认口令** admin.acme.com admin/admin123 → 可完全接管后台。
+2. **[高] SQL 注入** www.acme.com/search?q= → 可读取 acme_prod 库。
+3. **[高] IDOR** api.acme.com/v1/orders?id= → 可越权读取他人订单（含手机号/地址）。
+4. **[中] 反射型 XSS**、**暴露 .git 源码**、**登录无速率限制**。
+
+## 建议
+- 后台强制改密 + 启用 MFA、封禁默认口令。
+- search 接口参数化查询、输出编码。
+- API 增加对象级授权校验（IDOR）、更换强 JWT 密钥。
+
+> （demo）本报告由 mock 数据生成，仅用于界面演示。`;
+}
+
+export function mockWorkspaceDownloadText(path: string): string {
+  return `（demo）${path} 的下载内容示例。`;
+}
+
+export const MOCK_LOGS: LogLine[] = [
+  {
+    seq: 1,
+    ts: "2026-07-26T03:55:00Z",
+    level: "info",
+    tag: "engine",
+    text: "ARTEX v0.1.0 backend listening on :8787 (workers=3)",
+  },
+  {
+    seq: 2,
+    ts: "2026-07-26T03:55:01Z",
+    level: "info",
+    tag: "config",
+    text: "LLM configured from DB: anthropic / claude-opus-4-8",
+  },
+  {
+    seq: 3,
+    ts: "2026-07-26T03:56:10Z",
+    level: "info",
+    tag: "planner",
+    text: "task t-acme-web: 第 3 轮规划，生成意图 i-4",
+  },
+  {
+    seq: 4,
+    ts: "2026-07-26T03:57:00Z",
+    level: "warn",
+    tag: "guard",
+    text: "block bash: 目标越界 out.evil.example 不在 scope 内",
+  },
+  {
+    seq: 5,
+    ts: "2026-07-26T03:57:30Z",
+    level: "info",
+    tag: "work#1",
+    text: "report_finding: Default Credentials (high) 已落库",
+  },
+  {
+    seq: 6,
+    ts: "2026-07-26T03:58:20Z",
+    level: "error",
+    tag: "work#3",
+    text: "intercept: mysqldump 命中破坏性规则，等待人工审批",
+  },
+];

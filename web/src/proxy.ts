@@ -11,16 +11,25 @@ export async function proxy(request: NextRequest) {
 
   const checkURL = basicAuthCheckURL(request.url, process.env.AUTOPENTEST_API ?? "http://localhost:8787");
   if (!checkURL) return new NextResponse("Invalid local API proxy configuration", { status: 503 });
-  const headers = new Headers({ "X-Forwarded-Host": request.nextUrl.host,
-    "X-Forwarded-Proto": request.nextUrl.protocol.slice(0, -1) });
+  const headers = new Headers({
+    "X-Forwarded-Host": request.nextUrl.host,
+    "X-Forwarded-Proto": request.nextUrl.protocol.slice(0, -1),
+  });
   const gateCookie = request.cookies.get("artex_basic_auth");
   if (gateCookie) headers.set("Cookie", `artex_basic_auth=${gateCookie.value}`);
   const authorization = request.headers.get("authorization");
   if (authorization?.startsWith("Basic ")) headers.set("Authorization", authorization);
   let check: Response;
   try {
-    check = await fetch(checkURL, { headers, cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(10000) });
-  } catch { return new NextResponse("API proxy unavailable", { status: 503 }); }
+    check = await fetch(checkURL, {
+      headers,
+      cache: "no-store",
+      redirect: "manual",
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    return new NextResponse("API proxy unavailable", { status: 503 });
+  }
   if (check.status !== 204) {
     const response = new NextResponse(null, { status: check.status === 401 ? 401 : 503 });
     response.headers.set("Cache-Control", "no-store");
@@ -38,7 +47,8 @@ export async function proxy(request: NextRequest) {
   const isAuthPage = AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 
   // Assets share the gate, while the admin page redirect applies only to pages.
-  if (pathname.startsWith("/_next/") || /\.(?:png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|otf)$/.test(pathname)) return finish(NextResponse.next());
+  if (pathname.startsWith("/_next/") || /\.(?:png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|otf)$/.test(pathname))
+    return finish(NextResponse.next());
 
   // 未登录 → 跳转登录页
   if (!token && !isAuthPage) {

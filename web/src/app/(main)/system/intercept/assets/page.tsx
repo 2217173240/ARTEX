@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import { BanIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
@@ -29,6 +27,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import type { AssetInterceptKind, AssetInterceptRule } from "@/lib/types";
 
 // ---- kind 元信息 ----
@@ -124,7 +123,7 @@ export default function AssetInterceptPage() {
   }, [uiText]);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   function set(patch: Partial<RuleForm>) {
@@ -160,7 +159,7 @@ export default function AssetInterceptPage() {
         toast.success(uiText("规则已创建"));
       }
       setOpen(false);
-      load();
+      void load();
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -175,7 +174,7 @@ export default function AssetInterceptPage() {
       await api.deleteAssetInterceptRule(pendingDelete.id);
       toast.success(uiText("规则已删除"));
       setPendingDelete(null);
-      load();
+      void load();
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -186,7 +185,7 @@ export default function AssetInterceptPage() {
   async function handleToggle(rule: AssetInterceptRule) {
     try {
       await api.toggleAssetInterceptRule(rule.id, !rule.enabled);
-      load();
+      void load();
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -306,7 +305,7 @@ export default function AssetInterceptPage() {
           </SheetHeader>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
-            <Field label="匹配类型">
+            <Field label={uiText("匹配类型")}>
               <Select value={form.kind} onValueChange={(v) => set({ kind: v as AssetInterceptKind })}>
                 <SelectTrigger>
                   <SelectValue />
@@ -329,13 +328,13 @@ export default function AssetInterceptPage() {
             </Field>
 
             <Field
-              label="匹配内容"
+              label={uiText("匹配内容")}
               hint={
                 form.kind === "cidr"
-                  ? "CIDR 网段，形如 192.168.0.0/16"
+                  ? uiText("CIDR 网段，形如 192.168.0.0/16")
                   : form.kind.startsWith("fuzzy_")
-                    ? "模糊匹配：目标包含此内容即命中"
-                    : "全等匹配：目标需与此内容完全一致"
+                    ? uiText("模糊匹配：目标包含此内容即命中")
+                    : uiText("全等匹配：目标需与此内容完全一致")
               }
             >
               <Input
@@ -345,7 +344,7 @@ export default function AssetInterceptPage() {
               />
             </Field>
 
-            <Field label="备注（可选）">
+            <Field label={uiText("备注（可选）")}>
               <Textarea
                 placeholder={uiText("说明这条规则的用途")}
                 value={form.note}
@@ -386,9 +385,7 @@ export default function AssetInterceptPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>{uiText("确认删除")}</AlertDialogTitle>
             <AlertDialogDescription className="break-words">
-              {pendingDelete
-                ? uiText("将永久删除“{name}”。此操作无法撤销。", { name: pendingDelete.pattern })
-                : ""}
+              {pendingDelete ? uiText("将永久删除“{name}”。此操作无法撤销。", { name: pendingDelete.pattern }) : ""}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

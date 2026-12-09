@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"strings"
 )
 
 type anthropicProvider struct{ cfg Config }
@@ -199,20 +200,17 @@ func parseAnthropicResponse(raw []byte) (Message, string, Usage, error) {
 		} `json:"content"`
 		StopReason string          `json:"stop_reason"`
 		Usage      *anthropicUsage `json:"usage"`
-		Error      *struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error      *inBandError    `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Message{}, "", Usage{}, fmt.Errorf("anthropic: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil || r.Type == "error" {
-		msg := "error response"
+		msg, code, typ := "error response", "", ""
 		if r.Error != nil {
-			msg = r.Error.Message
+			msg, code, typ = r.Error.Message, string(r.Error.Code), r.Error.Type
 		}
-		return Message{}, "", Usage{}, fmt.Errorf("anthropic: %s", msg)
+		return Message{}, "", Usage{}, newInBandError("anthropic", code, typ, msg, strings.TrimSpace(string(raw)))
 	}
 	var usage Usage
 	if r.Usage != nil {
@@ -258,9 +256,7 @@ func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool,
 		Message struct {
 			Usage *anthropicUsageUpdate `json:"usage"`
 		} `json:"message"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error *inBandError `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
 		return StreamEvent{}, false, nil // tolerate non-JSON keepalives
@@ -298,11 +294,11 @@ func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool,
 	case "message_stop":
 		return StreamEvent{Type: SEMessageStop}, true, nil
 	case "error":
-		msg := "stream error"
+		msg, code, typ := "stream error", "", ""
 		if f.Error != nil {
-			msg = f.Error.Message
+			msg, code, typ = f.Error.Message, string(f.Error.Code), f.Error.Type
 		}
-		return StreamEvent{}, false, fmt.Errorf("anthropic: %s", msg)
+		return StreamEvent{}, false, newInBandError("anthropic", code, typ, msg, data)
 	}
 	return StreamEvent{}, false, nil
 }

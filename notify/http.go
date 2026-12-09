@@ -55,7 +55,14 @@ func isBlockedDialIP(ip net.IP) bool {
 	return httpsecurity.CheckDialAddress("notify", netip.AddrPortFrom(addr.Unmap(), 80).String(), false) != nil
 }
 
-// blockInternalDial 是 http.Transport 拨号器的 Control 钩子，在**连接建立时**
+func formatNotifyDialError(address string, err error) error {
+	if strings.Contains(err.Error(), "loopback") {
+		return fmt.Errorf("拒绝投递到本机地址 %s（如确需投递到本机服务，设置 %s=1）", address, AllowLocalTargetsEnv)
+	}
+	return fmt.Errorf("拒绝投递到受限地址（%w）", err)
+}
+
+// blockInternalDial 是拨号器的 Control 钩子（供 SMTP 与测试复用），在**连接建立时**
 // 检查目标地址。ARTEX_NOTIFY_ALLOW_LOCAL=1 仅允许环回地址（用于本机 SMTP 中继），
 // 绝不放行云元数据、链路本地、未指定、组播或 NAT64 地址。
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
@@ -63,24 +70,17 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(err.Error(), "loopback") {
-		return fmt.Errorf("拒绝投递到本机地址 %s（如确需投递到本机服务，设置 %s=1）", address, AllowLocalTargetsEnv)
-	}
-	return fmt.Errorf("拒绝投递到受限地址（%w）", err)
+	return formatNotifyDialError(address, err)
 }
 
-// notifyTransport 在默认 Transport 的基础上只加一个拨号守卫。
-// 用 Clone 保留默认的全部调优（连接池、HTTP/2、超时、proxy 等），
-// 避免为了加一个检查而改动其它行为。
-var notifyTransport = func() *http.Transport {
-	t, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return &http.Transport{}
-	}
-	clone := t.Clone()
-	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
-	return clone
-}()
+// notifyTransport 通过统一 httpsecurity 边界构造：默认不读取环境变量中的代理
+// （避免渗透目标/宿主机环境代理劫持通知投递），并强制连接期 SSRF 守卫。
+var notifyTransport = httpsecurity.NewSafeTransportWithPolicy(httpsecurity.TargetPolicy{
+	Prefix:            "notify",
+	AllowLoopbackFunc: allowLocalTargets,
+	DialTimeout:       10 * time.Second,
+	MapDialError:      formatNotifyDialError,
+})
 
 // httpClient 是所有渠道投递共用的客户端。
 //
@@ -92,20 +92,16 @@ var notifyTransport = func() *http.Transport {
 // 重定向到别的主机或协议；而这几家的凭据（钉钉的 access_token、企微的 key、
 // Telegram 的 bot token）**就在 URL 里**，跟随跨主机或协议降级（如 https → http）
 // 跳转等于把凭据交给重定向目标或明文暴露。同协议同主机的跳转（如末尾补斜杠）仍允许。
-var httpClient = &http.Client{
-	Timeout:   15 * time.Second,
-	Transport: notifyTransport,
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("重定向次数过多")
-		}
-		if len(via) > 0 && (req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host) {
-			return fmt.Errorf("拒绝跨源重定向（%s://%s → %s://%s）",
-				via[0].URL.Scheme, via[0].URL.Host, req.URL.Scheme, req.URL.Host)
-		}
-		return nil
-	},
-}
+var httpClient = httpsecurity.NewClientWithTransport(notifyTransport, 15*time.Second, func(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("重定向次数过多")
+	}
+	if len(via) > 0 && (req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host) {
+		return fmt.Errorf("拒绝跨源重定向（%s://%s → %s://%s）",
+			via[0].URL.Scheme, via[0].URL.Host, req.URL.Scheme, req.URL.Host)
+	}
+	return nil
+})
 
 // respBodyLimit 限制读取响应体的大小。对端异常时可能吐回超大内容，而我们只需要
 // 错误码和一小段错误描述用于展示在投递历史里。
@@ -140,6 +136,8 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	// A receiver can reflect any request data in its errors or Location header.
+	private := req.URL.User != nil || (req.URL.Path != "" && req.URL.Path != "/") || req.URL.RawQuery != "" || len(headers) > 0 || payload != nil
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		// 连接被拒、DNS 失败、超时——多为瞬时故障，交给退避重试。
@@ -150,24 +148,41 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		// 不脱敏的话，凭据会顺着这条错误串流到四个地方：notification_deliveries
 		// 的 last_error（明文落库）、投递历史接口的响应（**绕过渠道配置的掩码**）、
 		// 服务端日志、以及测试发送接口回给前端的 502 文本。
+		if private {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var opErr *net.OpError
+			if !errors.As(err, &opErr) {
+				return nil, fmt.Errorf("连接或重定向失败: %s", redactRequestTarget(url))
+			}
+			return nil, fmt.Errorf("请求失败: %w", opErr)
+		}
 		return nil, fmt.Errorf("请求失败: %s", redactTransportError(err))
 	}
 	defer resp.Body.Close()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, respBodyLimit))
 	if readErr != nil {
+		if private {
+			return nil, fmt.Errorf("读取投递响应失败 (HTTP %d)", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("读取响应失败: %w", readErr)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return raw, nil
 	}
+	detail := ""
+	if !private {
+		detail = ": " + snippet(raw)
+	}
 	// 429（限流）与 408（超时）值得重试；其余 4xx 是配置或权限问题，重试无意义。
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("对方限流或超时 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方限流或超时 (HTTP %d)%s", resp.StatusCode, detail)
 	}
 	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("对方服务异常 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方服务异常 (HTTP %d)%s", resp.StatusCode, detail)
 	}
-	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d): %s", resp.StatusCode, snippet(raw)))
+	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d)%s", resp.StatusCode, detail))
 }
 
 // snippet 把响应体压成一行短文本，用于错误信息。响应里可能带换行与大量空白，

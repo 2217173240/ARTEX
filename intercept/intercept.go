@@ -317,6 +317,30 @@ func (i *Interceptor) SetEnabledTools(tools []string) error {
 	return nil
 }
 
+// Action is the policy verdict produced by an intercept rule or model reviewer.
+type Action string
+
+const (
+	ActionAllow Action = "allow"
+	ActionAsk   Action = "ask"
+	ActionDeny  Action = "deny"
+)
+
+// Valid reports whether a is one of the recognized intercept actions.
+func (a Action) Valid() bool {
+	return a == ActionAllow || a == ActionAsk || a == ActionDeny
+}
+
+// String returns the string form of a.
+func (a Action) String() string { return string(a) }
+
+// ParseAction converts a raw policy action string into a typed Action,
+// returning ok=false for empty or unrecognized values.
+func ParseAction(raw string) (Action, bool) {
+	a := Action(raw)
+	return a, a.Valid()
+}
+
 // Decision is the outcome of a successful rule match.
 type Decision struct {
 	ModelInput       json.RawMessage
@@ -325,12 +349,19 @@ type Decision struct {
 	RuleName         string
 	ConfigDigest     string
 	ProfileID        int64
-	Action           string // "allow" | "deny" | "ask"
+	Action           string // "allow" | "deny" | "ask" (use ParsedAction() for typed switch)
 	Message          string
 	RuleID           int64
 	TimeoutEnabled   bool
 	TimeoutSeconds   int
 	TimeoutAction    string // "deny" | "allow"
+}
+
+// ParsedAction returns the typed Action and whether it is a recognized policy
+// action (ActionAllow, ActionAsk, or ActionDeny). Callers must fail closed when
+// ok is false.
+func (d Decision) ParsedAction() (Action, bool) {
+	return ParseAction(d.Action)
 }
 
 // --- LLM fallback judge ---
@@ -518,7 +549,7 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	if contextErr != nil {
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
-		out = Decision{Action: "ask", ModelFallback: true, Message: "审查上下文不完整，需要人工确认：" + contextErr.Error()}
+		out = Decision{Action: string(ActionAsk), ModelFallback: true, Message: "审查上下文不完整，需要人工确认：" + contextErr.Error()}
 	} else {
 		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
@@ -526,11 +557,10 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	if err != nil {
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型审批失败,按失败策略处理: " + err.Error()}
 	}
-	switch out.Action {
-	case "allow", "ask", "deny":
-		// valid verdict
-	default:
+	if action, ok := out.ParsedAction(); !ok {
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型输出无法解析,按失败策略处理"}
+	} else {
+		out.Action = string(action)
 	}
 	// A model verdict never carries a rule; keep RuleID 0 (→ NULL) for history.
 	out.RuleID = 0
@@ -545,11 +575,11 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	configJSON, _ := json.Marshal(cfg)
 	out.ConfigDigest = digestInput(configJSON)
 	if out.Message == "" {
-		out.Message = "[模型] " + judgeActionLabel(out.Action)
+		out.Message = "[模型] " + judgeActionLabel(Action(out.Action))
 	} else if !strings.HasPrefix(out.Message, "[模型]") {
 		out.Message = "[模型] " + out.Message
 	}
-	if out.Action == "ask" {
+	if Action(out.Action) == ActionAsk {
 		out.TimeoutEnabled = true
 		out.TimeoutSeconds = cfg.AskTimeoutSeconds
 		out.TimeoutAction = cfg.AskTimeoutAction
@@ -557,16 +587,16 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	return out, true, nil
 }
 
-func judgeActionLabel(action string) string {
+func judgeActionLabel(action Action) string {
 	switch action {
-	case "allow":
+	case ActionAllow:
 		return "放行"
-	case "deny":
+	case ActionDeny:
 		return "拦截"
-	case "ask":
+	case ActionAsk:
 		return "转人工审批"
 	default:
-		return action
+		return string(action)
 	}
 }
 

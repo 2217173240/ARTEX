@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +28,6 @@ import (
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 )
 
@@ -145,7 +143,7 @@ func compactionConfig(windowTokens int) *compaction.Config {
 		ContextWindow: windowTokens,
 		ExtraCompactableTools: []string{
 			"traffic_get", "traffic_search", "traffic_blob",
-			"list_worker_traces", "get_worker_trace", "get_worker_output",
+			"worker_trace", "list_worker_traces", "get_worker_trace", "get_worker_output",
 			"get_task_worker_trace", "get_task_graph", "get_task_node_detail",
 			"get_finding_traffic",
 			"list_assets", "list_untested_assets", "list_facts", "list_observations",
@@ -333,43 +331,18 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
 // billing, credit, quota, or account/plan usage-limit exhaustion signals.
 // Generic 429/rate-limit text, authentication failures, network errors, and
-// server failures are excluded.
-var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
-var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+// server failures are excluded. The semantics live in the Norma error boundary
+// (llm.IsQuotaExhaustedText) so the transport and the typed classifier agree.
+func IsQuotaExhaustedMessage(message string) bool { return llm.IsQuotaExhaustedText(message) }
 
-func IsQuotaExhaustedMessage(message string) bool {
-	message = strings.ToLower(message)
-	// Authentication/authorization and provider-side 5xx failures never rotate,
-	// even when a gateway happens to echo a quota-looking phrase in the body.
-	if nonFailoverHTTPStatus.MatchString(message) {
+// IsQuotaExhaustedError classifies a model-call error: a typed *llm.APIError
+// is decided by its structured kind; other errors use the shared fallback.
+func IsQuotaExhaustedError(err error) bool {
+	if err == nil {
 		return false
 	}
-	// Provider APIs frequently describe an ordinary rate limit as "quota
-	// exceeded", especially Google-style responses containing a quota metric.
-	// These limits recover with time and must stay on the current provider.
-	if transientQuotaLimit.MatchString(message) {
-		return false
-	}
-	markers := []string{
-		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted", "quota has been exhausted",
-		"exceeded your current quota", "billing_hard_limit_reached",
-		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
-		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"gousagelimiterror", "usage limit reached", "usage_limit_reached",
-		"usage limit exceeded", "exceeded your usage limit", "reached your usage limit",
-		"余额不足", "额度不足", "额度已用尽", "欠费",
-	}
-	for _, marker := range markers {
-		if strings.Contains(message, marker) {
-			return true
-		}
-	}
-	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
-	// request-rate limiting. Preserve it as an explicit exhaustion signal only
-	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	_, kind := llm.Classify(err)
+	return kind == llm.KindQuotaExhausted
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429
@@ -548,20 +521,16 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// "已中断/length/resume" 一团糟。给足预算让它把 OK 干净吐完(finish=stop)。
 	// EscalateMaxTokens 保持 false:不因截断而抬额重试,避免 resume 循环空烧。
 	//
-	// 连接测试不该带任何工具:测试跑在 ModeBypass 下,Tools 为 nil 时 SDK 会装入
-	// 不受限的内置文件/shell 工具,模型完全可能去调它们。显式传空切片,并关掉 SDK
-	// 自动追加的后台任务工具(TaskOutput/TaskStop/TaskList/Monitor)——有的模型
-	// 会用调用其中一个来回答测试,而不是输出 OK(与 goals 的目标分解同一处理)。
+	// 连接测试不带任何工具：Norma 会话默认即为空工具集（fail-closed），没有 Bash
+	// 也就不会追加后台任务工具，模型只能用文本回答。
 	probe := &connTestProvider{inner: prov}
 	reply, err := agentcore.Run(ctx, agentcore.Options{
-		Provider:               probe,
-		SystemPrompt:           []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
-		Tools:                  []actool.CoreTool{}, // 不能传 nil：nil 会让 SDK 装入不受限的内置文件/shell 工具
-		PermissionMode:         acperm.ModeBypass,
-		MaxTurns:               1,
-		MaxTokens:              8192,
-		NonStreaming:           !c.Stream, // 用该 profile 的真实收发模式做连接测试
-		DisableBackgroundTasks: true,
+		Provider:       probe,
+		SystemPrompt:   []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
+		PermissionMode: acperm.ModeBypass,
+		MaxTurns:       1,
+		MaxTokens:      8192,
+		NonStreaming:   !c.Stream, // 用该 profile 的真实收发模式做连接测试
 	}, "ping")
 	lat := time.Since(start)
 	if err != nil {

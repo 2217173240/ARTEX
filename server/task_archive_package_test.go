@@ -156,6 +156,108 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 	}
 }
 
+func TestTaskArchiveExtractionConfinesWrites(t *testing.T) {
+	payload := t.TempDir()
+	mustWriteArchiveTestFile(t, filepath.Join(payload, "files", "note.txt"), "archived note")
+	archive := filepath.Join(t.TempDir(), "notes.tar.zst")
+	_, _, checksum, err := writeTaskArchivePackage(archive, payload, &pgdb.TaskArchiveSnapshot{TaskID: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(destination, "files")); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTaskArchivePackage(archive, checksum, destination); err == nil {
+		t.Error("extraction accepted a directory link outside its destination")
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("outside directory contents changed: entries=%v err=%v", entries, err)
+	}
+}
+
+func TestArchiveMetadataReplacementPreservesLinkedFiles(t *testing.T) {
+	for _, name := range []string{"manifest.json", "restore-journal.json"} {
+		t.Run(name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			payload := filepath.Join(dataDir, "payload")
+			if err := os.Mkdir(payload, archiveDirMode); err != nil {
+				t.Fatal(err)
+			}
+			outside := filepath.Join(t.TempDir(), "existing.json")
+			mustWriteArchiveTestFile(t, outside, "original")
+			if err := os.Link(outside, filepath.Join(payload, name)); err != nil {
+				t.Fatal(err)
+			}
+			if name == "manifest.json" {
+				archive := filepath.Join(t.TempDir(), "task.tar.zst")
+				const leftover = ".archive-json-interrupted"
+				mustWriteArchiveTestFile(t, filepath.Join(payload, leftover), "partial metadata")
+				_, _, checksum, err := writeTaskArchivePackage(archive, payload, &pgdb.TaskArchiveSnapshot{TaskID: 42})
+				if err != nil {
+					t.Fatal(err)
+				}
+				restore := t.TempDir()
+				if err := extractTaskArchivePackage(archive, checksum, restore); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(restore, leftover)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal("archive included interrupted metadata")
+				}
+			} else if _, err := installTaskArchiveFiles(dataDir, payload, "42", 1); err != nil {
+				t.Fatal(err)
+			}
+			if content, err := os.ReadFile(outside); err != nil || string(content) != "original" {
+				t.Fatalf("writing %s changed the linked file, read error=%v", name, err)
+			}
+			if content, err := os.ReadFile(filepath.Join(payload, name)); err != nil || !json.Valid(content) {
+				t.Fatalf("%s did not contain JSON after replacement: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestArchiveRestoreMovesStayInDataDirectory(t *testing.T) {
+	for _, operation := range []string{"install", "rollback"} {
+		t.Run(operation, func(t *testing.T) {
+			dataDir, outside := t.TempDir(), t.TempDir()
+			extracted := filepath.Join(dataDir, "restoring")
+			mustWriteArchiveTestFile(t, filepath.Join(extracted, "files", "tasks", "42", "note"), "archived")
+			dest := filepath.Join(dataDir, "tasks")
+			if operation == "install" {
+				if err := os.Symlink(outside, dest); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := installTaskArchiveFiles(dataDir, extracted, "42", 1); err == nil {
+					t.Error("restore accepted an external destination")
+				}
+				if _, err := os.Stat(filepath.Join(outside, "42")); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal("restore wrote outside the data directory")
+				}
+				return
+			}
+			stage, err := installTaskArchiveFiles(dataDir, extracted, "42", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(dest, filepath.Join(dataDir, "original")); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(outside, "42", "note")
+			mustWriteArchiveTestFile(t, marker, "unrelated")
+			if err := os.Symlink(outside, dest); err != nil {
+				t.Fatal(err)
+			}
+			if err := stage.rollback(); err == nil {
+				t.Error("restore rollback accepted an external source")
+			}
+			if content, err := os.ReadFile(marker); err != nil || string(content) != "unrelated" {
+				t.Fatal("restore rollback moved an unrelated file")
+			}
+		})
+	}
+}
+
 func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 	dataDir := t.TempDir()
 	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
@@ -223,7 +325,7 @@ func TestTaskArchiveRestoreJournalRollsBackInterruptedInstall(t *testing.T) {
 	if journal.ArchiveID != 11 || len(journal.Moves) != 1 {
 		t.Fatalf("unexpected restore journal: %+v", journal)
 	}
-	recovered := &taskArchiveRestoreFiles{extracted: extracted, moves: journal.Moves}
+	recovered := &taskArchiveRestoreFiles{dataDir: dataDir, extracted: extracted, moves: journal.Moves}
 	if err := recovered.rollback(); err != nil {
 		t.Fatal(err)
 	}

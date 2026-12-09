@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -46,18 +45,11 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad intent id")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerMessageBytes)
 	var req struct {
 		Message   string `json:"message"`
 		RequestID string `json:"request_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大")
-			return
-		}
-		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxWorkerMessageBytes, &req) {
 		return
 	}
 	message := strings.TrimSpace(req.Message)
@@ -127,7 +119,7 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 	// runDetachedIntent transitions paused->running, emits the user turn and starts a
 	// dedicated run. Root the run at s.ctx so a disconnected browser cannot strand it
 	// while task pause/delete/shutdown still stop it.
-	if err := s.engine.runDetachedIntent(s.ctx, t, iid, requestID, message, agentMessage); err != nil {
+	if err := s.engine.runDetachedIntent(s.lifecycleCtx(), t, iid, requestID, message, agentMessage); err != nil {
 		switch {
 		case errors.Is(err, db.ErrIntentStateConflict):
 			writeErr(w, http.StatusConflict, err.Error())

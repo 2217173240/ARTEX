@@ -92,10 +92,11 @@ func (s *Server) initSideQuestions() {
 		close(s.side.done)
 		return
 	}
-	if err := s.m.pg.InterruptSideRequests(s.ctx); err != nil {
+	if err := s.m.pg.InterruptSideRequests(s.lifecycleCtx()); err != nil {
 		log.Printf("[btw] recover: %v", err)
 	}
-	s.ctx = sidequestion.WithPublisher(s.ctx, s.publishSideSnapshot)
+	s.ctx = sidequestion.WithPublisher(s.lifecycleCtx(), s.publishSideSnapshot)
+	sideCtx := s.lifecycleCtx()
 	go func() {
 		defer close(s.side.done)
 		tick := time.NewTicker(250 * time.Millisecond)
@@ -104,7 +105,7 @@ func (s *Server) initSideQuestions() {
 			select {
 			case <-tick.C:
 				s.flushSideSnapshotsMatching(false, nil)
-			case <-s.ctx.Done():
+			case <-sideCtx.Done():
 				s.flushSideSnapshots()
 				return
 			}
@@ -387,13 +388,11 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeJSON(w, 200, map[string]any{"items": items, "current": current, "next_cursor": next, "snapshot": meta})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var in struct {
 		Question string `json:"question"`
 		ClientID string `json:"client_request_id"`
 	}
-	if json.NewDecoder(r.Body).Decode(&in) != nil {
-		writeErr(w, 400, "bad json")
+	if !decodeJSONWithLimit(w, r, 32<<10, &in) {
 		return
 	}
 	in.Question = strings.TrimSpace(in.Question)
@@ -458,7 +457,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		return
 	}
 	if created {
-		ctx, cancel := context.WithTimeout(s.ctx, 120*time.Second)
+		ctx, cancel := context.WithTimeout(s.lifecycleCtx(), 120*time.Second)
 		s.side.mu.Lock()
 		s.side.runs[e.ID] = sideRun{key: key, parent: p, cancel: cancel, done: make(chan struct{})}
 		s.side.mu.Unlock()
@@ -631,7 +630,7 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.ctx.Done():
+		case <-s.lifecycleCtx().Done():
 			return
 		case <-tick.C:
 		case <-heartbeat.C:

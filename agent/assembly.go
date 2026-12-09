@@ -71,7 +71,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	if agentKey == "reporter" && isFindingCaseReview(ctx) {
 		out = historicalFindingCaseTools(out)
 	}
-	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out, def.FindingGuidance = findingWorkflowTools(ctx, agentKey, out)
 	out, def.CaseGuidance = findingCaseWorkflow(agentKey, out)
 	if agentKey == "reporter" && isFindingCaseReview(ctx) {
 		def.FindingGuidance = ""

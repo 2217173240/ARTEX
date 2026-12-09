@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -28,17 +26,7 @@ const (
 )
 
 func decodeConversationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxConversationRequestBytes)
-	if err := decode(w, r, value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
-		return false
-	}
-	return true
+	return decodeJSONWithLimit(w, r, maxConversationRequestBytes, value)
 }
 
 // ---------- conversations (chat page) ----------
@@ -397,7 +385,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		Attachments []chatAttachment `json:"attachments,omitempty"` // 方式1 上传的文件(路径相对会话工作目录)
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	msg := strings.TrimSpace(req.Message)
@@ -490,15 +478,15 @@ func (s *Server) triggerAttributionContext(ctx context.Context, worker string, t
 		return ctx
 	}
 	ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(taskID, 10))
-	var expID sql.NullInt64
-	err := s.m.pg.QueryRowContext(ctx, `SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID)
+	expID, found, err := s.m.pg.TaskExplorationID(ctx, taskID)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("[trigger] task %d exploration attribution lookup failed: %v", taskID, err)
-		}
+		log.Printf("[trigger] task %d exploration attribution lookup failed: %v", taskID, err)
 		return ctx
 	}
-	return llmrec.WithExplorationID(ctx, expID.Int64)
+	if !found {
+		return ctx
+	}
+	return llmrec.WithExplorationID(ctx, expID)
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
@@ -506,7 +494,7 @@ func (s *Server) triggerAttributionContext(ctx context.Context, worker string, t
 func (s *Server) conversationRunContext(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
 	// Per-run cancellable context so a manual stop (pgStopConversation) can abort
 	// just this session. Registered under chatMu so the stop handler can find it.
-	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
+	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.lifecycleCtx(), id))
 	s.chatMu.Lock()
 	s.chatCancel[busyKey] = cancel
 	s.chatMu.Unlock()
@@ -528,7 +516,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		manualReview, err := s.isHistoricalFindingReview(c.ID)
 		if err != nil {
 			finishReason = err.Error()
-			_, _ = s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='failed',error=$2 WHERE conversation_id=$1`, c.ID, finishReason)
+			_ = s.m.pg.SetFindingCaseReviewRunState(context.Background(), c.ID, "failed", finishReason)
 			return
 		}
 		if manualReview {
@@ -549,7 +537,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 					state, reason = "failed", err.Error()
 				}
 			}
-			_, _ = s.m.pg.Exec(`UPDATE finding_case_review_runs SET state=$2,error=$3 WHERE conversation_id=$1 AND state='running'`, c.ID, state, reason)
+			_ = s.m.pg.FinishRunningFindingCaseReviewRun(context.Background(), c.ID, state, reason)
 		}()
 	}
 	if c.AgentKey == db.FindingRetestAgentKey {
@@ -675,7 +663,7 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 // launched run re-pumps on completion (runAndPump) to fill the freed slot. Caller
 // holds queueMu.
 func (s *Server) pumpLocked(agentKey string) {
-	if s.ctx.Err() != nil {
+	if s.lifecycleCtx().Err() != nil {
 		return
 	}
 	cfg := s.triggerCfg[agentKey]
@@ -864,7 +852,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	defer func() {
 		if r := recover(); r != nil {
 			if item.conversationID > 0 {
-				_, _ = s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='failed',error=$2 WHERE conversation_id=$1`, item.conversationID, fmt.Sprint(r))
+				_ = s.m.pg.SetFindingCaseReviewRunState(context.Background(), item.conversationID, "failed", fmt.Sprint(r))
 			}
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
@@ -878,13 +866,13 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	var err error
 	if item.conversationID > 0 {
 		c, err = pg.GetConversation(item.conversationID)
-		_, _ = pg.Exec(`UPDATE finding_case_review_runs SET state='running' WHERE conversation_id=$1`, item.conversationID)
+		_ = pg.SetFindingCaseReviewRunState(context.Background(), item.conversationID, "running", "")
 	} else {
 		c, err = pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
 	}
 	if err != nil || c == nil {
 		if item.conversationID > 0 {
-			_, _ = pg.Exec(`UPDATE finding_case_review_runs SET state='failed',error='整理会话不可用' WHERE conversation_id=$1`, item.conversationID)
+			_ = pg.SetFindingCaseReviewRunState(context.Background(), item.conversationID, "failed", "整理会话不可用")
 		}
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
 		return

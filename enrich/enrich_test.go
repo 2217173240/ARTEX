@@ -129,3 +129,74 @@ func TestEngineConcurrentEnqueueAndClose(t *testing.T) {
 		e.Close()
 	}
 }
+
+func TestEngineCooldownIsBounded(t *testing.T) {
+	e := New(nil, nil, 1)
+	defer e.Close()
+	for i := int64(1); i <= maxCooldownEntries+250; i++ {
+		if skipped := e.onCooldown(job{kind: jobHTTP, id: i}); skipped {
+			t.Fatalf("first run of id %d was unexpectedly skipped", i)
+		}
+	}
+	e.coolMu.Lock()
+	size := len(e.cool)
+	e.coolMu.Unlock()
+	if size > maxCooldownEntries {
+		t.Fatalf("cooldown map grew unbounded: got %d, max %d", size, maxCooldownEntries)
+	}
+}
+
+func TestEngineHTTPProbeRejectsUnsafeTargetsAndInvalidProxy(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Invalid proxy must fail closed (must not fall back to direct dial).
+	eBadProxy := New(nil, func() string { return "ftp://invalid-proxy:21" }, 1)
+	defer eBadProxy.Close()
+	eBadProxy.doHTTP(1, srv.URL)
+	if hits.Load() != 0 {
+		t.Fatalf("invalid proxy fell back to direct request (%d hits)", hits.Load())
+	}
+
+	// Non-http(s) and cloud metadata targets must be rejected before dialing.
+	e := New(nil, nil, 1)
+	defer e.Close()
+	for _, badURL := range []string{
+		"file:///etc/passwd",
+		"gopher://127.0.0.1:6379/_INFO",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://168.63.129.16/machine/",
+		"http://[fd00:ec2::254]/latest/",
+		"http://[64:ff9b::169.254.169.254]/",
+	} {
+		e.doHTTP(2, badURL)
+	}
+}
+
+func TestHTTPProxyPolicyUsesOneSnapshotPerRequest(t *testing.T) {
+	var proxyRequests atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyRequests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	var reads int
+	engine := New(nil, func() string {
+		reads++
+		if reads == 1 {
+			return proxy.URL
+		}
+		return "invalid"
+	}, 1)
+	defer engine.Close()
+	engine.doHTTP(1, "http://asset.invalid/")
+	engine.doHTTP(2, "http://asset.invalid/")
+	if reads != 2 || proxyRequests.Load() != 1 {
+		t.Fatalf("two requests read the proxy %d times and sent %d requests through it", reads, proxyRequests.Load())
+	}
+}

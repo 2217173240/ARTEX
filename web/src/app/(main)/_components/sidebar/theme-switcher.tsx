@@ -26,11 +26,7 @@ export function ThemeSwitcher() {
     themeMode === "light" ? uiText("浅色") : themeMode === "dark" ? uiText("深色") : uiText("跟随系统");
 
   return (
-    <Button
-      size="icon"
-      onClick={cycleTheme}
-      aria-label={uiText("当前主题：{v0}，点击切换主题", { v0: themeLabel })}
-    >
+    <Button size="icon" onClick={cycleTheme} aria-label={uiText("当前主题：{v0}，点击切换主题", { v0: themeLabel })}>
       {/* SYSTEM */}
       <Monitor className="hidden [html[data-theme-mode=system]_&]:block" />
 

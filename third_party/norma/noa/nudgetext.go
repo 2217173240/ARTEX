@@ -22,6 +22,10 @@ type NudgeSections struct {
 	EmergencyHeader SectionOverride
 	T2Guidance      SectionOverride
 	T3Guidance      SectionOverride
+	// Tools names the tools registered in the session, so the archive guidance
+	// in the compression rules names only those tools. nil keeps the legacy
+	// text (see HowToCompressRulesFor).
+	Tools []string
 }
 
 // The nudge carries every one-off instruction: when to compress, what not to
@@ -204,7 +208,7 @@ func renderTierNudge(d NudgeDecision, s NudgeSections, breakdown string, isEmerg
 		sectionCompressTool,
 		fmt.Sprintf(`Example: Compress({ content: [{ startId: %q, endId: %q, summary: "..." }] })`, startID, endID),
 		"",
-		HowToCompressRules,
+		HowToCompressRulesFor(s.Tools),
 		"",
 		rules,
 	}
@@ -235,7 +239,7 @@ func renderEmergencyNudge(d NudgeDecision, s NudgeSections, breakdown, blockMap 
 		`{ "topic": "...", "content": [{ "startId": "<ID>", "endId": "<ID>", "summary": "..." }] }`,
 		"Only use IDs from visible messages above. Compress older work first.",
 		"",
-		HowToCompressRules,
+		HowToCompressRulesFor(s.Tools),
 		"",
 		FormatRanges(d.CompressibleRanges, d.ProtectedRanges),
 	)
@@ -259,7 +263,7 @@ func renderGentleNudge(d NudgeDecision, s NudgeSections, breakdown, blockMap str
 		"",
 		sectionCompressTool,
 		"",
-		HowToCompressRules,
+		HowToCompressRulesFor(s.Tools),
 		"",
 		FormatRanges(d.CompressibleRanges, d.ProtectedRanges),
 	}

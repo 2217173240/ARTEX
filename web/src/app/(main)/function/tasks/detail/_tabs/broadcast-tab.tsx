@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import {
@@ -33,10 +31,12 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
+import { getActiveLocale, tActive, useI18n } from "@/lib/i18n";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type { Edge, ExploreKind, FindingAsset, NewAssetType, TaskNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 const PAGE_SIZES = [20, 50, 100];
 const POLL_MS = 8000;
@@ -109,7 +109,16 @@ const KIND_META: Record<string, KindMeta> = {
 };
 
 // 可筛选的类型。起点(fact/state=origin)不单独列,它跟着「事实」一起过滤。
-const FILTER_KINDS: ExploreKind[] = ["goal", "intent", "observation", "validity_gate", "fact", "finding", "hint", "digest"];
+const FILTER_KINDS: ExploreKind[] = [
+  "goal",
+  "intent",
+  "observation",
+  "validity_gate",
+  "fact",
+  "finding",
+  "hint",
+  "digest",
+];
 
 const REL_LABEL: Record<string, string> = {
   spawns: "派生",
@@ -190,19 +199,28 @@ function prettyPayload(raw?: string): string {
 function relTime(ts: number, now: number): string {
   if (!now || !ts) return "";
   const sec = Math.max(0, (now - ts) / 1000);
-  if (sec < 60) return "刚刚";
-  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`;
-  return `${Math.floor(sec / 86400)} 天前`;
+  if (sec < 60) return tActive("刚刚");
+  if (sec < 3600) return tActive("{v0} 分钟前", { v0: Math.floor(sec / 60) });
+  if (sec < 86400) return tActive("{v0} 小时前", { v0: Math.floor(sec / 3600) });
+  return tActive("{v0} 天前", { v0: Math.floor(sec / 86400) });
 }
 
-const dayFmt = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "short" });
-const clockFmt = new Intl.DateTimeFormat("zh-CN", {
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hour12: false,
-});
+function formatDay(date: Date): string {
+  return new Intl.DateTimeFormat(getActiveLocale(), {
+    month: "long",
+    day: "numeric",
+    weekday: "short",
+  }).format(date);
+}
+
+function formatClock(date: Date): string {
+  return new Intl.DateTimeFormat(getActiveLocale(), {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
 
 function NodeStateBadge({ node }: { node: TaskNode }) {
   const { t: uiText } = useI18n();
@@ -295,7 +313,7 @@ function RelatedNodeCard({ node, assets }: { node: TaskNode; assets: FindingAsse
           {uiText("来源")}
           {node.origin || "system"}
         </span>
-        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("zh-CN")}</span>
+        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString(getActiveLocale())}</span>
       </div>
       <p className="line-clamp-4 text-xs break-words">{summary || uiText("（无摘要）")}</p>
       <AssetList assets={assets} dense />
@@ -389,7 +407,7 @@ function BroadcastRow({
     <div className={cn("relative grid grid-cols-[4.5rem_1.75rem_1fr] gap-x-2", fresh && "bg-primary/5")}>
       {/* 时间列 */}
       <div className="py-3 text-right text-xs text-muted-foreground tabular-nums">
-        <div>{Number.isNaN(ts) ? "--:--:--" : clockFmt.format(ts)}</div>
+        <div>{Number.isNaN(ts) ? "--:--:--" : formatClock(new Date(ts))}</div>
         <div className="text-[11px] opacity-70">{relTime(ts, now)}</div>
       </div>
 
@@ -452,7 +470,7 @@ function BroadcastRow({
                 {uiText("来源")}
                 {node.origin || "system"}
               </span>
-              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("zh-CN")}</span>
+              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString(getActiveLocale())}</span>
             </div>
             {node.state === "deleted" && node.delete_reason && (
               <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs">
@@ -508,9 +526,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   const atLive = page === 1 && order === "desc";
 
   React.useEffect(() => {
-    setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(t);
+    return startVisibilityPoll(() => setNow(Date.now()), 30000);
   }, []);
 
   // 输入防抖:打字停 300ms 才真正查询,并回到第一页。
@@ -563,16 +579,16 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         .catch(() => {
           // 轮询是尽力而为:保留上一次成功的播报内容,下一轮自动重试。
         });
-    void load();
     if (!live) {
+      void load();
       return () => {
         alive = false;
       };
     }
-    const timer = setInterval(load, POLL_MS);
+    const stop = startVisibilityPoll(load, POLL_MS);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId, page, size, kinds, query, order, live, atLive]);
 
@@ -608,7 +624,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   const groups: Array<{ day: string; rows: TaskNode[] }> = [];
   for (const node of items) {
     const ts = Date.parse(node.ts);
-    const day = Number.isNaN(ts) ? "未知日期" : dayFmt.format(ts);
+    const day = Number.isNaN(ts) ? uiText("未知日期") : formatDay(new Date(ts));
     const last = groups[groups.length - 1];
     if (last && last.day === day) last.rows.push(node);
     else groups.push({ day, rows: [node] });

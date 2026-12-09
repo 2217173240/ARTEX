@@ -1,13 +1,11 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-import { DeleteConfirmation } from "@/components/delete-confirmation";
-
 import * as React from "react";
 
 import { BellIcon, PlusIcon, SendIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { DeleteConfirmation } from "@/components/delete-confirmation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -19,6 +17,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import type { NotificationChannel, NotificationFilter, NotificationMeta } from "@/lib/types";
 
 import {
@@ -378,7 +377,6 @@ export default function NotifyPage() {
             </button>
 
             {channels.map((ch) => (
-              // biome-ignore lint/a11y/useSemanticElements: 卡片内含开关与删除按钮，不能使用原生 <button>
               <Card
                 key={ch.id}
                 role="button"
@@ -401,7 +399,9 @@ export default function NotifyPage() {
                 <CardHeader className="min-w-0">
                   <div className="flex min-w-0 items-center gap-2">
                     <BellIcon className="text-muted-foreground size-4 shrink-0" />
-                    <CardTitle className="min-w-0 flex-1 truncate text-base" title={ch.name}>{ch.name}</CardTitle>
+                    <CardTitle className="min-w-0 flex-1 truncate text-base" title={ch.name}>
+                      {ch.name}
+                    </CardTitle>
                     {/* 卡片整体可点（进入编辑），所以这两个控件必须各自吞掉冒泡，
                         否则开关/删除会顺带触发编辑。把 stopPropagation 挂在控件自己
                         身上，而不是套一层 div：套 div 会造出一个「看起来可交互但没有
@@ -413,15 +413,19 @@ export default function NotifyPage() {
                         onClick={(e) => e.stopPropagation()}
                         aria-label={uiText("启用")}
                       />
-                      <DeleteConfirmation name={ch.name} description={uiText("通知渠道及其投递记录将被删除，该渠道将停止接收通知。")} onConfirm={() => removeChannel(ch)}>
-                      <Button
-                        size="icon"
-                        variant="outline"
-                        aria-label={uiText("删除")}
-                        onClick={(e) => e.stopPropagation()}
+                      <DeleteConfirmation
+                        name={ch.name}
+                        description={uiText("通知渠道及其投递记录将被删除，该渠道将停止接收通知。")}
+                        onConfirm={() => removeChannel(ch)}
                       >
-                        <Trash2Icon className="text-destructive" />
-                      </Button>
+                        <Button
+                          size="icon"
+                          variant="outline"
+                          aria-label={uiText("删除")}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Trash2Icon className="text-destructive" />
+                        </Button>
                       </DeleteConfirmation>
                     </div>
                   </div>

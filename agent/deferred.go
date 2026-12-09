@@ -67,7 +67,7 @@ func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary
 	return system, boundary
 }
 
-// seedUnlockFromHistory replays prior Skill() invocations in the conversation so
+// seedUnlockFromHistory replays successful Skill() invocations in the conversation so
 // their skill-gated MCPs are re-unlocked on a resumed session (design doc C2). The
 // main agent builds a fresh session each turn; its in-memory unlock set would
 // otherwise reset, leaving the model able to see a skill-revealed tool name yet
@@ -76,9 +76,24 @@ func seedUnlockFromHistory(msgs []llm.Message, unlockSkill func(string)) {
 	if unlockSkill == nil {
 		return
 	}
-	for _, m := range msgs {
-		for _, b := range m.ToolUses() {
-			if b.Name != "Skill" {
+	for i, m := range msgs {
+		if m.Role != llm.RoleAssistant || i+1 == len(msgs) || msgs[i+1].Role != llm.RoleUser {
+			continue
+		}
+		uses := m.ToolUses()
+		callCounts := make(map[string]int, len(uses))
+		for _, b := range uses {
+			callCounts[b.ID]++
+		}
+		success := make(map[string]bool, len(uses))
+		for _, b := range msgs[i+1].Content {
+			if b.Type == llm.BlockToolResult {
+				_, duplicate := success[b.ToolUseID]
+				success[b.ToolUseID] = !duplicate && !b.IsError
+			}
+		}
+		for _, b := range uses {
+			if b.Name != "Skill" || b.ID == "" || callCounts[b.ID] != 1 || !success[b.ID] {
 				continue
 			}
 			var in struct {

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -655,4 +656,113 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		return result, err
 	}
 	return result, tx.Commit()
+}
+
+// TaskExplorationID returns the exploration_id associated with taskID, or
+// found=false when the task row does not exist or has NULL exploration_id.
+func (d *DB) TaskExplorationID(ctx context.Context, taskID int64) (expID int64, found bool, err error) {
+	var nullable sql.NullInt64
+	err = d.QueryRowContext(ctx, `SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&nullable)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return nullable.Int64, nullable.Valid, nil
+}
+
+// TaskAdmissionParams describes an optimistic compare-and-set lifecycle update
+// performed when admitting, queueing, or transitioning a task.
+type TaskAdmissionParams struct {
+	TaskID              int64
+	Status              string
+	Queued              bool
+	Mode                string
+	PreservePosition    bool
+	ExpectedStatus      string
+	ExpectedPaused      bool
+	ExpectedPauseOrigin string
+}
+
+// TaskAdmissionResult carries the authoritative timestamps and queue mode
+// returned by PostgreSQL after ApplyTaskAdmission succeeds.
+type TaskAdmissionResult struct {
+	QueuedAt    sql.NullTime
+	QueueMode   string
+	CompletedAt sql.NullTime
+	FirstRunAt  sql.NullTime
+	DeadlineAt  sql.NullTime
+}
+
+// ApplyTaskAdmission atomically transitions task status and queue state if the
+// row still matches the expected status/pause precondition and is not being
+// deleted or archived. Returns sql.ErrNoRows when the precondition fails.
+func (d *DB) ApplyTaskAdmission(ctx context.Context, p TaskAdmissionParams) (TaskAdmissionResult, error) {
+	var res TaskAdmissionResult
+	err := d.QueryRowContext(ctx, `UPDATE tasks
+	SET status=$2,
+	    completed_at=CASE
+	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
+	        ELSE NULL
+	    END,
+	    paused=false,
+	    pause_origin='',
+	    queued=$3,
+	    queued_at=CASE
+	        WHEN NOT $3 THEN NULL
+	        WHEN $5 AND queued THEN COALESCE(queued_at, now())
+	        ELSE now()
+	    END,
+	    queue_mode=CASE
+	        WHEN NOT $3 THEN ''
+	        WHEN ($5 AND queued AND queue_mode='bootstrap') OR $4='bootstrap' THEN 'bootstrap'
+	        ELSE 'resume'
+	    END,
+	    first_run_at=CASE
+	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
+	        ELSE first_run_at
+	    END,
+	    deadline_at=CASE
+	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
+	        ELSE deadline_at
+	    END
+	WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL AND status=$6 AND paused=$7 AND pause_origin=$8
+ AND NOT EXISTS (SELECT 1 FROM task_archives a WHERE a.task_id=tasks.id AND a.state IN ('archive_queued','archiving'))
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`,
+		p.TaskID, p.Status, p.Queued, p.Mode, p.PreservePosition, p.ExpectedStatus, p.ExpectedPaused, p.ExpectedPauseOrigin,
+	).Scan(&res.QueuedAt, &res.QueueMode, &res.CompletedAt, &res.FirstRunAt, &res.DeadlineAt)
+	return res, err
+}
+
+// ApplyTaskPause atomically removes a task from the admission queue and marks
+// it paused with origin, returning the preserved queue_mode. Returns
+// sql.ErrNoRows if the task is terminal, deleted, archiving, or already paused
+// with a non-overridable origin.
+func (d *DB) ApplyTaskPause(ctx context.Context, taskID int64, origin string) (string, error) {
+	var mode string
+	err := d.QueryRowContext(ctx, `UPDATE tasks
+		SET paused=true, pause_origin=$2, queued=false, queued_at=NULL
+		WHERE id=$1 AND deleted_at IS NULL AND (paused=false OR ($2='manual' AND pause_origin='schedule'))
+		  AND status NOT IN ('done','failed','timeout') AND archived_at IS NULL
+ AND NOT EXISTS (SELECT 1 FROM task_archives a WHERE a.task_id=tasks.id AND a.state IN ('archive_queued','archiving'))
+		RETURNING COALESCE(queue_mode,'')`, taskID, origin).Scan(&mode)
+	return mode, err
+}
+
+// EnqueueTaskLifecycle marks a task queued for admission in PostgreSQL and
+// returns the committed queued_at timestamp and queue_mode.
+func (d *DB) EnqueueTaskLifecycle(ctx context.Context, taskID int64, mode string) (time.Time, string, error) {
+	var queuedAt time.Time
+	var committedMode string
+	err := d.QueryRowContext(ctx, `UPDATE tasks
+		SET queued=true,
+		    queued_at=CASE WHEN queued THEN COALESCE(queued_at, now()) ELSE now() END,
+		    queue_mode=CASE
+		        WHEN queue_mode='bootstrap' OR $2='bootstrap' THEN 'bootstrap'
+		        ELSE 'resume'
+		    END
+		WHERE id=$1 AND deleted_at IS NULL
+		RETURNING queued_at, queue_mode`, taskID, mode).Scan(&queuedAt, &committedMode)
+	return queuedAt, committedMode, err
 }

@@ -1,5 +1,7 @@
 import ts from "typescript";
 
+import * as helpers from "./approval-history.ts";
+import * as approvalQueue from "./approval-queue.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -29,8 +31,6 @@ function loadTS(filename, context = {}, cache = new Map()) {
   });
   return module.exports;
 }
-const helpers = loadTS(path.join(lib, "approval-history.ts"));
-const approvalQueue = loadTS(path.join(lib, "approval-queue.ts"));
 const { approvalFilterError, approvalDecisionSource } = helpers;
 const ids = (response) => Array.from(response.items, (row) => row.id);
 
@@ -232,10 +232,24 @@ function pageHarness(initialTask) {
         "@/lib/chat-send-mode": {
           isImeComposing: (e) => Boolean(e?.nativeEvent?.isComposing || e?.nativeEvent?.keyCode === 229),
         },
-        "@/lib/i18n": { useI18n: () => ({ t: translateUI }) },
+        "@/lib/i18n": { useI18n: () => ({ t: translateUI }), getActiveLocale: () => "zh-CN", tActive: translateUI },
         "@/lib/utils": {
           cn: (...values) => values.filter(Boolean).join(" "),
           copyText: async () => true,
+        },
+        "@/lib/visibility-poll": {
+          startVisibilityPoll: (fn, delay, options) => {
+            if (options?.immediate !== false) void fn();
+            const id = schedule(
+              () => {
+                if (options?.isPaused?.()) return;
+                void fn();
+              },
+              delay,
+              true,
+            );
+            return () => timers.delete(id);
+          },
         },
         sonner: { toast: { success: () => undefined, error: () => undefined } },
       })[name] ?? components,

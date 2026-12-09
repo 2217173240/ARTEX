@@ -28,9 +28,9 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	defer conn.Close()
-	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
+	if _, err := conn.Exec(`SELECT pg_advisory_lock($1)`, db.TestSuiteAdvisoryLockKey); err != nil {
 		os.Exit(m.Run())
 	}
-	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
+	defer func() { _, _ = conn.Exec(`SELECT pg_advisory_unlock($1)`, db.TestSuiteAdvisoryLockKey) }()
 	os.Exit(m.Run())
 }

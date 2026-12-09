@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -113,8 +112,7 @@ func (s *Server) createFindingNote(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Body string `json:"body"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&body); err != nil {
-		writeErr(w, 400, "bad json")
+	if !decodeJSONWithLimit(w, r, 128<<10, &body) {
 		return
 	}
 	n, err := s.m.pg.AddFindingNote(r.Context(), id, contextTask, findingManualActor, body.Body)

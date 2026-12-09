@@ -186,11 +186,11 @@ func NewWithOptions(ctx context.Context, server, url string, headers map[string]
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{
-		Timeout:       120 * time.Second,
-		Transport:     newSSRFTransport(url, insecure),
-		CheckRedirect: httpsecurity.SameOriginRedirect,
-	}
+	hc := httpsecurity.NewClientWithTransport(
+		newSSRFTransport(url, insecure),
+		120*time.Second,
+		httpsecurity.SameOriginRedirect,
+	)
 	c := &Client{
 		guard:    newCircuit(options),
 		server:   server,
@@ -222,10 +222,11 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{
-		Transport:     newSSRFTransport(sseURL, insecure),
-		CheckRedirect: httpsecurity.SameOriginRedirect, // the SSE stream is intentionally long-lived.
-	}
+	hc := httpsecurity.NewClientWithTransport(
+		newSSRFTransport(sseURL, insecure),
+		0, // the SSE stream is intentionally long-lived.
+		httpsecurity.SameOriginRedirect,
+	)
 	streamCtx, cancel := context.WithCancel(context.Background())
 	setupCtx, setupCancel := context.WithTimeout(ctx, 120*time.Second)
 	defer setupCancel()

@@ -42,6 +42,7 @@ import { api } from "@/lib/api";
 import { taskTab, taskTabHref } from "@/lib/finding-navigation";
 import { useI18n } from "@/lib/i18n";
 import type { LLMProfile, Task } from "@/lib/types";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 import { SessionsTab } from "./_tabs/sessions-tab";
 
@@ -142,7 +143,11 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
     : (activeProfile?.name ?? (activeID ? uiText("配置 #{v0}", { v0: activeID }) : uiText("跟随默认配置")));
   const activeIndex = chain.indexOf(activeID);
   const backupCount = activeIndex >= 0 ? Math.max(0, chain.length - activeIndex - 1) : 0;
-  const currentTitle = [currentLabel, activeProfile?.model, backupCount > 0 ? `${backupCount} 个备用` : ""]
+  const currentTitle = [
+    currentLabel,
+    activeProfile?.model,
+    backupCount > 0 ? uiText("{v0} 个备用", { v0: backupCount }) : "",
+  ]
     .filter(Boolean)
     .join(" · ");
   let editorDescription = uiText("调整顺序或当前配置后，将从下一次 LLM 调用开始生效。");
@@ -280,11 +285,10 @@ function TaskDetailInner() {
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const t = setInterval(load, 5000);
+    const stop = startVisibilityPoll(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, [id]);
 
@@ -318,9 +322,7 @@ function TaskDetailInner() {
       });
   }, [id]);
   React.useEffect(() => {
-    load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
+    return startVisibilityPoll(load, 5000);
   }, [load]);
 
   async function togglePause() {

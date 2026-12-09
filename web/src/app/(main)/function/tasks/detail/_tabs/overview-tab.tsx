@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import {
@@ -32,6 +30,7 @@ import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { isImeComposing } from "@/lib/chat-send-mode";
+import { getActiveLocale, tActive, useI18n } from "@/lib/i18n";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -64,7 +63,8 @@ function scopeValue(row: TaskScopeRow): string {
   if (row.value) return row.value;
   if (row.domain) return row.domain;
   if (row.net) return row.net;
-  if (row.company_id) return row.company_name?.trim() ? row.company_name : `企业 #${row.company_id}`;
+  if (row.company_id)
+    return row.company_name?.trim() ? row.company_name : tActive("企业 #{v0}", { v0: row.company_id });
   return "—";
 }
 
@@ -932,7 +932,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <div className="text-xs text-muted-foreground">{uiText("最近活动")}</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
-              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
+              {task?.last_activity_unix
+                ? new Date(task.last_activity_unix * 1000).toLocaleTimeString(getActiveLocale())
+                : "—"}
             </div>
           </div>
           <div>
@@ -947,7 +949,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="text-xs text-muted-foreground">{uiText("完成时间")}</div>
               <div className="mt-1 inline-flex items-center gap-1 text-sm">
                 <ClockIcon className="size-3.5" />
-                {new Date(task.completed_unix * 1000).toLocaleString("zh-CN")}
+                {new Date(task.completed_unix * 1000).toLocaleString(getActiveLocale())}
               </div>
             </div>
           ) : null}
@@ -1063,9 +1065,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
-        <StatCard label="待领意图" value={open.length} icon={ShieldCheckIcon} sub="frontier 开放" />
-        <StatCard label="确认发现" value={taskFindings.length} icon={BugIcon} sub="本任务" />
-        <StatCard label="意图总数" value={intents.length} icon={AlertTriangleIcon} sub="本任务全部意图" />
+        <StatCard label={uiText("待领意图")} value={open.length} icon={ShieldCheckIcon} sub={uiText("frontier 开放")} />
+        <StatCard label={uiText("确认发现")} value={taskFindings.length} icon={BugIcon} sub={uiText("本任务")} />
+        <StatCard
+          label={uiText("意图总数")}
+          value={intents.length}
+          icon={AlertTriangleIcon}
+          sub={uiText("本任务全部意图")}
+        />
       </div>
     </div>
   );

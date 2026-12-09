@@ -14,7 +14,12 @@ import (
 //  1. opts.Compactor          — takes over the view (and disables the built-in
 //     Compaction, which a session cannot run alongside it)
 //  2. opts.Tools += Compress  — the compression tool
-//  3. opts.AppendSystemPrompt — the three resident prompt sections
+//  3. opts.AppendSystemPrompt — the three resident prompt sections, rendered
+//     against the tool names in opts.Tools at Enable time so the archive
+//     guidance never teaches a tool the session does not have
+//
+// A nil opts.Tools with opts.UseDefaultTools is resolved to tool.DefaultTools()
+// here (before Compress is appended), so the default toolset survives Enable.
 //
 // They must live or die together. Wiring them separately makes three ways to
 // get it half-right, and each failure is quiet:
@@ -40,9 +45,15 @@ func Enable(opts *agentcore.Options, o Options) error {
 		return err
 	}
 
+	if opts.Tools == nil && opts.UseDefaultTools {
+		opts.Tools = tool.DefaultTools()
+	}
+	names := registeredToolNames(opts.Tools)
+	sess.toolNames = names
+
 	opts.Compactor = &Compactor{sess: sess}
 	opts.Tools = append(opts.Tools, newCompressTool(sess))
-	noaPrompt := noa.BuildSystemPrompt(noa.Sections{})
+	noaPrompt := noa.BuildSystemPrompt(noa.Sections{Tools: names})
 	if opts.DynamicBoundary > 0 && opts.DynamicBoundary < len(opts.SystemPrompt) {
 		// SystemPrompt already splits static prefix [:b] from dynamic tail [b:].
 		// Insert noa's static section at the boundary so it joins the cached
@@ -61,6 +72,18 @@ func Enable(opts *agentcore.Options, o Options) error {
 		opts.DynamicBoundary = len(opts.SystemPrompt) + len(opts.AppendSystemPrompt)
 	}
 	return nil
+}
+
+// registeredToolNames lists tool names; it is never nil, so the prompt
+// builders treat an empty toolset as known-empty rather than legacy.
+func registeredToolNames(tools []tool.CoreTool) []string {
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if t != nil {
+			names = append(names, t.Name())
+		}
+	}
+	return names
 }
 
 // defaultContextLimit is used when the host names no window. It is deliberately

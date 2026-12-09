@@ -1,21 +1,8 @@
+import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
-import ts from "typescript";
 
-const source = readFileSync(new URL("./api.ts", import.meta.url), "utf8");
-const tree = ts.createSourceFile("api.ts", source, ts.ScriptTarget.Latest, true);
-const selected = tree.statements.filter((node) => ["ApiError", "conversationTailRetryDelay"].includes(node.name?.text));
-assert.equal(selected.length, 2);
-const module = { exports: {} };
-runInNewContext(
-  ts.transpileModule(selected.map((node) => node.getText(tree)).join("\n"), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText,
-  { module, exports: module.exports, Error },
-);
-const { ApiError, conversationTailRetryDelay } = module.exports;
+const { ApiError, conversationTailRetryDelay } = loadWebModule("./api.ts", import.meta.url);
 
 test("conversation tail retries transient errors within a bounded delay budget", () => {
   for (const error of [

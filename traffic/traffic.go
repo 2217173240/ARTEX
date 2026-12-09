@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/lqqyt2423/go-mitmproxy/cert"
@@ -368,26 +369,14 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
-// ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL. Exposed so callers can validate a global
-// proxy before persisting it even when the traffic proxy itself is disabled.
+// ValidateProxyURL parses and checks a proxy URL (http/https/socks5/socks5h,
+// optional user:pass), delegating to the authoritative httpsecurity boundary.
 func ValidateProxyURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
+	pu, err := httpsecurity.ValidateProxyURL(raw)
 	if err != nil {
-		return nil, errors.New("解析代理地址失败: URL 格式无效")
+		return nil, err
 	}
-	switch u.Scheme {
-	case "http", "https", "socks5":
-	case "":
-		return nil, errors.New("代理缺少协议(用 http://、https:// 或 socks5://)")
-	default:
-		return nil, errors.New("不支持的代理协议(用 http、https 或 socks5)")
-	}
-	if u.Host == "" {
-		return nil, errors.New("代理缺少主机地址")
-	}
-	return u, nil
+	return pu.URL(), nil
 }
 
 // CACertPath returns the PEM CA cert clients must trust to verify HTTPS through
@@ -2213,6 +2202,8 @@ func (t *Traffic) gcBlobs() error {
 	return nil
 }
 
+var legacyBlobRefRe = regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
+
 // legacyBlobRefs adds hashes referenced by pre-SQLite exchanges, whose bodies are
 // still .http files on disk holding "@blob sha256:<hex>" pointers. Without this
 // the first collection after the upgrade would delete blobs that history still
@@ -2226,7 +2217,6 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 	if n == 0 {
 		return nil
 	}
-	blobRe := regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
 	return filepath.WalkDir(t.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
 			return nil // skip unreadable entries
@@ -2245,7 +2235,7 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 		if err != nil {
 			return nil
 		}
-		for _, m := range blobRe.FindAllSubmatch(b, -1) {
+		for _, m := range legacyBlobRefRe.FindAllSubmatch(b, -1) {
 			refs[string(m[1])] = struct{}{}
 		}
 		return nil

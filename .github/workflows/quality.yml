@@ -31,6 +31,22 @@ jobs:
           GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: python3 scripts/ci-changes.py
+      - name: Check meta-gate integrity
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$GITHUB_BASE_SHA" ]; then
+            python3 scripts/check-gate-integrity.py --diff-base "$GITHUB_BASE_SHA"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$GITHUB_EVENT_BEFORE" ] && [[ "$GITHUB_EVENT_BEFORE" =~ [^0] ]]; then
+            python3 scripts/check-gate-integrity.py --diff-base "$GITHUB_EVENT_BEFORE"
+          else
+            python3 scripts/check-gate-integrity.py
+          fi
 
   backend-race:
     needs: changes
@@ -97,22 +113,27 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: |
+            go.mod
+            go.sum
             third_party/go-mitmproxy/go.mod
             third_party/go-mitmproxy/go.sum
             third_party/norma/go.mod
             third_party/norma/go.sum
       - name: Patched proxy dependency regression tests
         working-directory: third_party/go-mitmproxy
-        run: go test -race -count=1 ./internal/helper
+        run: go test -race -count=1 ./...
       - name: Patched Norma dependency regression tests
         working-directory: third_party/norma
         run: go test -race -count=1 ./...
+      - name: Concurrency race soak (mcphttp, selfupdate, and server)
+        run: make test-race-soak
       - name: Static harvest regression tests
         run: python3 -m unittest discover -s skills/api-recon/scripts -p 'test_harvest_static.py'
       - name: CI helper regression tests
@@ -178,8 +199,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-node22-next-mock-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}-${{ hashFiles('web/src/**', 'web/public/**', 'web/scripts/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-node22-next-mock-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}-
+      - name: Lint and format check (Biome)
+        run: npx --no-install biome check
       - run: node --test src/lib/*.test.mjs src/lib/i18n/i18n.test.mjs
       - run: npx --no-install tsc --noEmit
+      - name: Check Go-to-TS DTO contract
+        run: node scripts/check-dto-contract.mjs
       - name: Check UI translation dictionary coverage
         run: node scripts/i18n-audit.mjs
       - name: Build production static export (non-mock)

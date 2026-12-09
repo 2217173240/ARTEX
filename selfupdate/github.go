@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 )
 
 // Repo 是发布源。写死而不是做成配置项：更新源可配等于给任何能改配置的人一条
@@ -49,42 +50,7 @@ type Asset struct {
 	Size int64  `json:"size"`
 }
 
-// parseProxy validates the optional global proxy before any update request.
-// Never wrap URL parsing errors: they can include proxy credentials.
-func parseProxy(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("更新代理地址格式无效")
-	}
-	switch u.Scheme {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return nil, fmt.Errorf("更新代理协议须为 http、https、socks5 或 socks5h")
-	}
-	host := u.Hostname()
-	if host == "" || u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.ForceQuery || u.RawQuery != "" || strings.Contains(raw, "#") {
-		return nil, fmt.Errorf("更新代理地址须包含主机，且不能包含路径、查询或片段")
-	}
-	// URL parsing checks bracket syntax but does not validate IP literals.
-	if strings.ContainsAny(host, "[]:") || strings.HasPrefix(u.Host, "[") {
-		if addr, err := netip.ParseAddr(host); !strings.HasPrefix(u.Host, "[") || err != nil || !addr.Is6() {
-			return nil, fmt.Errorf("更新代理 IP 地址无效")
-		}
-	}
-	if port := u.Port(); port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 {
-			return nil, fmt.Errorf("更新代理端口须在 1–65535 之间")
-		}
-	} else if strings.HasSuffix(u.Host, ":") {
-		return nil, fmt.Errorf("更新代理端口不能为空")
-	}
-	return u, nil
-}
+const maxReleaseJSONBytes = 4 << 20 // 4 MiB ceiling for GitHub release metadata JSON
 
 // NewClient 构造一个只认 GitHub 域名的 HTTP 客户端。proxy 为空则直连，
 // 非空无效配置返回错误，绝不回退到直连。不会使用环境变量中的代理配置。
@@ -92,27 +58,22 @@ func parseProxy(raw string) (*url.URL, error) {
 // 刻意不复用默认 Transport：升级链路必须强制走 TLS 且校验证书，不能被别处
 // 设置的 InsecureSkipVerify 之类影响到。
 func NewClient(proxy string) (*http.Client, error) {
-	pu, err := parseProxy(proxy)
+	pu, err := httpsecurity.ValidateOptionalProxyURL(proxy)
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{
-		ForceAttemptHTTP2:   true,
+	allowLoopback := !pu.IsZero() && httpsecurity.IsExplicitLoopbackURL(pu.String())
+	return httpsecurity.NewSafeClient(httpsecurity.TargetPolicy{
+		Prefix:              "selfupdate",
+		AllowLoopback:       allowLoopback,
+		Proxy:               pu,
 		TLSHandshakeTimeout: 15 * time.Second,
-	}
-	if pu != nil {
-		tr.Proxy = http.ProxyURL(pu)
-	}
-	return &http.Client{
-		Transport: tr,
-		Timeout:   30 * time.Minute, // 下载整包，不能按请求级超时卡死
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("重定向次数过多")
-			}
-			return checkURL(req.URL)
-		},
-	}, nil
+	}, 30*time.Minute, func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("重定向次数过多")
+		}
+		return checkURL(req.URL)
+	}), nil
 }
 
 // checkURL 强制 https + 域名白名单。
@@ -155,7 +116,7 @@ func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 	}
 
 	var rel Release
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxReleaseJSONBytes)).Decode(&rel); err != nil {
 		return nil, fmt.Errorf("解析 Release 失败: %w", err)
 	}
 	if strings.TrimSpace(rel.TagName) == "" {

@@ -5,6 +5,26 @@ import (
 	"testing"
 )
 
+func TestWorkerTemplateProxyCredentials(t *testing.T) {
+	previous := PromptOverride
+	t.Cleanup(func() { PromptOverride = previous })
+	PromptOverride = func(string) (string, bool) { return "proxy={{.ProxyAddr}}\n", true }
+	for _, tc := range []struct{ name, raw, display string }{
+		{"userinfo", "https://fixture-user:fixture-pass@proxy.invalid:8443", "https://proxy.invalid:8443"},
+		{"legacy address", "127.0.0.1:8080", "127.0.0.1:8080"},
+		{"invalid saved query", "https://proxy.invalid/?token=fixture-pass", ""},
+		{"invalid saved authority", "https://fixture-user:fixture-pass@bad host", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, body := range []string{workerStaticSystem(tc.raw, "", "."), workerSystem(tc.raw, "", ".", ".")} {
+				if !strings.HasPrefix(body, "proxy="+tc.display+"\n") || strings.Contains(body, "fixture-") {
+					t.Error("worker template received an unsafe or incorrect proxy display address")
+				}
+			}
+		})
+	}
+}
+
 func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	t.Cleanup(func() { PromptOverride = nil })
 

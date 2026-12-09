@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import {
@@ -44,12 +42,14 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN", {
+  return new Date(ts).toLocaleString(getActiveLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -229,14 +229,10 @@ export default function TrafficPage() {
           // Keep the last successful host list during transient refresh failures.
         });
     };
-    load();
-    const t = setInterval(() => {
-      if (page !== 0) return; // only auto-refresh the newest page
-      load();
-    }, 5000);
+    const stop = startVisibilityPoll(load, 5000, { isPaused: () => page !== 0 });
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
 
@@ -254,12 +250,12 @@ export default function TrafficPage() {
 
   // "清空" for the unfiltered purge, "删除" for the host-scoped ones — the dialog's
   // title and its confirm button both follow from which is in play.
-  const deleteVerb = deleteMode === "all" ? "清空" : "删除";
+  const deleteVerb = deleteMode === "all" ? uiText("清空") : uiText("删除");
   const deleteTitle = deleteMode
     ? {
-        all: "清空全部流量记录？",
-        selected: `删除选中的 ${selectedHosts.length} 个目标的全部流量？`,
-        filter: "删除该目标的全部流量？",
+        all: uiText("清空全部流量记录？"),
+        selected: uiText("删除选中的 {v0} 个目标的全部流量？", { v0: selectedHosts.length }),
+        filter: uiText("删除该目标的全部流量？"),
       }[deleteMode]
     : "";
 
@@ -287,7 +283,7 @@ export default function TrafficPage() {
         if (mode === "all") {
           // Reclaimed space is the whole point of compacting an emptied index, so say so.
           const reclaimed = r.reclaimed ?? 0;
-          const freed = reclaimed > 0 ? `，释放 ${fmtBytes(reclaimed)} 存储` : "";
+          const freed = reclaimed > 0 ? uiText("，释放 {v0} 存储", { v0: fmtBytes(reclaimed) }) : "";
           toast.success(uiText("已清空 {v0} 条流量{v1}", { v0: r.deleted, v1: freed }));
         }
         setPage(0);
@@ -653,7 +649,7 @@ export default function TrafficPage() {
                   </TableHead>
                   <SortableHead
                     field="ts"
-                    label="时间"
+                    label={uiText("时间")}
                     activeField={sort.field}
                     direction={sort.direction}
                     onSort={toggleSort}
@@ -664,7 +660,7 @@ export default function TrafficPage() {
                   <TableHead>URL</TableHead>
                   <SortableHead
                     field="status"
-                    label="状态码"
+                    label={uiText("状态码")}
                     activeField={sort.field}
                     direction={sort.direction}
                     onSort={toggleSort}
@@ -673,7 +669,7 @@ export default function TrafficPage() {
                   <TableHead className="w-36">content-type</TableHead>
                   <SortableHead
                     field="resp_len"
-                    label="响应长度"
+                    label={uiText("响应长度")}
                     activeField={sort.field}
                     direction={sort.direction}
                     onSort={toggleSort}

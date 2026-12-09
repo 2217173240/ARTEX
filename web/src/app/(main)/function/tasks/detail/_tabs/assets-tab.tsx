@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import {
@@ -40,11 +38,14 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useAssetListControls } from "@/hooks/use-asset-list-controls";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import { useI18n } from "@/lib/i18n";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
@@ -326,8 +327,8 @@ function AddTaskAssetsSheet({
             value={scopeText}
             onValueChange={setScopeText}
             parsed={parsedScope}
-            label="测试资产与范围"
-            description="每行一条，自动识别域名、IP、CIDR、ICP 备案和关键词。"
+            label={uiText("测试资产与范围")}
+            description={uiText("每行一条，自动识别域名、IP、CIDR、ICP 备案和关键词。")}
           />
         </div>
         <SheetFooter>
@@ -354,11 +355,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [total, setTotal] = React.useState(0);
   const [counts, setCounts] = React.useState<Record<string, number>>({});
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState<NewAssetType>("root_domain");
-  const [page, setPage] = React.useState(0);
-  const [size, setSize] = React.useState(50);
-  const [query, setQuery] = React.useState("");
   const [loading, setLoading] = React.useState(false);
+  const { tab, query, page, size, setPage, changeTab, changeQuery, changeSize } =
+    useAssetListControls<NewAssetType>("root_domain");
   const [dslError, setDslError] = React.useState("");
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [addOpen, setAddOpen] = React.useState(false);
@@ -367,23 +366,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const assetsRequestRef = React.useRef(0);
   const dslMode = query.trim() !== "";
 
-  React.useEffect(() => {
-    setPage(0);
-    setRows([]);
-    setLoaded(false);
-  }, []);
-
-  // Switching type tabs resets the search (DSL fields differ per type; matches
-  // the global asset view).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
-  React.useEffect(() => {
-    setQuery("");
+  function selectTab(next: string) {
+    if (next === tab) return;
+    changeTab(next as NewAssetType);
     setDslError("");
-  }, [tab]);
-
-  // Query / tab / page-size changes restart server pagination.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
-  React.useEffect(() => setPage(0), [tab, size, query]);
+  }
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
@@ -424,19 +411,25 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       }
     };
     // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
-    const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(), 10_000);
+    let stopPoll: (() => void) | null = null;
+    const debounce = setTimeout(
+      () => {
+        if (!active) return;
+        stopPoll = startVisibilityPoll(load, 10_000);
+      },
+      dsl ? 400 : 0,
+    );
     return () => {
       active = false;
       clearTimeout(debounce);
-      clearInterval(timer);
+      stopPoll?.();
     };
   }, [page, query, refreshKey, size, tab, taskId]);
 
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);
     if (page > maxPage) setPage(maxPage);
-  }, [page, size, total]);
+  }, [page, size, total, setPage]);
 
   const refresh = React.useCallback(() => {
     setLoaded(false);
@@ -470,13 +463,13 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     </Button>
   );
 
-  const commonCardProps = { loaded, onPage: setPage, onSize: setSize, page, size, total };
+  const commonCardProps = { loaded, onPage: setPage, onSize: changeSize, page, size, total };
   const totalAll = TABS.reduce((sum, item) => sum + (counts[item.key] ?? 0), 0);
 
   const searchBox = (
     <AssetDslSearch
       query={query}
-      onChange={setQuery}
+      onChange={changeQuery}
       loading={loading}
       error={dslError}
       count={dslMode ? total : undefined}
@@ -499,11 +492,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         </Button>
       </div>
 
-      <Tabs
-        value={tab}
-        onValueChange={(value) => setTab(value as NewAssetType)}
-        className="flex min-h-0 flex-1 flex-col gap-2"
-      >
+      <Tabs value={tab} onValueChange={selectTab} className="flex min-h-0 flex-1 flex-col gap-2">
         <div className="overflow-x-auto overflow-y-hidden">
           <TabsList className="w-max">
             {TABS.map((item) => (

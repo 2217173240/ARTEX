@@ -1,26 +1,35 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-import { DeleteConfirmation } from "@/components/delete-confirmation";
-
 import * as React from "react";
-import { toast } from "sonner";
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 
+import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
+
+import { DeleteConfirmation } from "@/components/delete-confirmation";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from "@/components/ui/alert-dialog";
-import { parseMcpArgs, mcpApprovalDestination } from "@/lib/mcp-approval";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import { useI18n } from "@/lib/i18n";
+import { mcpApprovalDestination, parseMcpArgs } from "@/lib/mcp-approval";
+import type { Agent, MCPServer, MCPTool } from "@/lib/types";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -71,19 +80,25 @@ export default function MCPPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last agent list on transient error.
+      });
     api
       .mcpServers()
       .then((ss) => {
         setServers(ss);
-        ss.forEach((s) =>
-          api
+        for (const s of ss) {
+          void api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {}),
-        );
+            .catch(() => {
+              // Keep existing visibility map on transient error.
+            });
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Keep last server list on transient error.
+      });
   }, []);
   React.useEffect(() => {
     load();
@@ -132,7 +147,7 @@ export default function MCPPage() {
     savedForm.current = JSON.stringify(nextForm);
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
@@ -185,10 +200,17 @@ export default function MCPPage() {
         name: form.name.trim(),
         ...base,
       });
-      setEditing({ ...editing, ...base, ...result, name: form.name.trim(), env: undefined, env_keys: base.env ? Object.keys(base.env) : editing?.env_keys ?? [] });
+      setEditing({
+        ...editing,
+        ...base,
+        ...result,
+        name: form.name.trim(),
+        env: undefined,
+        env_keys: base.env ? Object.keys(base.env) : (editing?.env_keys ?? []),
+      });
       savedForm.current = JSON.stringify({ ...form, env: "", clearEnv: false });
       setForm((old) => ({ ...old, env: "", clearEnv: false }));
-      loadTools(result.id);
+      void loadTools(result.id);
       toast.success(uiText("配置已保存；连接权限变更需显式授权。"));
       load();
     } catch (e) {
@@ -242,7 +264,10 @@ export default function MCPPage() {
       setApproval(current);
     } catch (e) {
       toast.error(uiText("操作失败：") + (e as Error).message);
-    } finally { mutationLock.current = false; setMutating(false); }
+    } finally {
+      mutationLock.current = false;
+      setMutating(false);
+    }
   }
 
   async function mutateServer(s: MCPServer, approve: boolean) {
@@ -250,8 +275,10 @@ export default function MCPPage() {
     mutationLock.current = true;
     setMutating(true);
     try {
-      const result = approve ? await api.approveMcpServer(s.id, s.revision) : await api.disableMcpServer(s.id, s.revision);
-      if (editing?.id === s.id) setEditing((old) => old ? { ...old, ...result } : old);
+      const result = approve
+        ? await api.approveMcpServer(s.id, s.revision)
+        : await api.disableMcpServer(s.id, s.revision);
+      if (editing?.id === s.id) setEditing((old) => (old ? { ...old, ...result } : old));
       setApproval(null);
       load();
       toast.success(approve ? uiText("已授权并启用当前配置") : uiText("已停用并撤销授权"));
@@ -261,7 +288,10 @@ export default function MCPPage() {
         load();
         toast.error(uiText("配置版本已变化，请重新打开并核对配置；本次输入仍保留。"));
       } else toast.error(uiText("操作失败：") + (e as Error).message);
-    } finally { mutationLock.current = false; setMutating(false); }
+    } finally {
+      mutationLock.current = false;
+      setMutating(false);
+    }
   }
 
   async function toggleVisibility(serverId: number, agentId: string, agentName: string) {
@@ -346,8 +376,12 @@ export default function MCPPage() {
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={form.insecure} onCheckedChange={(v) => setF({ insecure: v === true })} />
+            <label htmlFor="m-insecure" className="flex items-center gap-2 text-sm">
+              <Checkbox
+                id="m-insecure"
+                checked={form.insecure}
+                onCheckedChange={(v) => setF({ insecure: v === true })}
+              />
               {uiText("跳过 TLS 证书校验（自签证书）")}
             </label>
           </div>
@@ -358,9 +392,24 @@ export default function MCPPage() {
               ? uiText("请求头（每行 KEY=VALUE，如 Authorization=Bearer xxx）")
               : uiText("环境变量（每行 KEY=VALUE）")}
           </Label>
-          <p className="text-muted-foreground text-xs">{uiText("留空保留已存凭据；输入新值将替换全部环境变量或请求头。")}</p>
-          {editing && <p className="text-muted-foreground text-xs">{uiText("已存键名")}: {(editing.env_keys ?? Object.keys(editing.env ?? {})).join(", ") || "—"}</p>}
-          {editing && <label className="flex items-center gap-2 text-sm"><Checkbox checked={form.clearEnv} onCheckedChange={(value) => setF({ clearEnv: value === true })} />{uiText("清空全部已存环境变量 / 请求头")}</label>}
+          <p className="text-muted-foreground text-xs">
+            {uiText("留空保留已存凭据；输入新值将替换全部环境变量或请求头。")}
+          </p>
+          {editing && (
+            <p className="text-muted-foreground text-xs">
+              {uiText("已存键名")}: {(editing.env_keys ?? Object.keys(editing.env ?? {})).join(", ") || "—"}
+            </p>
+          )}
+          {editing && (
+            <label htmlFor="m-clear-env" className="flex items-center gap-2 text-sm">
+              <Checkbox
+                id="m-clear-env"
+                checked={form.clearEnv}
+                onCheckedChange={(value) => setF({ clearEnv: value === true })}
+              />
+              {uiText("清空全部已存环境变量 / 请求头")}
+            </label>
+          )}
           <Textarea
             id="m-env"
             disabled={form.clearEnv}
@@ -381,11 +430,18 @@ export default function MCPPage() {
           <span className="text-muted-foreground text-sm">
             {tools.length} {uiText("个工具")}
           </span>
-          <Button size="sm" variant="outline" disabled={refreshing || !editing?.approved || !editing?.enabled || dirty} onClick={refreshTools}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={refreshing || !editing?.approved || !editing?.enabled || dirty}
+            onClick={refreshTools}
+          >
             <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> {uiText("刷新")}
           </Button>
         </div>
-        <p className="text-muted-foreground text-xs">{uiText("工具列表为缓存；仅已授权、已启用且无未保存修改时可实时刷新。")}</p>
+        <p className="text-muted-foreground text-xs">
+          {uiText("工具列表为缓存；仅已授权、已启用且无未保存修改时可实时刷新。")}
+        </p>
         {toolsLoading ? (
           <p className="text-muted-foreground text-sm">{uiText("加载中…")}</p>
         ) : tools.length === 0 ? (
@@ -413,7 +469,9 @@ export default function MCPPage() {
         <p className="text-muted-foreground text-sm">{uiText("外部 MCP 工具服务器 · 按 Agent 授权可见")}</p>
       </div>
 
-      <p className="text-muted-foreground text-sm">{uiText("保存不授权、不连接。升级前的配置需重新授权一次；授权后调用自动执行。")}</p>
+      <p className="text-muted-foreground text-sm">
+        {uiText("保存不授权、不连接。升级前的配置需重新授权一次；授权后调用自动执行。")}
+      </p>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <button
           type="button"
@@ -428,7 +486,10 @@ export default function MCPPage() {
           <Card
             key={s.id}
             onClick={(e) => {
-              if (e.target instanceof Element && e.target.closest("button,a,input,select,textarea,label,[role='switch'],[role='checkbox']")) {
+              if (
+                e.target instanceof Element &&
+                e.target.closest("button,a,input,select,textarea,label,[role='switch'],[role='checkbox']")
+              ) {
                 return;
               }
               openEdit(s);
@@ -450,31 +511,48 @@ export default function MCPPage() {
                 </Badge>
               </div>
               <CardAction className="flex shrink-0 items-center gap-3" onClick={(e) => e.stopPropagation()}>
-                <Switch checked={s.enabled && s.approved} disabled={mutating || saving} onCheckedChange={() => s.enabled && s.approved ? mutateServer(s, false) : requestApproval(s)} aria-label={uiText("授权并启用")} />
-                <DeleteConfirmation name={s.name} description={uiText("服务器配置及其 Agent 可见性设置将被删除，后续工具装配将不再包含此服务器的工具。已运行的调用不保证立即停止。")} onConfirm={() => removeServer(s)}>
-                <Button size="icon" variant="outline" aria-label={uiText("删除")}>
-                  <Trash2Icon className="text-destructive" />
-                </Button>
+                <Switch
+                  checked={s.enabled && s.approved}
+                  disabled={mutating || saving}
+                  onCheckedChange={() => (s.enabled && s.approved ? mutateServer(s, false) : requestApproval(s))}
+                  aria-label={uiText("授权并启用")}
+                />
+                <DeleteConfirmation
+                  name={s.name}
+                  description={uiText(
+                    "服务器配置及其 Agent 可见性设置将被删除，后续工具装配将不再包含此服务器的工具。已运行的调用不保证立即停止。",
+                  )}
+                  onConfirm={() => removeServer(s)}
+                >
+                  <Button size="icon" variant="outline" aria-label={uiText("删除")}>
+                    <Trash2Icon className="text-destructive" />
+                  </Button>
                 </DeleteConfirmation>
               </CardAction>
             </CardHeader>
             <CardContent className="grid gap-3">
-              <Badge variant="outline">{s.approved ? (s.enabled ? uiText("已授权并启用") : uiText("已停用")) : uiText("待授权")}</Badge>
+              <Badge variant="outline">
+                {s.approved ? (s.enabled ? uiText("已授权并启用") : uiText("已停用")) : uiText("待授权")}
+              </Badge>
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0 ? uiText("{v0} 个工具", { v0: s.tools.length }) : uiText("尚未发现工具")}
               </p>
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
+              <div className="grid gap-2">
                 <span className="text-muted-foreground text-xs">{uiText("可见性（按 Agent 授权）")}</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex min-h-6 items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[s.id] ?? []).includes(a.id)}
-                        onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+                  {agents.map((a) => {
+                    const visId = `mcp-${s.id}-agent-${a.key}`;
+                    return (
+                      <label key={a.key} htmlFor={visId} className="flex min-h-6 items-center gap-2 text-sm">
+                        <Checkbox
+                          id={visId}
+                          checked={(visibility[s.id] ?? []).includes(a.id)}
+                          onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
+                        />
+                        {a.name}
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
             </CardContent>
@@ -482,21 +560,69 @@ export default function MCPPage() {
         ))}
       </div>
 
-      <AlertDialog open={!!approval} onOpenChange={(next) => { if (!next && !mutationLock.current) setApproval(null); }}>
-        <AlertDialogContent aria-busy={mutating} onOpenAutoFocus={(event) => { event.preventDefault(); cancelApprovalRef.current?.focus(); }} onCloseAutoFocus={(event) => { event.preventDefault(); if (approvalLauncherRef.current?.isConnected) approvalLauncherRef.current.focus({ preventScroll: true }); }} onEscapeKeyDown={(event) => { if (mutationLock.current) event.preventDefault(); }}>
+      <AlertDialog
+        open={!!approval}
+        onOpenChange={(next) => {
+          if (!next && !mutationLock.current) setApproval(null);
+        }}
+      >
+        <AlertDialogContent
+          aria-busy={mutating}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            cancelApprovalRef.current?.focus();
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (approvalLauncherRef.current?.isConnected) approvalLauncherRef.current.focus({ preventScroll: true });
+          }}
+          onEscapeKeyDown={(event) => {
+            if (mutationLock.current) event.preventDefault();
+          }}
+        >
           <AlertDialogHeader>
             <AlertDialogTitle>{uiText("授权并启用当前持久化配置？")}</AlertDialogTitle>
-            <AlertDialogDescription>{uiText("确认后允许连接并自动调用此版本的工具。未保存的输入不会获得授权。")}</AlertDialogDescription>
+            <AlertDialogDescription>
+              {uiText("确认后允许连接并自动调用此版本的工具。未保存的输入不会获得授权。")}
+            </AlertDialogDescription>
           </AlertDialogHeader>
-          {approval && <div className="grid gap-2 overflow-auto text-sm">
-            <p>{approval.name} · {approval.transport} · {uiText("配置版本")} {approval.revision}</p>
-            <pre className="max-h-48 whitespace-pre-wrap break-all rounded bg-muted p-3">{mcpApprovalDestination(approval)}</pre>
-            <p>{uiText("TLS 状态")}: {approval.transport === "stdio" ? uiText("不适用") : approval.url?.startsWith("https:") ? approval.insecure ? uiText("跳过证书校验") : uiText("校验证书") : uiText("明文 HTTP")}</p>
-            <p>{uiText("环境变量 / 请求头键名（值不显示）")}: {(approval.env_keys ?? Object.keys(approval.env ?? {})).join(", ") || "—"}</p>
-          </div>}
+          {approval && (
+            <div className="grid gap-2 overflow-auto text-sm">
+              <p>
+                {approval.name} · {approval.transport} · {uiText("配置版本")} {approval.revision}
+              </p>
+              <pre className="max-h-48 whitespace-pre-wrap break-all rounded bg-muted p-3">
+                {mcpApprovalDestination(approval)}
+              </pre>
+              <p>
+                {uiText("TLS 状态")}:{" "}
+                {approval.transport === "stdio"
+                  ? uiText("不适用")
+                  : approval.url?.startsWith("https:")
+                    ? approval.insecure
+                      ? uiText("跳过证书校验")
+                      : uiText("校验证书")
+                    : uiText("明文 HTTP")}
+              </p>
+              <p>
+                {uiText("环境变量 / 请求头键名（值不显示）")}:{" "}
+                {(approval.env_keys ?? Object.keys(approval.env ?? {})).join(", ") || "—"}
+              </p>
+            </div>
+          )}
           <AlertDialogFooter>
-            <AlertDialogCancel ref={cancelApprovalRef} disabled={mutating}>{uiText("取消")}</AlertDialogCancel>
-            <AlertDialogAction disabled={mutating} onClick={(event) => { event.preventDefault(); if (approval) void mutateServer(approval, true); }}>{uiText("授权并启用")}</AlertDialogAction>
+            <AlertDialogCancel ref={cancelApprovalRef} disabled={mutating}>
+              {uiText("取消")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={mutating}
+              onClick={(event) => {
+                event.preventDefault();
+                if (approval) void mutateServer(approval, true);
+              }}
+            >
+              {uiText("授权并启用")}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -526,7 +652,13 @@ export default function MCPPage() {
                   <Button onClick={saveForm} disabled={saving || mutating}>
                     {uiText("保存配置")}
                   </Button>
-                  <Button variant="outline" disabled={saving || mutating || dirty} onClick={() => requestApproval(editing)}>{uiText("授权并启用")}</Button>
+                  <Button
+                    variant="outline"
+                    disabled={saving || mutating || dirty}
+                    onClick={() => requestApproval(editing)}
+                  >
+                    {uiText("授权并启用")}
+                  </Button>
                 </div>
               </TabsContent>
               <TabsContent value="tools" className="min-h-0 flex-1 overflow-y-auto">

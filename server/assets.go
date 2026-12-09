@@ -19,17 +19,7 @@ type companyScopeInputs []db.ScopeInput
 const maxCompanyMutationBodyBytes = 2 << 20
 
 func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxCompanyMutationBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		}
-		return false
-	}
-	return true
+	return decodeJSONWithLimit(w, r, maxCompanyMutationBodyBytes, value)
 }
 
 func (items *companyScopeInputs) UnmarshalJSON(data []byte) error {
@@ -264,7 +254,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&req); err != nil {
 		if !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			writeJSONDecodeErr(w, err)
 			return
 		}
 	} else {
@@ -273,7 +263,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				writeErr(w, http.StatusBadRequest, "invalid JSON: multiple values")
 			} else {
-				writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+				writeJSONDecodeErr(w, err)
 			}
 			return
 		}
@@ -428,7 +418,7 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 		IDs []int64 `json:"ids"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+		writeJSONDecodeErrMsg(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	if len(req.IDs) == 0 {
@@ -486,14 +476,7 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			Params []map[string]any `json:"params"`
 		} `json:"assets"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxInsertAssetsBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大")
-			return
-		}
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxInsertAssetsBodyBytes, &req) {
 		return
 	}
 	as := s.assetStore()

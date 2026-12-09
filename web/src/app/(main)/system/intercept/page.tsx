@@ -1,26 +1,26 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-import { DeleteConfirmation } from "@/components/delete-confirmation";
-
 import * as React from "react";
-import { toast } from "sonner";
-import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 
+import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
+
+import { DeleteConfirmation } from "@/components/delete-confirmation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Separator } from "@/components/ui/separator";
-import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import type {
   InterceptAction,
   InterceptRule,
@@ -211,12 +211,12 @@ function JudgeCard() {
   }, [uiText]);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   // 开启后(含初次加载把开关读为 true 时)拉取审批用量统计。
   React.useEffect(() => {
-    if (cfg.enabled) loadUsage();
+    if (cfg.enabled) void loadUsage();
   }, [cfg.enabled, loadUsage]);
 
   function patch(p: Partial<JudgeConfig>) {
@@ -482,8 +482,8 @@ export default function InterceptPage() {
   }, [uiText]);
 
   React.useEffect(() => {
-    load();
-    loadScope();
+    void load();
+    void loadScope();
   }, [load, loadScope]);
 
   React.useEffect(() => {
@@ -559,7 +559,7 @@ export default function InterceptPage() {
         toast.success(uiText("规则已创建"));
       }
       setOpen(false);
-      load();
+      void load();
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -571,7 +571,7 @@ export default function InterceptPage() {
     try {
       await api.deleteInterceptRule(id);
       toast.success(uiText("规则已删除"));
-      load();
+      void load();
       return true;
     } catch (e) {
       toast.error((e as Error).message);
@@ -582,7 +582,7 @@ export default function InterceptPage() {
   async function handleToggle(rule: InterceptRule) {
     try {
       await api.toggleInterceptRule(rule.id, !rule.enabled);
-      load();
+      void load();
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -763,15 +763,19 @@ export default function InterceptPage() {
                             >
                               <PencilIcon className="h-3.5 w-3.5" />
                             </Button>
-                            <DeleteConfirmation name={rule.name} description={uiText("后续请求和响应匹配将不再应用此拦截规则。")} onConfirm={() => handleDelete(rule.id)}>
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              aria-label={uiText("删除")}
-                              className="h-7 w-7 text-destructive hover:text-destructive"
+                            <DeleteConfirmation
+                              name={rule.name}
+                              description={uiText("后续请求和响应匹配将不再应用此拦截规则。")}
+                              onConfirm={() => handleDelete(rule.id)}
                             >
-                              <Trash2Icon className="h-3.5 w-3.5" />
-                            </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                aria-label={uiText("删除")}
+                                className="h-7 w-7 text-destructive hover:text-destructive"
+                              >
+                                <Trash2Icon className="h-3.5 w-3.5" />
+                              </Button>
                             </DeleteConfirmation>
                           </div>
                         </TableCell>
@@ -801,7 +805,7 @@ export default function InterceptPage() {
           </SheetHeader>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
-            <Field label="名称">
+            <Field label={uiText("名称")}>
               <Input
                 placeholder={uiText("给规则起个名字")}
                 value={form.name}
@@ -809,7 +813,7 @@ export default function InterceptPage() {
               />
             </Field>
 
-            <Field label="优先级（数字越大越先匹配）">
+            <Field label={uiText("优先级（数字越大越先匹配）")}>
               <Input
                 type="number"
                 value={form.priority}
@@ -819,7 +823,7 @@ export default function InterceptPage() {
 
             <Separator />
 
-            <Field label="匹配目标">
+            <Field label={uiText("匹配目标")}>
               <Select
                 value={form.match_target}
                 onValueChange={(v) => set({ match_target: v as RuleForm["match_target"] })}
@@ -834,7 +838,7 @@ export default function InterceptPage() {
               </Select>
             </Field>
 
-            <Field label="匹配类型">
+            <Field label={uiText("匹配类型")}>
               <Select value={form.match_type} onValueChange={(v) => set({ match_type: v as RuleForm["match_type"] })}>
                 <SelectTrigger>
                   <SelectValue />
@@ -846,7 +850,7 @@ export default function InterceptPage() {
               </Select>
             </Field>
 
-            <Field label="模式">
+            <Field label={uiText("模式")}>
               <Input
                 placeholder={form.match_type === "regex" ? "^Bash$" : "rm -rf"}
                 value={form.pattern}
@@ -865,7 +869,7 @@ export default function InterceptPage() {
 
             <Separator />
 
-            <Field label="拦截策略">
+            <Field label={uiText("拦截策略")}>
               <Select value={form.action} onValueChange={(v) => set({ action: v as InterceptAction })}>
                 <SelectTrigger>
                   <SelectValue />

@@ -1,5 +1,3 @@
-import assert from "node:assert/strict";
-import { describe, it } from "node:test";
 import {
   computeVirtualWindow,
   createFrameBatcher,
@@ -8,6 +6,8 @@ import {
   groupSteps,
   updateGroupedSteps,
 } from "./transcript-groups.ts";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
 
 function makeRng(seed) {
   let state = seed >>> 0;
@@ -20,7 +20,18 @@ function makeRng(seed) {
 }
 
 function generateSessionSteps(rng, count) {
-  const kinds = ["usage", "round", "intercept_request", "user", "intent", "result", "text", "thinking", "tool_use", "tool_result"];
+  const kinds = [
+    "usage",
+    "round",
+    "intercept_request",
+    "user",
+    "intent",
+    "result",
+    "text",
+    "thinking",
+    "tool_use",
+    "tool_result",
+  ];
   const workers = ["mainagent", "planner", "work#1", "work#2"];
   const pendingTools = [];
   const steps = [];

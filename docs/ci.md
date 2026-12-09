@@ -1,12 +1,12 @@
 # 持续集成
 
-`quality` 是主分支规则要求的合并检查。代码变更必须通过全部任务；任何失败、取消、缺失或意外跳过都会阻止该检查成功。
+`quality` 汇总合并前的各项检查。代码变更必须通过全部依赖任务。任务失败、取消或意外跳过都会使汇总检查失败。
 
 ## 触发与并发
 
 - PR 更新会取消同一个 PR 的旧运行，只验证最新版本。
 - 每次 main push 使用独立并发组，后续提交不会替换已排队的提交。
-- 只修改根目录 `README.md`、`AGENTS.md`、`CONTRIBUTING.md` 或 `docs/` 下 Markdown 文件时，保留路径分类和必需的 `quality` 检查，跳过编译、测试和打包任务。`SECURITY.md`、工作流、配置及混合代码变更继续执行完整检查。
+- 只修改根目录 `README.md`、`CONTRIBUTING.md` 或普通 `docs/` Markdown 文件（不含 `docs/code-standards.md` 与 `docs/contracts/**`）时，保留路径分类、门禁完整性自检（`scripts/check-gate-integrity.py`）与必需的 `quality` 检查，跳过编译、测试和打包任务。`AGENTS.md`、`LESSONS.md`、`docs/code-standards.md`、`docs/contracts/**`、`SECURITY.md`、工作流、配置及混合代码变更**一律执行完整检查与 CodeQL**，不允许借文档过滤绕过门禁。
 - 路径分类使用 PR 的三点差异或 push 的前后提交差异，检查重命名两端。缺少可靠差异时执行全量检查。
 - 手动触发 `quality` 始终执行全量检查，可用于验证缓存和运行时间。
 - CodeQL 保留 Actions、Go、JavaScript/TypeScript、Python 四种语言、默认查询、remote threat model 和每周扫描。文档路径过滤只影响 push/PR 触发，每周及手动扫描仍检查完整源码。
@@ -21,14 +21,17 @@ CodeQL 的 Go 任务也显式选择同一工具链；其他语言不安装 Go，
 
 | 任务 | 保留的校验 |
 | --- | --- |
+| changes | 路径分类（`scripts/ci-changes.py`）与仓库级门禁防篡改自检（`scripts/check-gate-integrity.py`，所有 PR 与 push 必跑） |
 | backend-race | 动态枚举全部根模块 package，分成三个互不重叠的分片；分片按 `scripts/package-timings.json` 的实测时长做 LPT（最长优先）均衡，时长表缺失或包无数据时按默认估值，表整体缺失时退回轮转。每个 package 使用独立 PostgreSQL 数据库，执行 `go test -race -count=1`，仅排除需要真实模型凭据的既有 `TestLiveContextReview` |
-| backend-tools | 两个已修补的嵌套 Go 模块、静态采集回归、CI 辅助程序回归 |
-| frontend | Node 测试、TypeScript、翻译覆盖、静态导出、npm 依赖审计 |
+| backend-tools | 两个嵌套 Go 模块运行全包测试。`mcphttp`、`selfupdate` 全包和 `server` 中选定的测试运行三轮竞态检查。任务还运行静态采集与 CI 辅助程序回归，后者读取 Git 提交历史。 |
+| frontend | Biome 静态检查、Node 测试、TypeScript、Go↔TS DTO 契约校验（`check-dto-contract.mjs`）、严格翻译覆盖审计、非 mock 与 mock 静态导出审计、npm 依赖审计 |
 | native | Windows、macOS、Linux 的 AMD64/ARM64 普通构建和内嵌界面构建、原生回归、安装与升级生命周期 |
 | image | 内嵌二进制、容器启动、离线浏览器工具、镜像各层私有文件排除 |
 | security | 采集依赖与运行回归、发行辅助程序、发布输入、当前文件和完整提交历史密钥扫描 |
 
-前端只导出一次，native 和 image 复用同一份 CI 产物。普通构建在对应原生平台完成，避免 Ubuntu 后端任务顺序编译五个交叉目标。发布流程继续独立构建生产前端，校验完整发行资产后发布实际测试过的镜像。
+frontend 先构建并审计生产静态导出，再构建并审计 mock 导出。native 和 image 使用同一份 `ci-only-mock-ui` 产物。普通构建在对应原生平台完成。发布流程独立构建生产前端。
+
+`make audit-ui` 在本地运行 Chromium、bugx 和 Lighthouse。`make audit-sast` 对 `git archive HEAD` 的快照运行 bugx。`quality` 校验这两个脚本的部分行为，完整审计需要分别运行对应命令。
 
 ## 缓存与工具
 
@@ -42,7 +45,7 @@ PR 关闭后，独立 `cache-cleanup.yml` 使用 `pull_request_target: closed` �
 
 image 与 Linux amd64 native 使用 Ubuntu 24.04、相同的三个模块依赖键及 `-trimpath` 编译参数。image 只读取缓存，两个任务在 frontend 成功后并行；frontend 因文档变更跳过或执行失败时，image 同样跳过。backend-race 的缓存键仅跟随模块依赖变化，执行脚本仍使用 `-count=1` 强制运行测试。
 
-Linux 打包在每个任务中下载一次固定版本的预编译 nFPM，并校验 SHA-256。DEB、RPM 和 previous 包复用该工具，分别保留安装生命周期验证。仓库没有 Rust 构建，无需 Rust 缓存。
+Linux 打包在每个任务中下载一次固定版本的预编译 nFPM，并校验 SHA-256。DEB、RPM 和 previous 包复用该工具，分别保留安装生命周期验证。
 
 缓存命中以对应 setup action 的恢复日志或命中输出为依据。nFPM 的安装脚本每次执行下载与校验，没有单独配置 Actions 工具缓存；阶段记录的 `0s` 受整秒计时精度影响，不能据此判定缓存命中。分阶段计时用于定位耗时，setup-go 的缓存恢复与工具链安装仍需查看各自日志。
 
@@ -64,23 +67,8 @@ Windows 原生任务分别显示 WiX 安装校验、MSI 打包和完整安装生
 
 Linux 原生任务同样按阶段拆分：nfpm 固定版本下载与校验、DEB/RPM 打包与结构校验、容器内安装生命周期（升级路径与全新安装路径分开计时）。每阶段输出 UTC 时间戳与耗时，同一命令集与断言保持不变，仅将工具和包准备从生命周期步骤中分离，便于失败归因与耗时统计。生命周期步骤仍包含容器镜像拉取及包管理器依赖安装，其整体耗时不能视为纯测试时间。
 
-## 取消运行的鉴别
+## 取消运行与离线包复测
 
-先核对对应 run、attempt、job 的 check-run annotations，再结合步骤和时间线区分执行超时、账号取消与 runner 获取失败。[GitHub 官方取消流程](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)包含最多五分钟的取消处理期限；job 的开始至结束时间跨度不能直接当作测试耗时，也不能仅凭超过配置上限推断 runner 失联或取消发起者。
+历史取消运行取证（Round 48 四条取消记录与 Windows MSI `diag-*` 日志机制）已归档至 [docs/archive/ci-forensics.md](archive/ci-forensics.md)。排查取消或超时运行前，始终先核对 GitHub check-run annotations 与分阶段时间戳，不凭任务总跨度臆断测试耗时。
 
-2026-11-16 核对 round48 中四条取消记录，各自来自不同的运行：
-
-| 运行 / attempt | Job 与记录跨度 | GitHub annotations 确认的原因 |
-| --- | --- | --- |
-| [42323457823 / 1](https://github.com/2217173240/ARTEX/actions/runs/42323457823/attempts/1) | Windows x64 `128253468868`，2400 秒 | 超过 35 分钟最大执行时间；没有可用的步骤明细。 |
-| [42790693059 / 1](https://github.com/2217173240/ARTEX/actions/runs/42790693059/attempts/1) | Windows x64 `129743500779`，2400 秒 | 超过 35 分钟最大执行时间；九步成功，旧 MSI 复合步骤没有完成记录。 |
-| [42797212838 / 1](https://github.com/2217173240/ARTEX/actions/runs/42797212838/attempts/1) | macOS ARM64 `129765738662`，901 秒 | 多次尝试后仍未获取 hosted runner，并有该平台容量不足提示。 |
-| [41561573607 / 1](https://github.com/2217173240/ARTEX/actions/runs/41561573607/attempts/1) | Windows x64 `125673527152`，1397 秒 | 运行由账号 `2217173240` 取消；记录不区分人工操作与使用该账号的自动化。 |
-
-两次 40 分钟跨度与超时 annotations 可以同时成立；额外五分钟的具体经过仍需 runner 或调度诊断，不能据此确认挂起机制。`steps: []` 单独只表示没有可用的步骤明细，不能证明 job 从未执行；上表 macOS 的获取失败判断依据是明确的 annotation。约 89 秒后重跑及其成功结果只说明后续运行恢复，不能替代原运行的取消原因证据。
-
-获取归档日志时应跟随 API 重定向并检查最终响应；API 返回重定向不代表底层日志仍然存在。本次四份旧日志的最终响应均为 `404 BlobNotFound`，因此无法进一步定位旧 MSI 复合步骤内部的具体子操作或 runner 状态。保留已获取的 annotations、attempt 时间线与步骤结果，后续通过 PR #58 的 MSI 分阶段时间戳及独立日志继续定位。
-
-MSI 详细日志保存在 runner 临时目录的 `artex-msi-logs`，以 `diag-<artifact-prefix>-windows-<架构>-msi-logs` 上传并保留一天。诊断上传在普通失败后仍会尝试执行；安装前失败时可以没有日志，运行器丢失或强制取消也可能阻止上传。先按阶段定位下载、打包或生命周期操作，再决定是否需要进一步诊断。现有等待方式、35 分钟任务上限以及安装、升级、降级拒绝、架构和数据保留检查均保持原有约束；增加诊断不等同于已确认超时根因或取得性能收益。
-
-需要复测完整流水线时，使用 `gh workflow run quality.yml --ref main --repo 2217173240/ARTEX`。该操作不会发布发行包或部署应用。等待前一次运行完成后，在相同提交再次触发，可检查缓存是否命中；所有功能测试仍会重新执行。
+离线包工作流（`.github/workflows/offline-package.yml`）在修改离线构建脚本、`Makefile`、`Dockerfile` 或 `cmd/artex/**` 时自动触发验证。需要复测完整流水线时，使用 `gh workflow run quality.yml --ref main --repo 2217173240/ARTEX`。该操作不会发布发行包或部署应用。等待前一次运行完成后，在相同提交再次触发，可检查缓存是否命中；所有功能测试仍会重新执行。

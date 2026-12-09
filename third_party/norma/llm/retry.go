@@ -3,10 +3,8 @@ package llm
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -24,6 +22,16 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 	if err := cfg.limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
+	client := cfg.HTTPClient
+	if client == nil {
+		// Callers that build a Config without NewProvider (tests, embedders)
+		// get the same built-in client NewProvider would have installed.
+		c, err := defaultHTTPClient(cfg.Proxy)
+		if err != nil {
+			return nil, err
+		}
+		client = c
+	}
 	retries := cfg.retries()
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -32,7 +40,7 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		}
 		setHeaders(req)
 
-		resp, err := cfg.HTTPClient.Do(req)
+		resp, err := client.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}
@@ -50,7 +58,7 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			}
 			data, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(data)))
+			return nil, NewHTTPError(errPrefix, resp.StatusCode, data)
 		}
 		if resp != nil {
 			resp.Body.Close()

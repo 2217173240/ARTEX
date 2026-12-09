@@ -47,7 +47,7 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 		VulnClass string `json:"vulnclass"`
 	}
 	if err := decode(w, r, &body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+		writeJSONDecodeErrMsg(w, err, "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -101,7 +101,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		VulnClass string `json:"vulnclass"`
 	}
 	if err := decode(w, r, &body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+		writeJSONDecodeErrMsg(w, err, "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)

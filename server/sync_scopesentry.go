@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -148,7 +149,13 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		URL      string `json:"url"`
 		APIKey   string `json:"api_key"`
 	}
-	_ = decode(w, r, &body) // empty body = just create the placeholder
+	if err := decode(w, r, &body); err != nil { // empty body = just create the placeholder
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
+			return
+		}
+	}
 	body.URL = strings.TrimSpace(body.URL)
 	body.APIKey = strings.TrimSpace(body.APIKey)
 
@@ -289,7 +296,7 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 	}
 	var req ssSyncReq
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+		writeJSONDecodeErrMsg(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	if req.Dimension != "project" && req.Dimension != "task" {

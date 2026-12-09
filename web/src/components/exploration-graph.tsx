@@ -1,27 +1,30 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
+
 ("use no memo");
 
 import * as React from "react";
+
 import {
   Background,
   BackgroundVariant,
   Controls,
-  type Edge as RFEdge,
   Handle,
   MarkerType,
   MiniMap,
-  type Node as RFNode,
   type NodeProps,
   Panel,
   Position,
   ReactFlow,
   ReactFlowProvider,
+  type Edge as RFEdge,
+  type Node as RFNode,
   useEdgesState,
   useNodesState,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+
 import {
   Bug,
   Compass,
@@ -34,17 +37,16 @@ import {
   ShieldCheck,
   Target,
 } from "lucide-react";
-
 import { toast } from "sonner";
 
-import { cn, copyText } from "@/lib/utils";
 import { EvidenceNodeDetails } from "@/components/evidence-node-details";
-import { Badge } from "@/components/ui/badge";
 import { StatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { toneClasses, type Tone } from "@/lib/status";
+import { type Tone, toneClasses } from "@/lib/status";
 import type { Edge, ExploreKind, TaskNode } from "@/lib/types";
+import { cn, copyText } from "@/lib/utils";
 
 export const relLabel: Record<string, string> = {
   spawns: "派生",
@@ -312,7 +314,9 @@ function computeLayout(nodes: TaskNode[], edges: Edge[]): Map<string, { x: numbe
   for (const id of order) columns[layer.get(id) ?? 0].push(id);
 
   const colIndexOf = new Map<string, number>();
-  columns.forEach((ids, c) => ids.forEach((id) => colIndexOf.set(id, c)));
+  columns.forEach((ids, c) => {
+    for (const id of ids) colIndexOf.set(id, c);
+  });
   const neighbors = new Map<string, string[]>();
   for (const e of valid) {
     const cs = colIndexOf.get(e.src);
@@ -348,7 +352,9 @@ function computeLayout(nodes: TaskNode[], edges: Edge[]): Map<string, { x: numbe
   const pos = new Map<string, { x: number; y: number }>();
   columns.forEach((ids, c) => {
     const startY = midline - ((ids.length - 1) * ROW_H) / 2;
-    ids.forEach((id, i) => pos.set(id, { x: c * COL_W, y: startY + i * ROW_H }));
+    ids.forEach((id, i) => {
+      pos.set(id, { x: c * COL_W, y: startY + i * ROW_H });
+    });
   });
   return pos;
 }
@@ -505,7 +511,10 @@ function NodeDetailSheet({
 
   return (
     <Sheet open={node !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-md">
+      <SheetContent
+        side="right"
+        className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-md"
+      >
         {node && meta && Icon && (
           <>
             <SheetHeader className="border-b p-4">
@@ -559,7 +568,7 @@ function NodeDetailSheet({
                       </span>
                     </DetailRow>
                   )}
-                  <DetailRow label={uiText("时间")}>{new Date(node.ts).toLocaleString("zh-CN")}</DetailRow>
+                  <DetailRow label={uiText("时间")}>{new Date(node.ts).toLocaleString(getActiveLocale())}</DetailRow>
                 </section>
 
                 <EvidenceNodeDetails node={node} nodesById={nodesById} onSelect={onSelect} taskId={taskId} />
