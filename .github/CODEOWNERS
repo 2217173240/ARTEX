@@ -14,6 +14,7 @@
 
 /scripts/ci-*.py @2217173240
 /scripts/audit-*.sh @2217173240
+/scripts/audit_receipts.py @2217173240
 /scripts/check-gate-integrity.py @2217173240
 /scripts/nocturnal_review.py @2217173240
 /scripts/test_ci_helpers.py @2217173240
@@ -21,6 +22,7 @@
 /server/structural_invariants_test.go @2217173240
 
 /web/biome.json @2217173240
+/web/scripts/*.mjs @2217173240
 /web/scripts/audit-static-export.mjs @2217173240
 /web/scripts/i18n-audit.mjs @2217173240
 /web/scripts/check-dto-contract.mjs @2217173240

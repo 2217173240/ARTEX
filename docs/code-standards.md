@@ -37,13 +37,13 @@ Encode every invariant at the **highest deterministic layer** possible:
 
 ## 5. Frontend Hard Gates & Behavior-Driven Tests
 
-- **Compile & lint parity**: `web/` maintains `0` Biome errors (`noExplicitAny: error`), clean `tsc --noEmit`, and `0` Go↔TS DTO drift (`web/scripts/check-dto-contract.mjs`).
+- **Compile & lint parity**: Require Biome and `tsc --noEmit` to pass. The DTO check requires each exported DTO in `server/dto.go` to have a mapped TypeScript interface containing every named JSON field.
 - **Strict i18n & static export budgets**: `web/scripts/i18n-audit.mjs` fails non-zero on missing keys, untranslated JSX markup, hardcoded CJK attributes/templates, hardcoded `.toLocale*("zh-CN")`, or CJK values in `en.json`. Non-mock static exports (`audit-static-export.mjs --require-no-mock`) enforce zero mock leakage and explicit bundle size ceilings.
 - **Unified network boundaries**: All frontend HTTP calls go through `web/src/lib/api.ts`, SSE streams through the shared EventSource helper, and background polling through `startVisibilityPoll`.
 - **Test behavior, not implementation**: Extract pure state reducers/helpers into exported modules under `web/src/lib/` and test observable behavior and real rendered DOM/layout invariants rather than source-code regexes or `vm.runInNewContext` AST slicing.
 
 ## 6. Anti-Tamper & Dual-Loop Governance
 
-- Meta-gate files are protected by `.github/CODEOWNERS` and verified on every CI run by `scripts/check-gate-integrity.py`.
+- The `changes` job in `quality.yml` checks the required owner rules, gate configuration, and suppression budgets. For PRs and main pushes with a base commit it also checks the diff. Enforcing a human code-owner approval at merge time requires the corresponding GitHub branch rule.
 - `AGENTS.md` is an operational security/engineering input, never a docs-only CI/CodeQL bypass.
-- Run `make nocturnal-review` periodically to promote `Seen >= 3×` rework from `LESSONS.md` and prune `ABLATED` prose.
+- Run `make nocturnal-review` periodically. Review the candidate report and fixture results before promoting a lesson or pruning its prose.

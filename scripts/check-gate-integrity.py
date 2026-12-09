@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 # Ratchet-only ceiling baselines locked after Magpie convergence refactor (only allowed to decrease).
 MAX_NOLINT = 38
-MAX_BIOME_IGNORE = 40
+MAX_BIOME_IGNORE = 33
 MAX_TS_SUPPRESS = 0
 MAX_GO_TSKIP = 256
 MAX_PY_SKIP = 0
@@ -31,6 +31,8 @@ MAX_AGENTS_MD_LINES = 79
 
 REQUIRED_META_FILES = (
     ".github/CODEOWNERS",
+    ".github/workflows/quality.yml",
+    ".github/workflows/codeql.yml",
     "AGENTS.md",
     "LESSONS.md",
     "docs/code-standards.md",
@@ -43,8 +45,10 @@ REQUIRED_META_FILES = (
     "scripts/ci-changes.py",
     "scripts/audit-bugx-sast.sh",
     "scripts/audit-ui-browser.sh",
+    "scripts/audit_receipts.py",
     "scripts/check-gate-integrity.py",
     "scripts/nocturnal_review.py",
+    "scripts/test_ci_helpers.py",
     "server/structural_invariants_test.go",
     "web/biome.json",
     "web/scripts/audit-static-export.mjs",
@@ -54,18 +58,23 @@ REQUIRED_META_FILES = (
 )
 
 REQUIRED_CODEOWNERS_PATTERNS = (
+    ".github/CODEOWNERS",
     ".github/workflows/**",
     "Makefile",
     "lefthook.yml",
     "scripts/ci-*.py",
     "scripts/audit-*.sh",
+    "scripts/audit_receipts.py",
     "scripts/check-gate-integrity.py",
+    "scripts/nocturnal_review.py",
+    "scripts/test_ci_helpers.py",
     "AGENTS.md",
     "LESSONS.md",
     "docs/code-standards.md",
     "docs/contracts/**",
     "server/structural_invariants_test.go",
     "web/biome.json",
+    "web/scripts/*.mjs",
     "web/scripts/audit-static-export.mjs",
     "web/scripts/i18n-audit.mjs",
     "web/scripts/check-dto-contract.mjs",
@@ -91,17 +100,14 @@ APPROVAL_RE = re.compile(r"Gate-Relaxation-Approved:\s*\S+")
 
 
 def list_repo_files(root: pathlib.Path) -> List[str]:
-    """Return tracked repo files (plus untracked non-ignored files if not in git)."""
+    """Include tracked and new non-ignored files in the worktree scan."""
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "ls-files"],
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
             check=True,
             capture_output=True,
-            text=True,
         )
-        tracked = [line for line in proc.stdout.splitlines() if line]
-        if tracked:
-            return tracked
+        return [os.fsdecode(path) for path in proc.stdout.split(b"\0") if path]
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
 

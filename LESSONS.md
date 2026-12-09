@@ -8,7 +8,7 @@ This ledger powers ARTEX's **Magpie Slow Loop** and **Anthropic Unhobbling Const
 - `PROMOTED`: Reached `Seen >= 3×` across distinct dates; permanently encoded in [docs/code-standards.md](docs/code-standards.md) and enforced by an L1/L2/L3 gate plus a paired Eval/Fixture.
 - `ABLATED`: Structurally guaranteed (or invalidated by paired model ablation evals); redundant natural-language reminders have been removed from `AGENTS.md` and subsystem contracts.
 
-Run `make nocturnal-review` (`python3 scripts/nocturnal_review.py --since-commits 50 --dry-run`) to mine recent commits and surface `Seen >= 3×` promotion candidates or `ABLATED` prose-GC candidates.
+Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-only report lists promotion candidates with at least three distinct incident dates. For promoted entries it checks that every cited fixture file exists. Review the fixture results and the ablation trigger before removing prose.
 
 ---
 
@@ -16,7 +16,7 @@ Run `make nocturnal-review` (`python3 scripts/nocturnal_review.py --since-commit
 - **Status**: `PROMOTED -> L2:scripts/test_ci_helpers.py + scripts/check-gate-integrity.py + .github/workflows/offline-package.yml`
 - **Seen**: 28× (2026-10-10, 2026-11-02, 2026-11-16, 2026-11-24, 2026-11-30, 2026-12-01, 2026-12-09)
 - **Incidents**: `4c68540f`, `52fa32de`, `dd040712`, `9b531c18`, `6d932b58`, `e95d085c`, `5f5821b9`, `d1121dd5`, `59d34977`, `61e5baa2`, `ffcaa15b`, `4e99fe78`, `127d2e7c`
-- **Paired Eval / Fixture**: `scripts/test_ci_helpers.py` (parity checks for 9 PG DSNs, artifact prefixes, `cache-cleanup.yml`, `offline-package.yml`, `CODEOWNERS`)
+- **Paired Eval / Fixture**: `scripts/test_ci_helpers.py` (PostgreSQL DSN variables, artifact prefixes, cache cleanup, offline packaging and code ownership).
 - **Ablation Trigger**: Remove manual CI release checklist prose from docs once all runner pins, artifact names, cache modes, and trigger matrices are enforced in `scripts/test_ci_helpers.py` and `scripts/check-gate-integrity.py`.
 
 ### [L-002] MCP Protocol, SSE Teardown, Approval & Pool Lifecycle
@@ -37,7 +37,7 @@ Run `make nocturnal-review` (`python3 scripts/nocturnal_review.py --since-commit
 - **Status**: `PROMOTED -> L1/L2:os.OpenRoot + server/structural_invariants_test.go`
 - **Seen**: 10× (2026-10-11, 2026-10-12, 2026-10-13, 2026-11-24, 2026-11-27, 2026-12-02, 2026-12-04, 2026-12-07, 2026-12-09)
 - **Incidents**: `146e560d`, `f2936113`, `cf57774c`, `8c568239`, `689c4f5e`, `89e8b699`, `4a37835e`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `server/task_delete_barrier_test.go`, `server/structural_invariants_test.go` (symlink/FIFO rejection, `os.OpenRoot`, canonical `t.ID` after `ResolveTask`)
+- **Paired Eval / Fixture**: `server/task_archive_package_test.go` (symlinks), `server/task_archive_special_unix_test.go` (FIFO), `server/task_delete_barrier_test.go` and `server/structural_invariants_test.go` (canonical task ID).
 - **Ablation Trigger**: Remove manual path-anchoring reminders from backend docs once all workspace/archive/CA file opens compile through rooted `os.OpenRoot` wrappers enforced by package-wide AST guards.
 
 ### [L-005] Concurrency Races, Cancel-EOF & Shutdown Barriers
@@ -65,14 +65,14 @@ Run `make nocturnal-review` (`python3 scripts/nocturnal_review.py --since-commit
 - **Status**: `PROMOTED -> L2:server/structural_invariants_test.go + internal/httpsecurity`
 - **Seen**: 7× (2026-11-05, 2026-11-19, 2026-11-24, 2026-11-27, 2026-12-03, 2026-12-05, 2026-12-07)
 - **Incidents**: `8760e89b`, `38b39a51`, `88b588b8`, `3548ccf4`, `1c84e646`, `f2ecb28d`, `49287145`
-- **Paired Eval / Fixture**: `server/structural_invariants_test.go` (`proxyWithoutCredentials`, startup diagnostic redaction, stored model key endpoint/proxy binding)
+- **Paired Eval / Fixture**: `server/traffic_proxy_mask_test.go` (traffic response), `cmd/artex/doctor_test.go` (database diagnostics), `server/llm_key_endpoint_test.go` (stored key binding).
 - **Ablation Trigger**: Remove manual credential-scrubbing reminders once redacted URL/secret wrapper types prevent raw credential serialization at compile time.
 
 ### [L-009] UI Narrow-Viewport Overflow, A11y & i18n Leaks
 - **Status**: `PROMOTED -> L2/L3:web/scripts/i18n-audit.mjs + web/biome.json + scripts/audit-ui-browser.sh`
 - **Seen**: 6× (2026-10-14, 2026-10-23, 2026-11-30, 2026-12-07, 2026-12-09)
 - **Incidents**: `52645d53`, `fa049e88`, `0f1d2ac9`, `6a8dbd61`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `web/scripts/i18n-audit.mjs`, `scripts/audit-ui-browser.sh` (0 axe violations, 0 horizontal overflow, 100/100 Lighthouse a11y/BP, zero CJK in `en.json`)
+- **Paired Eval / Fixture**: `web/scripts/i18n-audit.mjs` (English dictionary content), `scripts/audit-ui-browser.sh` (axe violations, horizontal overflow and Lighthouse score thresholds).
 - **Ablation Trigger**: Ablate manual UI checklist prose in `docs/contracts/web-ui.md` once CI runs Biome 0-error, strict `i18n-audit.mjs`, and real rendered layout/IME/a11y assertions.
 
 ### [L-010] IPv6, Mapped IPv4, CIDR & Scope Normalization

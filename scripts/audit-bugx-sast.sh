@@ -69,8 +69,9 @@ trap cleanup EXIT INT TERM
 
 git -C "$repo_root" archive HEAD | tar -x -C "$clean_dir"
 
-python3 - "$clean_dir" "$per_dir_timeout" "$out_json" "$strict_timeouts" "$report_only" <<'PY'
+PYTHONPATH="$repo_root/scripts" python3 - "$clean_dir" "$per_dir_timeout" "$out_json" "$strict_timeouts" "$report_only" <<'PY'
 import json, pathlib, shutil, subprocess, sys, tempfile, time
+from audit_receipts import IncompleteScan, parse_sast_receipt
 
 clean = pathlib.Path(sys.argv[1])
 timeout_sec = str(sys.argv[2])
@@ -97,10 +98,19 @@ def run_scan(root_path):
         capture_output=True, text=True,
     )
     dt = round(time.time() - t0, 2)
+    if r.returncode:
+        try:
+            data = json.loads(r.stdout)
+        except json.JSONDecodeError:
+            data = {}
+        return r.returncode, dt, data if isinstance(data, dict) else {}
     try:
-        data = json.loads(r.stdout) if r.stdout.strip() else {}
-    except Exception as exc:
-        data = {"parse_error": str(exc)}
+        data = parse_sast_receipt(r.stdout)
+    except IncompleteScan as exc:
+        print(f"Incomplete SAST receipt for {root_path}: {exc}", file=sys.stderr)
+        return 1, dt, exc.report
+    except ValueError as exc:
+        raise ValueError(f"Invalid SAST receipt for {root_path}: {exc}") from exc
     return r.returncode, dt, data
 
 summary = []
@@ -140,7 +150,7 @@ for t in targets:
             frc, fdt, fdata = run_scan(ftd)
             fallback_sec = round(fallback_sec + fdt, 2)
             if frc == 0:
-                scanned_count += int(fdata.get("scanned_files") or 1)
+                scanned_count += fdata["scanned_files"]
                 ff = fdata.get("findings") or []
                 for item in ff:
                     item["_target"] = frel

@@ -1,6 +1,8 @@
 import os
 import pathlib
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +23,7 @@ backend = load("ci-backend")
 changes = load("ci-changes")
 gate_integrity = load("check-gate-integrity")
 nocturnal_review = load("nocturnal_review")
+audit_receipts = load("audit_receipts")
 
 
 class CIHelpersTest(unittest.TestCase):
@@ -147,6 +150,42 @@ class CIHelpersTest(unittest.TestCase):
 
 
 class TestStructuralLessonsParity(unittest.TestCase):
+    def test_sast_receipt_requires_a_completed_scan(self):
+        invalid = (
+            "",
+            "invalid JSON",
+            "{}",
+            '{"status":"COMPLETED","scanned_files":1,"findings":null}',
+            '{"status":"DEGRADED","scanned_files":1,"findings":[],"budget_exhausted":true}',
+            '{"status":"COMPLETED","scanned_files":1,"findings":[],"parse_errors":1}',
+        )
+        for receipt in invalid:
+            with self.subTest(receipt=receipt), self.assertRaises(ValueError):
+                audit_receipts.parse_sast_receipt(receipt)
+        clean = audit_receipts.parse_sast_receipt('{"status":"COMPLETED","scanned_files":0,"findings":[]}')
+        self.assertEqual(clean["scanned_files"], 0)
+
+    def test_browser_receipts_require_measured_viewports_and_count_violated_rules(self):
+        def capture(name, **inspection):
+            return {"name": name, "status": "PASS", "inspection": inspection}
+
+        clean = {"horizontal_overflow_px": 0, "axe": {"status": "PASS", "violations": []}}
+        desktop = capture("desktop", **clean)
+        mobile = capture("mobile", **clean)
+        self.assertEqual(audit_receipts.ui_capture_metrics([desktop, mobile]), (0, 0))
+        incomplete = (
+            [desktop],
+            [desktop, {"name": "mobile", "status": "BLOCKED"}],
+            [desktop, capture("mobile", axe=clean["axe"])],
+            [desktop, capture("mobile", horizontal_overflow_px=0, axe={"status": "BLOCKED"})],
+            [desktop, capture("mobile", horizontal_overflow_px=0, axe={"status": "UNVERIFIED", "violations": []})],
+        )
+        for captures in incomplete:
+            with self.subTest(captures=captures), self.assertRaises(ValueError):
+                audit_receipts.ui_capture_metrics(captures)
+        violation = capture("mobile", horizontal_overflow_px=4, axe={"status": "FAIL", "violations": [{"id": "contrast"}]})
+        self.assertEqual(audit_receipts.ui_capture_metrics([desktop, violation]), (1, 4))
+
     def test_local_pg_script_exports_all_ci_dsn_vars_and_guards(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         quality_yml = (root / ".github/workflows/quality.yml").read_text(encoding="utf-8")
@@ -345,6 +384,7 @@ class TestStructuralLessonsParity(unittest.TestCase):
             (repo / "scripts").mkdir(parents=True)
             (repo / "pkg").mkdir()
             sast_copy = repo / "scripts/audit-bugx-sast.sh"
+            shutil.copy(root / "scripts/audit_receipts.py", repo / "scripts")
             sast_copy.write_text(sast_src, encoding="utf-8")
             sast_copy.chmod(0o755)
             (repo / "pkg/app.go").write_text("package pkg\n", encoding="utf-8")
@@ -432,12 +472,39 @@ class TestStructuralLessonsParity(unittest.TestCase):
         self.assertIn('--diff-base "$GITHUB_EVENT_BEFORE"', quality)
         self.assertIn("npx --no-install biome check", quality)
         self.assertIn("node scripts/check-dto-contract.mjs", quality)
-        self.assertIn("go test -race -count=3 ./mcphttp ./selfupdate", quality)
+        self.assertIn("run: make test-race-soak", quality)
+        soak = subprocess.check_output(["make", "-n", "test-race-soak"], cwd=root, text=True)
+        self.assertIn("go test -race -count=3 ./mcphttp ./selfupdate", soak)
+        server = next(shlex.split(line) for line in soak.splitlines() if line.endswith(" ./server"))
+        self.assertIn("-race", server)
+        self.assertIn("-count=3", server)
+        selection = server[server.index("-run") + 1]
+        for case in ("TestEngineDeleteBarrierRejectsNewTaskOperations", "TestBeginTaskDeleteSerializesWithLifecycleLock"):
+            self.assertRegex(case, selection)
         self.assertRegex(quality, r"working-directory:\s*third_party/go-mitmproxy\s*\n\s*run:\s*go test -race -count=1 \./\.\.\.")
 
         offline = (root / ".github/workflows/offline-package.yml").read_text(encoding="utf-8")
         self.assertIn("- Dockerfile", offline)
         self.assertIn("- cmd/artex/**", offline)
+
+    def test_ci_helper_job_checks_out_history_for_nocturnal_review(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        quality = (root / ".github/workflows/quality.yml").read_text(encoding="utf-8")
+        job = re.search(r"(?ms)^  backend-tools:\n(.*?)(?=^  [\w-]+:|\Z)", quality)
+        self.assertIsNotNone(job)
+        checkout = re.search(r"(?ms)^      - uses: actions/checkout@[^\n]+\n(.*?)(?=^      - |\Z)", job.group(1))
+        self.assertIsNotNone(checkout)
+        self.assertRegex(checkout.group(1), r"(?m)^          fetch-depth: 0$")
+
+    def test_worktree_suppression_counts_include_new_nonignored_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / ".gitignore").write_text("ignored.go\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", ".gitignore"], check=True)
+            for filename in ("pending.go", "ignored.go"):
+                (repo / filename).write_text("package example //nolint:stylecheck\n", encoding="utf-8")
+            self.assertEqual(gate_integrity.count_suppressions(repo)["nolint"], 1)
 
     def test_gate_integrity_passes_repo_and_blocks_tampering(self):
         root = pathlib.Path(__file__).resolve().parents[1]
@@ -446,6 +513,11 @@ class TestStructuralLessonsParity(unittest.TestCase):
         self.assertEqual(report["suppressions"]["py_skip"], 0)
         self.assertEqual(report["suppressions"]["ts_suppress"], 0)
         self.assertLess(gate_integrity.MAX_AGENTS_MD_LINES, 80)
+
+        with tempfile.TemporaryDirectory() as empty:
+            errors = gate_integrity.check_meta_gate_invariants(pathlib.Path(empty))
+            for required in (".github/workflows/quality.yml", ".github/workflows/codeql.yml", "scripts/test_ci_helpers.py"):
+                self.assertIn(f"missing required meta-gate file: {required}", errors)
 
         # Verify diff-base tamper detection on an isolated git repo fixture.
         with tempfile.TemporaryDirectory() as tmp:
@@ -549,7 +621,16 @@ class TestStructuralLessonsParity(unittest.TestCase):
                 "- **Seen**: 4× (2026-11-01, 2026-11-02, 2026-11-03, 2026-11-04)\n"
                 "- **Incidents**: `bbbbbbb`\n"
                 "- **Paired Eval / Fixture**: `mcphttp/client_test.go`\n"
-                "- **Ablation Trigger**: Already removed.\n",
+                "- **Ablation Trigger**: Already removed.\n\n"
+                "### [L-003] Repeated on one day\n"
+                "- **Status**: `PROSE`\n"
+                "- **Seen**: 5× (2026-12-01, 2026-12-01)\n\n"
+                "### [L-004] Incomplete fixture set\n"
+                "- **Status**: `PROMOTED`\n"
+                "- **Paired Eval / Fixture**: `mcphttp/client_test.go`, `mcphttp/other_test.go`\n\n"
+                "### [L-005] Complete fixture set\n"
+                "- **Status**: `PROMOTED`\n"
+                "- **Paired Eval / Fixture**: `mcphttp/client_test.go`\n",
                 encoding="utf-8",
             )
             for idx, day in enumerate(("2026-12-01", "2026-12-03", "2026-12-05"), start=1):
@@ -571,8 +652,10 @@ class TestStructuralLessonsParity(unittest.TestCase):
             cluster_names = [c["cluster"] for c in syn["rework_clusters"]]
             self.assertIn("scope:mcp", cluster_names)
             self.assertIn("path:mcphttp", cluster_names)
-            self.assertEqual([p["lesson_id"] for p in syn["promotion_candidates"]], ["L-001"])
-            self.assertEqual([a["lesson_id"] for a in syn["ablation_gc_candidates"]], ["L-002"])
+            with self.subTest("promotion requires three distinct dates"):
+                self.assertEqual([p["lesson_id"] for p in syn["promotion_candidates"]], ["L-001"])
+            with self.subTest("ablation review requires all cited fixtures"):
+                self.assertEqual([a["lesson_id"] for a in syn["ablation_gc_candidates"]], ["L-002", "L-005"])
             self.assertTrue(syn["decisions_summary"]["loaded"])
             self.assertEqual(syn["decisions_summary"]["by_decision"], {"DEFER": 1, "FIX": 1})
 

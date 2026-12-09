@@ -7,7 +7,7 @@ POSTGRES_IMAGE ?=
 OUTPUT ?= dist/offline
 DECISIONS_TSV ?=
 SERVER_PG_ONLY_TESTS := ^(TestFindingCase|TestFindingRecordChatTools|TestHistoricalFindingReview|TestFindingTraffic|TestFindingWorkflow|TestUpdateFindingReportTaskOwnership|TestLLMTestAndListModelsSSRFGuard|TestNotify|TestGetReportExcludesTriagedFindingsPG|TestLiveContextReview)
-SERVER_SOAK_TESTS := ^(TestReleaseCache|TestNoRawSQLOutsideStorage|TestAllOutboundHTTPUsesSafeTransport|TestAllHTTPBodyReadsBounded|TestNoInFunctionRegexpMustCompile|TestNoBareServerCtxReads|TestAllResolveTaskCallersUseCanonicalID|TestAllMCPMutationsEvictPool|TestTaskDeleteBarrier|TestServerShutdown)
+SERVER_SOAK_TESTS := ^(TestReleaseCache|TestNoRawSQLOutsideStorage|TestAllOutboundHTTPUsesSafeTransport|TestAllHTTPBodyReadsBounded|TestNoInFunctionRegexpMustCompile|TestNoBareServerCtxReads|TestAllResolveTaskCallersUseCanonicalID|TestAllMCPMutationsEvictPool|TestTaskDeleteBarrier|TestEngineDeleteBarrier|TestBeginTaskDelete|TestServerShutdown)
 
 help:
 	@echo 'make offline-package    VERSION=vMAJOR.MINOR.PATCH TARGETARCH=amd64 POSTGRES_IMAGE=postgres:16.MINOR-alpine@sha256:INDEX_DIGEST'
@@ -20,7 +20,7 @@ help:
 	@echo 'make test-mitmproxy     (runs Go race tests across third_party/go-mitmproxy/...)'
 	@echo 'make test-go            (runs full Go+PostgreSQL race suite via scripts/test-pg-local.sh; fails if no PG DSN is set)'
 	@echo 'make test-go-unit       (explicit non-PG Go unit/race suite; does NOT cover PostgreSQL integration tests)'
-	@echo 'make test-race-soak     (runs -race -count=3 soak on ./server ./mcphttp ./selfupdate)'
+	@echo 'make test-race-soak     (runs three race-test passes on mcphttp, selfupdate, and selected server cases)'
 	@echo 'make check-gates        (verifies meta-gate integrity, anti-fake-green invariants, and suppression budgets)'
 	@echo 'make nocturnal-review   (runs Magpie slow-loop rework cluster & ablation candidate report)'
 	@echo 'make audit-static       (builds non-mock static web/out and checks zero mock chunks, budgets, pixel fonts, and dead print CSS)'

@@ -1,6 +1,6 @@
 # 持续集成
 
-`quality` 是主分支规则要求的合并检查。代码变更必须通过全部任务；任何失败、取消、缺失或意外跳过都会阻止该检查成功。
+`quality` 汇总合并前的各项检查。代码变更必须通过全部依赖任务。任务失败、取消或意外跳过都会使汇总检查失败。
 
 ## 触发与并发
 
@@ -23,13 +23,15 @@ CodeQL 的 Go 任务也显式选择同一工具链；其他语言不安装 Go，
 | --- | --- |
 | changes | 路径分类（`scripts/ci-changes.py`）与仓库级门禁防篡改自检（`scripts/check-gate-integrity.py`，所有 PR 与 push 必跑） |
 | backend-race | 动态枚举全部根模块 package，分成三个互不重叠的分片；分片按 `scripts/package-timings.json` 的实测时长做 LPT（最长优先）均衡，时长表缺失或包无数据时按默认估值，表整体缺失时退回轮转。每个 package 使用独立 PostgreSQL 数据库，执行 `go test -race -count=1`，仅排除需要真实模型凭据的既有 `TestLiveContextReview` |
-| backend-tools | 两个已修补的嵌套 Go 模块（`third_party/go-mitmproxy ./...` 与 `third_party/norma ./...`）、`./mcphttp ./selfupdate` 并发浸泡（`-race -count=3`）、静态采集回归、CI 辅助程序回归 |
+| backend-tools | 两个嵌套 Go 模块运行全包测试。`mcphttp`、`selfupdate` 全包和 `server` 中选定的测试运行三轮竞态检查。任务还运行静态采集与 CI 辅助程序回归，后者读取 Git 提交历史。 |
 | frontend | Biome 静态检查、Node 测试、TypeScript、Go↔TS DTO 契约校验（`check-dto-contract.mjs`）、严格翻译覆盖审计、非 mock 与 mock 静态导出审计、npm 依赖审计 |
 | native | Windows、macOS、Linux 的 AMD64/ARM64 普通构建和内嵌界面构建、原生回归、安装与升级生命周期 |
 | image | 内嵌二进制、容器启动、离线浏览器工具、镜像各层私有文件排除 |
 | security | 采集依赖与运行回归、发行辅助程序、发布输入、当前文件和完整提交历史密钥扫描 |
 
-前端只导出一次，native 和 image 复用同一份 CI 产物。普通构建在对应原生平台完成，避免 Ubuntu 后端任务顺序编译五个交叉目标。发布流程继续独立构建生产前端，校验完整发行资产后发布实际测试过的镜像。
+frontend 先构建并审计生产静态导出，再构建并审计 mock 导出。native 和 image 使用同一份 `ci-only-mock-ui` 产物。普通构建在对应原生平台完成。发布流程独立构建生产前端。
+
+`make audit-ui` 在本地运行 Chromium、bugx 和 Lighthouse。`make audit-sast` 对 `git archive HEAD` 的快照运行 bugx。`quality` 校验这两个脚本的部分行为，完整审计需要分别运行对应命令。
 
 ## 缓存与工具
 

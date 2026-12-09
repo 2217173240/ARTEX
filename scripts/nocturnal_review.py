@@ -287,7 +287,7 @@ def analyze(
         existing_evals = [p for p in lesson.eval_paths if (root / p).is_file()]
         missing_evals = [p for p in lesson.eval_paths if not (root / p).is_file()]
         distinct_date_count = len(lesson.seen_dates)
-        if lesson.status_state == "PROSE" and (distinct_date_count >= min_dates or lesson.seen_count >= min_dates):
+        if lesson.status_state == "PROSE" and distinct_date_count >= min_dates:
             prose_promotions.append(
                 {
                     "lesson_id": lesson.lesson_id,
@@ -309,7 +309,7 @@ def analyze(
                     "ablation_trigger": lesson.ablation_trigger,
                 }
             )
-        elif lesson.status_state == "PROMOTED" and existing_evals:
+        elif lesson.status_state == "PROMOTED" and existing_evals and not missing_evals:
             active_in_window = any(sha[:8] in recent_shas for sha in lesson.incidents)
             ablation_candidates.append(
                 {
@@ -318,9 +318,7 @@ def analyze(
                     "state": "PROMOTED_GC_READY",
                     "eval_paths_present": existing_evals,
                     "recent_incident_in_window": active_in_window,
-                    "reason": (
-                        "Enforced by live eval/fixture(s); check Ablation Trigger to prune redundant prose."
-                    ),
+                    "reason": "All cited fixture files exist. Verify their coverage and the ablation trigger before pruning prose.",
                     "ablation_trigger": lesson.ablation_trigger,
                 }
             )
@@ -389,7 +387,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 f"| `{item['cluster']}` | {item['kind']} | {item['distinct_dates']} | {item['commit_count']} | {shas} |"
             )
 
-    lines.extend(["", "## 3. Ablation & Prose-GC Candidates (`PROMOTED` / `ABLATED`)", ""])
+    lines.extend([
+        "", "## 3. Ablation & Prose-GC Candidates (`PROMOTED` / `ABLATED`)", "",
+        "For promoted lessons, all cited fixture files exist. Review their results and the trigger before removing prose.", "",
+    ])
     gc_items = report["ablation_gc_candidates"]
     if not gc_items:
         lines.append("_None._")

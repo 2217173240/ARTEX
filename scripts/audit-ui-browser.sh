@@ -185,8 +185,9 @@ for item in "${routes[@]}"; do
   fi
 done
 
-python3 - "$out_dir" "$tool_failures" "$min_a11y" "$min_bp" "${expected_names[@]}" <<'PY'
+PYTHONPATH="$repo_root/scripts" python3 - "$out_dir" "$tool_failures" "$min_a11y" "$min_bp" "${expected_names[@]}" <<'PY'
 import json, pathlib, sys
+from audit_receipts import ui_capture_metrics
 out = pathlib.Path(sys.argv[1])
 tool_failures = int(sys.argv[2])
 min_a11y = int(sys.argv[3])
@@ -208,13 +209,12 @@ for page in expected:
             print(f"  {page:12s} ({scheme:5s}) | EMPTY captures")
             failed = True
             continue
-        viols = 0
-        overflow = 0
-        for cap in captures:
-            insp = cap.get("inspection") or {}
-            overflow = max(overflow, int(insp.get("horizontal_overflow_px") or 0))
-            for v in (insp.get("axe") or {}).get("violations") or []:
-                viols += len(v.get("targets") or [])
+        try:
+            viols, overflow = ui_capture_metrics(captures)
+        except ValueError as exc:
+            print(f"  {page:12s} ({scheme:5s}) | {exc}")
+            failed = True
+            continue
         print(f"  {page:12s} ({scheme:5s}) | axe_violations={viols} | overflow_px={overflow}")
         if viols > 0 or overflow > 0:
             failed = True
