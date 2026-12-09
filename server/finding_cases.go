@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,12 +42,7 @@ func caseHTTPError(w http.ResponseWriter, err error) {
 	writeErr(w, code, err.Error())
 }
 func decodeCaseRequest(w http.ResponseWriter, r *http.Request, a any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	if err := json.NewDecoder(r.Body).Decode(a); err != nil {
-		writeErr(w, 400, "无效请求正文")
-		return false
-	}
-	return true
+	return decodeJSONWithLimit(w, r, 1<<20, a)
 }
 func (s *Server) caseFindingDTO(f *db.DBFinding) FindingDTO {
 	return findingFromDB(f, s.resolveAssetIDs(f.AssetIDs))
@@ -219,8 +213,8 @@ func (s *Server) resolveCaseSuggestion(w http.ResponseWriter, r *http.Request) {
 	if !decodeCaseRequest(w, r, &a) {
 		return
 	}
-	var taskID int64
-	if err := s.m.pg.QueryRow(`SELECT task_id FROM finding_case_suggestions WHERE id=$1`, int64(atoiDefault(r.PathValue("id"), 0))).Scan(&taskID); err != nil {
+	taskID, err := s.m.pg.FindingCaseSuggestionTaskID(r.Context(), int64(atoiDefault(r.PathValue("id"), 0)))
+	if err != nil {
 		caseHTTPError(w, err)
 		return
 	}
@@ -368,7 +362,7 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 			dto.CaseID = i64s(cid)
 		}
 		if conv := intercept.ConvIDFromContext(ctx); conv > 0 {
-			if _, err := s.m.pg.Exec(`UPDATE finding_case_review_runs SET reviewed_ids=CASE WHEN reviewed_ids @> jsonb_build_array($2::bigint) THEN reviewed_ids ELSE reviewed_ids || jsonb_build_array($2::bigint) END WHERE conversation_id=$1 AND finding_ids @> jsonb_build_array($2::bigint)`, conv, f.ID); err != nil {
+			if err := s.m.pg.MarkFindingCaseReviewFindingReviewed(ctx, conv, f.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -418,7 +412,7 @@ func idParam(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
 func (s *Server) seedFindingCaseTools() {
-	_, _ = s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='failed',error='服务重启中断，请重新提交整理' WHERE state IN ('queued','running')`)
+	_ = s.m.pg.FailInterruptedFindingCaseReviewRuns(context.Background(), "服务重启中断，请重新提交整理")
 	a, err := s.m.pg.GetAgentByKey("reporter")
 	if err != nil || a == nil {
 		return
@@ -524,26 +518,14 @@ func (s *Server) reviewFindingCases(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"runs": runs})
 }
 func (s *Server) caseReviewRuns(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.m.pg.Query(`SELECT conversation_id,task_id,state,error FROM finding_case_review_runs ORDER BY conversation_id DESC LIMIT 50`)
+	runs, err := s.m.pg.ListFindingCaseReviewRuns(r.Context(), 50)
 	if err != nil {
 		caseHTTPError(w, err)
 		return
 	}
-	defer rows.Close()
-	items := []map[string]any{}
-	for rows.Next() {
-		var conv int64
-		var task sql.NullInt64
-		var state, msg string
-		if err := rows.Scan(&conv, &task, &state, &msg); err != nil {
-			caseHTTPError(w, err)
-			return
-		}
-		items = append(items, map[string]any{"conversation_id": conv, "task_id": i64s(task.Int64), "state": state, "error": msg})
-	}
-	if err := rows.Err(); err != nil {
-		caseHTTPError(w, err)
-		return
+	items := make([]map[string]any, 0, len(runs))
+	for _, run := range runs {
+		items = append(items, map[string]any{"conversation_id": run.ConversationID, "task_id": i64s(run.TaskID.Int64), "state": run.State, "error": run.Error})
 	}
 	writeJSON(w, 200, items)
 }
@@ -553,17 +535,11 @@ func (s *Server) caseReviewSelection(ctx context.Context) ([]int64, error) {
 	if conv == 0 {
 		return nil, nil
 	}
-	var raw json.RawMessage
-	err := s.m.pg.QueryRow(`SELECT finding_ids FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	ids, found, err := s.m.pg.FindingCaseReviewSelection(ctx, conv)
+	if err != nil || !found {
 		return nil, err
 	}
-	ids := []int64{}
-	err = json.Unmarshal(raw, &ids)
-	return ids, err
+	return ids, nil
 }
 
 // Manual reviews cannot mutate a finding outside the explicit selection.
@@ -572,16 +548,8 @@ func (s *Server) checkCaseReviewScope(ctx context.Context, name string, a findin
 	if conv == 0 {
 		return nil
 	}
-	var raw, conclusion json.RawMessage
-	err := s.m.pg.QueryRow(`SELECT finding_ids,conclusion FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw, &conclusion)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	var ids []int64
-	if err := json.Unmarshal(raw, &ids); err != nil {
+	ids, conclusion, found, err := s.m.pg.FindingCaseReviewScopeState(ctx, conv)
+	if err != nil || !found {
 		return err
 	}
 	if string(conclusion) != "{}" && (name == "merge_finding_records" || name == "suggest_finding_merge" || name == "update_finding_case_report") {

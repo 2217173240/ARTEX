@@ -44,11 +44,10 @@ func (s *Server) streamAuthorization(w http.ResponseWriter, r *http.Request) (fu
 		next = now.Add(streamAuthInterval)
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		var hash string
-		err := s.m.pg.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, authPassKey).Scan(&hash)
+		hash, ok, err := s.m.pg.GetSettingContext(ctx, authPassKey)
 		// The response may already be SSE. Fail closed by ending only this
 		// subscription, without appending a JSON error or cancelling its task.
-		return err == nil && s.verifyAdminJWT(token, hash)
+		return err == nil && ok && s.verifyAdminJWT(token, hash)
 	}, true
 }
 

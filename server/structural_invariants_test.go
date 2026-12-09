@@ -1080,3 +1080,568 @@ func TestSelfupdateDownloadChecksContextAfterCopy(t *testing.T) {
 	}
 	t.Fatal("download not found in selfupdate/stage.go")
 }
+
+// ownedBackendDirs returns the production Go backend package directories
+// guarded by package-wide Level-2 AST invariants.
+func ownedBackendDirs() []string {
+	return []string{
+		filepath.Join("..", "internal", "httpsecurity"),
+		filepath.Join("..", "internal", "processenv"),
+		filepath.Join("..", "db"),
+		".",
+		filepath.Join("..", "enrich"),
+		filepath.Join("..", "notify"),
+		filepath.Join("..", "selfupdate"),
+		filepath.Join("..", "traffic"),
+		filepath.Join("..", "guard"),
+		filepath.Join("..", "intercept"),
+		filepath.Join("..", "report"),
+		filepath.Join("..", "mcphttp"),
+		filepath.Join("..", "evidence"),
+		filepath.Join("..", "config"),
+	}
+}
+
+func walkProdGoFiles(t *testing.T, dirs []string, fn func(fset *token.FileSet, path string, file *ast.File)) int {
+	t.Helper()
+	fset := token.NewFileSet()
+	count := 0
+	for _, dir := range dirs {
+		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				if d.Name() == "testdata" || strings.HasPrefix(d.Name(), ".") && path != "." {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			name := d.Name()
+			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				return nil
+			}
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", path, err)
+			}
+			count++
+			fn(fset, path, file)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+	}
+	return count
+}
+
+// TestNoRawSQLOutsideStorage is a Level-2 package-wide AST guard forbidding raw
+// database/sql handle calls (.Query/.QueryRow/.Exec/.Begin/.Prepare and *Context
+// variants) and pg_advisory_* literals inside server/ production files. All SQL
+// and advisory locks must live inside db/ behind typed store methods and
+// db/locks.go.
+func TestNoRawSQLOutsideStorage(t *testing.T) {
+	t.Parallel()
+	sqlMethods := map[string]bool{
+		"Query":           true,
+		"QueryContext":    true,
+		"QueryRow":        true,
+		"QueryRowContext": true,
+		"Exec":            true,
+		"ExecContext":     true,
+		"Begin":           true,
+		"BeginTx":         true,
+		"Prepare":         true,
+		"PrepareContext":  true,
+	}
+	files := walkProdGoFiles(t, []string{"."}, func(fset *token.FileSet, path string, file *ast.File) {
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CallExpr:
+				sel, ok := node.Fun.(*ast.SelectorExpr)
+				if !ok || !sqlMethods[sel.Sel.Name] {
+					return true
+				}
+				// Ignore net/url.URL.Query() (zero-arg URL query parser).
+				if sel.Sel.Name == "Query" && len(node.Args) == 0 {
+					if xSel, ok := sel.X.(*ast.SelectorExpr); ok && xSel.Sel.Name == "URL" {
+						return true
+					}
+				}
+				pos := fset.Position(node.Pos())
+				t.Errorf("%s:%d calls raw SQL method .%s() in server/; move query into db/", path, pos.Line, sel.Sel.Name)
+			case *ast.BasicLit:
+				if node.Kind == token.STRING && strings.Contains(node.Value, "pg_advisory_") {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d embeds pg_advisory_ literal in server/; register advisory locks in db/locks.go", path, pos.Line)
+				}
+			}
+			return true
+		})
+	})
+	if files < 10 {
+		t.Fatalf("expected to inspect >=10 production files in server/, got %d", files)
+	}
+}
+
+// TestAllOutboundHTTPUsesSafeTransport is a Level-2 package-wide AST guard
+// across owned backend packages forbidding direct &http.Client{} /
+// &http.Transport{} composite literals and direct http.DefaultClient /
+// http.DefaultTransport / http.Get / http.Post / http.Head usage outside
+// internal/httpsecurity/ssrf.go.
+func TestAllOutboundHTTPUsesSafeTransport(t *testing.T) {
+	t.Parallel()
+	allowed := map[string]bool{
+		filepath.Clean(filepath.Join("..", "internal", "httpsecurity", "ssrf.go")): true,
+	}
+	forbiddenTopLevel := map[string]bool{
+		"DefaultClient":    true,
+		"DefaultTransport": true,
+		"Get":              true,
+		"Post":             true,
+		"PostForm":         true,
+		"Head":             true,
+	}
+	files := walkProdGoFiles(t, ownedBackendDirs(), func(fset *token.FileSet, path string, file *ast.File) {
+		if allowed[filepath.Clean(path)] {
+			return
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CompositeLit:
+				sel, ok := node.Type.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				pkg, ok := sel.X.(*ast.Ident)
+				if ok && pkg.Name == "http" && (sel.Sel.Name == "Client" || sel.Sel.Name == "Transport") {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d constructs raw http.%s{}; route through internal/httpsecurity.NewSafeTransportWithPolicy / NewSafeClient", path, pos.Line, sel.Sel.Name)
+				}
+			case *ast.SelectorExpr:
+				pkg, ok := node.X.(*ast.Ident)
+				if ok && pkg.Name == "http" && forbiddenTopLevel[node.Sel.Name] {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d references http.%s directly; route through internal/httpsecurity", path, pos.Line, node.Sel.Name)
+				}
+			}
+			return true
+		})
+	})
+	if files < 50 {
+		t.Fatalf("expected to inspect >=50 owned backend Go files, got %d", files)
+	}
+}
+
+// TestAllHTTPBodyReadsBounded strengthens request/response body bounding across
+// server/, selfupdate/, notify/, and enrich/:
+//  1. Every json.NewDecoder(r.Body) or io.ReadAll(r.Body) inside server/ must be
+//     dominated by http.MaxBytesReader in the same sequential block/enclosing
+//     branch (or wrapped directly in http.MaxBytesReader), checking nested
+//     closures and per-branch control flow so one bounded branch cannot mask an
+//     unbounded sibling branch.
+//  2. Every json.NewDecoder(resp.Body) or io.ReadAll(resp.Body) across server/,
+//     selfupdate/, notify/, and enrich/ must wrap resp.Body in io.LimitReader.
+func TestAllHTTPBodyReadsBounded(t *testing.T) {
+	t.Parallel()
+	isReqBody := func(expr ast.Expr) bool {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Body" {
+			return false
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "r" {
+			return true
+		}
+		if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "r" {
+			return true
+		}
+		return false
+	}
+	isRespBody := func(expr ast.Expr) bool {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Body" {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == "resp"
+	}
+	isMaxBytesCall := func(expr ast.Expr) bool {
+		call, ok := expr.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "MaxBytesReader" {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == "http"
+	}
+	stmtBoundsReqBody := func(stmt ast.Stmt) bool {
+		// Detect `r.Body = http.MaxBytesReader(...)` or `newAuthBody(w, r)`.
+		assign, ok := stmt.(*ast.AssignStmt)
+		if !ok {
+			return false
+		}
+		for _, rhs := range assign.Rhs {
+			if isMaxBytesCall(rhs) {
+				return true
+			}
+			if call, ok := rhs.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "newAuthBody" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var checkBlock func(fset *token.FileSet, path string, stmts []ast.Stmt, bounded bool)
+	var checkExpr func(fset *token.FileSet, path string, expr ast.Expr, bounded bool)
+	checkExpr = func(fset *token.FileSet, path string, expr ast.Expr, bounded bool) {
+		if expr == nil {
+			return
+		}
+		ast.Inspect(expr, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.FuncLit:
+				// Nested closure inherits domination from enclosing point where it is defined.
+				if node.Body != nil {
+					checkBlock(fset, path, node.Body.List, bounded)
+				}
+				return false
+			case *ast.CallExpr:
+				sel, ok := node.Fun.(*ast.SelectorExpr)
+				if !ok || len(node.Args) != 1 {
+					return true
+				}
+				pkg, ok := sel.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				isDecoder := pkg.Name == "json" && sel.Sel.Name == "NewDecoder"
+				isReadAll := pkg.Name == "io" && sel.Sel.Name == "ReadAll"
+				if !isDecoder && !isReadAll {
+					return true
+				}
+				arg := node.Args[0]
+				if isReqBody(arg) && !bounded {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d calls %s.%s(r.Body) without a dominating http.MaxBytesReader on this control-flow path", path, pos.Line, pkg.Name, sel.Sel.Name)
+				}
+				if isRespBody(arg) {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d calls %s.%s(resp.Body) without io.LimitReader", path, pos.Line, pkg.Name, sel.Sel.Name)
+				}
+			}
+			return true
+		})
+	}
+	checkStmt := func(fset *token.FileSet, path string, s ast.Stmt, bounded bool) bool {
+		switch st := s.(type) {
+		case *ast.AssignStmt:
+			for _, rhs := range st.Rhs {
+				checkExpr(fset, path, rhs, bounded)
+			}
+			if stmtBoundsReqBody(st) {
+				return true
+			}
+		case *ast.ExprStmt:
+			checkExpr(fset, path, st.X, bounded)
+		case *ast.ReturnStmt:
+			for _, res := range st.Results {
+				checkExpr(fset, path, res, bounded)
+			}
+		case *ast.GoStmt:
+			checkExpr(fset, path, st.Call, bounded)
+		case *ast.DeferStmt:
+			checkExpr(fset, path, st.Call, bounded)
+		case *ast.IfStmt:
+			if st.Init != nil {
+				if stmtBoundsReqBody(st.Init) {
+					bounded = true
+				} else {
+					checkExpr(fset, path, nil, bounded)
+				}
+			}
+			if initAssign, ok := st.Init.(*ast.AssignStmt); ok {
+				for _, rhs := range initAssign.Rhs {
+					checkExpr(fset, path, rhs, bounded)
+				}
+			}
+			checkExpr(fset, path, st.Cond, bounded)
+			if st.Body != nil {
+				checkBlock(fset, path, st.Body.List, bounded)
+			}
+			if st.Else != nil {
+				switch el := st.Else.(type) {
+				case *ast.BlockStmt:
+					checkBlock(fset, path, el.List, bounded)
+				case *ast.IfStmt:
+					checkBlock(fset, path, []ast.Stmt{el}, bounded)
+				}
+			}
+		case *ast.BlockStmt:
+			checkBlock(fset, path, st.List, bounded)
+		case *ast.SwitchStmt:
+			checkExpr(fset, path, st.Tag, bounded)
+			if st.Body != nil {
+				for _, cc := range st.Body.List {
+					if clause, ok := cc.(*ast.CaseClause); ok {
+						checkBlock(fset, path, clause.Body, bounded)
+					}
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			if st.Body != nil {
+				for _, cc := range st.Body.List {
+					if clause, ok := cc.(*ast.CaseClause); ok {
+						checkBlock(fset, path, clause.Body, bounded)
+					}
+				}
+			}
+		case *ast.SelectStmt:
+			if st.Body != nil {
+				for _, cc := range st.Body.List {
+					if clause, ok := cc.(*ast.CommClause); ok {
+						checkBlock(fset, path, clause.Body, bounded)
+					}
+				}
+			}
+		case *ast.ForStmt:
+			checkExpr(fset, path, st.Cond, bounded)
+			if st.Body != nil {
+				checkBlock(fset, path, st.Body.List, bounded)
+			}
+		case *ast.RangeStmt:
+			checkExpr(fset, path, st.X, bounded)
+			if st.Body != nil {
+				checkBlock(fset, path, st.Body.List, bounded)
+			}
+		}
+		return bounded
+	}
+	checkBlock = func(fset *token.FileSet, path string, stmts []ast.Stmt, bounded bool) {
+		cur := bounded
+		for _, s := range stmts {
+			cur = checkStmt(fset, path, s, cur)
+		}
+	}
+
+	dirs := []string{
+		".",
+		filepath.Join("..", "selfupdate"),
+		filepath.Join("..", "notify"),
+		filepath.Join("..", "enrich"),
+		filepath.Join("..", "mcphttp"),
+	}
+	files := walkProdGoFiles(t, dirs, func(fset *token.FileSet, path string, file *ast.File) {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			// authBody.decode relies on newAuthBody having wrapped r.Body upfront.
+			preBounded := filepath.Base(path) == "auth_body.go" && fn.Recv != nil && fn.Name.Name == "decode"
+			checkBlock(fset, path, fn.Body.List, preBounded)
+		}
+	})
+	if files < 15 {
+		t.Fatalf("expected to inspect >=15 HTTP handler/client files, got %d", files)
+	}
+}
+
+// TestNoInFunctionRegexpMustCompile is a Level-2 package-wide AST guard banning
+// regexp.MustCompile inside FuncDecl or FuncLit bodies across all owned backend
+// production packages. Compile constant regexes at package level instead.
+func TestNoInFunctionRegexpMustCompile(t *testing.T) {
+	t.Parallel()
+	files := walkProdGoFiles(t, ownedBackendDirs(), func(fset *token.FileSet, path string, file *ast.File) {
+		ast.Inspect(file, func(n ast.Node) bool {
+			var body *ast.BlockStmt
+			switch fn := n.(type) {
+			case *ast.FuncDecl:
+				body = fn.Body
+			case *ast.FuncLit:
+				body = fn.Body
+			default:
+				return true
+			}
+			if body == nil {
+				return true
+			}
+			ast.Inspect(body, func(inner ast.Node) bool {
+				call, ok := inner.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "MustCompile" {
+					return true
+				}
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "regexp" {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d calls regexp.MustCompile inside a function; hoist to a package-level var", path, pos.Line)
+				}
+				return true
+			})
+			return false
+		})
+	})
+	if files < 50 {
+		t.Fatalf("expected to inspect >=50 owned backend Go files, got %d", files)
+	}
+}
+
+// TestNoBareServerCtxReads is a Level-2 package-wide AST guard in server/
+// banning direct s.ctx reads outside lifecycleCtx(), New(), and Close() so
+// nil-ctx Server literals in tests or partially initialized instances never panic.
+func TestNoBareServerCtxReads(t *testing.T) {
+	t.Parallel()
+	allowedFuncs := map[string]bool{
+		"New":          true,
+		"Close":        true,
+		"lifecycleCtx": true,
+	}
+	foundHelper := false
+	files := walkProdGoFiles(t, []string{"."}, func(fset *token.FileSet, path string, file *ast.File) {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if fn.Name.Name == "lifecycleCtx" {
+				foundHelper = true
+			}
+			if allowedFuncs[fn.Name.Name] {
+				continue
+			}
+			// Determine the *Server receiver variable name (if this is a Server method).
+			recvName := "s"
+			if fn.Recv != nil && len(fn.Recv.List) > 0 && len(fn.Recv.List[0].Names) > 0 {
+				if star, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
+					if id, ok := star.X.(*ast.Ident); ok && id.Name == "Server" {
+						recvName = fn.Recv.List[0].Names[0].Name
+					} else {
+						continue
+					}
+				} else {
+					continue
+				}
+			} else {
+				continue
+			}
+			// Track LHS targets of `s.ctx = ...` inside initSideQuestions so only
+			// the write target is allowed while reads must go through lifecycleCtx().
+			allowedWriteLHS := map[*ast.SelectorExpr]bool{}
+			if fn.Name.Name == "initSideQuestions" {
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if as, ok := n.(*ast.AssignStmt); ok {
+						for _, lhs := range as.Lhs {
+							if sel, ok := lhs.(*ast.SelectorExpr); ok {
+								if id, ok := sel.X.(*ast.Ident); ok && id.Name == recvName && sel.Sel.Name == "ctx" {
+									allowedWriteLHS[sel] = true
+								}
+							}
+						}
+					}
+					return true
+				})
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "ctx" {
+					return true
+				}
+				id, ok := sel.X.(*ast.Ident)
+				if !ok || id.Name != recvName {
+					return true
+				}
+				if allowedWriteLHS[sel] {
+					return true
+				}
+				pos := fset.Position(sel.Pos())
+				t.Errorf("%s:%d (%s) reads bare %s.ctx; use %s.lifecycleCtx()", path, pos.Line, fn.Name.Name, recvName, recvName)
+				return true
+			})
+		}
+	})
+	if !foundHelper {
+		t.Fatal("lifecycleCtx helper not found on *Server")
+	}
+	if files < 10 {
+		t.Fatalf("expected to inspect >=10 server production files, got %d", files)
+	}
+}
+
+// TestAllResolveTaskCallersUseCanonicalID generalizes TestChatUploadUsesResolvedTaskID
+// across all production files in server/: any function that resolves a task alias
+// via ResolveTask(rawIdent) must pass the resolved task's canonical .ID (never the
+// raw alias variable) to task-keyed engine/manager lifecycle operations.
+func TestAllResolveTaskCallersUseCanonicalID(t *testing.T) {
+	t.Parallel()
+	taskKeyedOps := map[string]bool{
+		"beginTaskOperation": true,
+		"decInflight":        true,
+		"IsDeleting":         true,
+		"IsPaused":           true,
+		"Pause":              true,
+		"Resume":             true,
+		"Stop":               true,
+		"SetActive":          true,
+		"beginTaskDelete":    true,
+		"abortTaskDelete":    true,
+		"cancelTaskChat":     true,
+		"waitTaskQuiescent":  true,
+	}
+	resolvedCallers := 0
+	walkProdGoFiles(t, []string{"."}, func(fset *token.FileSet, path string, file *ast.File) {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			// Collect raw identifier arguments passed to ResolveTask(arg).
+			rawAliases := map[string]bool{}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) != 1 {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "ResolveTask" {
+					return true
+				}
+				resolvedCallers++
+				if id, ok := call.Args[0].(*ast.Ident); ok {
+					rawAliases[id.Name] = true
+				}
+				return true
+			})
+			if len(rawAliases) == 0 {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || !taskKeyedOps[sel.Sel.Name] {
+					return true
+				}
+				for _, arg := range call.Args {
+					if id, ok := arg.(*ast.Ident); ok && rawAliases[id.Name] {
+						pos := fset.Position(call.Pos())
+						t.Errorf("%s:%d (%s) passes raw alias %q to %s after ResolveTask; pass <resolved>.ID instead", path, pos.Line, fn.Name.Name, id.Name, sel.Sel.Name)
+					}
+				}
+				return true
+			})
+		}
+	})
+	if resolvedCallers < 10 {
+		t.Fatalf("expected to inspect >=10 ResolveTask call sites in server/, got %d", resolvedCallers)
+	}
+}

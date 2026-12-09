@@ -1,13 +1,16 @@
 package db
 
-import "database/sql"
+import (
+	"context"
+	"database/sql"
+)
 
 // Settings is a tiny key-value store for global app config the UI toggles at
 // runtime (e.g. traffic_capture). Missing keys fall back to caller defaults.
 
-// GetSetting returns the stored value and ok=false when the key is unset.
-func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
-	err = d.QueryRow(`SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
+// GetSettingContext returns the stored value and ok=false when the key is unset.
+func (d *DB) GetSettingContext(ctx context.Context, key string) (value string, ok bool, err error) {
+	err = d.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}
@@ -17,12 +20,22 @@ func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
 	return value, true, nil
 }
 
-// SetSetting upserts a setting value.
-func (d *DB) SetSetting(key, value string) error {
-	_, err := d.Exec(`
+// GetSetting returns the stored value and ok=false when the key is unset.
+func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
+	return d.GetSettingContext(context.Background(), key)
+}
+
+// SetSettingContext upserts a setting value within ctx.
+func (d *DB) SetSettingContext(ctx context.Context, key, value string) error {
+	_, err := d.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value)
 	return err
+}
+
+// SetSetting upserts a setting value.
+func (d *DB) SetSetting(key, value string) error {
+	return d.SetSettingContext(context.Background(), key, value)
 }
 
 // InsertSettingIfAbsent 只在 key 尚未存在时写入，已存在则原样保留并返回 inserted=false。

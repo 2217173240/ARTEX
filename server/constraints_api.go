@@ -62,7 +62,7 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 		Kind string `json:"kind"`
 	}
 	if err := decode(w, r, &body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+		writeJSONDecodeErrMsg(w, err, "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -106,7 +106,7 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 		Kind string `json:"kind"`
 	}
 	if err := decode(w, r, &body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+		writeJSONDecodeErrMsg(w, err, "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)

@@ -260,7 +260,7 @@ func lockCaseTask(tx *sql.Tx, taskID int64) error {
 	if taskID <= 0 {
 		return errors.New("归并需要仍存在的同一任务")
 	}
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, int64(5100000000000000)+taskID); err != nil {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, findingCaseTaskLockKey(taskID)); err != nil {
 		return err
 	}
 	return LockTaskEvidenceTx(tx, taskID)
@@ -411,7 +411,7 @@ func (d *DB) RemoveFindingCaseMember(ctx context.Context, cid, fid int64, reason
 		if err := tx.QueryRow(`SELECT origin_task_id FROM finding_cases WHERE id=$1`, cid).Scan(&origin); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, int64(5100000000000000)+origin); err != nil {
+		if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, findingCaseTaskLockKey(origin)); err != nil {
 			return err
 		}
 		// Deleting a task retains its findings and folder history.

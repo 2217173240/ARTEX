@@ -293,3 +293,47 @@ func (d *DB) RecoverFindingRetests() error {
 	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='服务重启，复测已中断，请重新发起', finished_at=now() WHERE status IN ('pending','running')`)
 	return err
 }
+
+// SeedFindingRetesterAgent atomically seeds the editable retester agent and its
+// initial prompt under findingRetesterSeedLockKey. Once seeded, subsequent
+// user edits or deletions survive restarts.
+func (d *DB) SeedFindingRetesterAgent(ctx context.Context, defaultPrompt string) error {
+	const flag = "finding_retester_seed_v1"
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, findingRetesterSeedLockKey); err != nil {
+		return err
+	}
+	var done string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, flag).Scan(&done)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if done == "true" {
+		return nil
+	}
+	var id int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO agents(key,name,description,role,builtin,enabled)
+	VALUES ($1,'漏洞复测','从漏洞详情手动启动，读取原证据并保存独立复测结论。','assistant',false,true)
+	ON CONFLICT (key) DO NOTHING RETURNING id`, FindingRetestAgentKey).Scan(&id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if id > 0 {
+		var pid int64
+		if err = tx.QueryRowContext(ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+		VALUES ($1,1,$2,'内置默认','system') RETURNING id`, id, defaultPrompt).Scan(&pid); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

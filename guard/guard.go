@@ -10,6 +10,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"regexp"
 	"sync"
@@ -141,16 +142,23 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		d.consider(dec, judgeTool, judgeInput, true)
 	}
 	dec := d.dec
-	switch dec.Action {
-	case "deny":
+	action, ok := dec.ParsedAction()
+	if !ok {
+		// Fail closed: never allow an unrecognized intercept action to slip through.
+		log.Printf("[guard] unknown intercept action %q for tool %q; blocking fail-closed", dec.Action, d.tool)
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
+		return g.block(ev.ToolName, systemBlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", dec.Action)), "")
+	}
+	switch action {
+	case intercept.ActionDeny:
 		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
 		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
-	case "allow":
+	case intercept.ActionAllow:
 		// Record explicit rule and model approvals so review details remain auditable.
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "allowed")
 		return hook.Result{}
-	case "ask":
+	case intercept.ActionAsk:
 		// If the worker context is already cancelled (task stopped / killed), block
 		// immediately without creating a pending record — avoids orphaned DB entries
 		// and makes execOne complete fast, reducing the race against drainSynthetic.
@@ -162,20 +170,29 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
 		}
 		return hook.Result{}
+	default:
+		log.Printf("[guard] unknown intercept action %q for tool %q; blocking fail-closed", action, d.tool)
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
+		return g.block(ev.ToolName, systemBlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", action)), "")
 	}
-	return hook.Result{}
 }
 
-func actionRank(action string) int {
-	switch action {
-	case "deny":
-		return 3
-	case "ask":
-		return 2
-	case "allow":
-		return 1
+func actionRank(raw string) int {
+	action, ok := intercept.ParseAction(raw)
+	if !ok {
+		// Unknown actions fail closed and take precedence over allow/ask/deny.
+		return 4
 	}
-	return 0
+	switch action {
+	case intercept.ActionDeny:
+		return 3
+	case intercept.ActionAsk:
+		return 2
+	case intercept.ActionAllow:
+		return 1
+	default:
+		return 4
+	}
 }
 
 type ruleDecision struct {

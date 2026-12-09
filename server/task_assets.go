@@ -27,19 +27,12 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskAssetRequestBytes)
 	var request struct {
 		AssetIDs      []int64            `json:"asset_ids"`
 		SourceSummary string             `json:"source_summary"`
 		Scope         companyScopeInputs `json:"scope"`
 	}
-	if err := decode(w, r, &request); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+	if !decodeJSONWithLimit(w, r, maxTaskAssetRequestBytes, &request) {
 		return
 	}
 	request.SourceSummary = strings.TrimSpace(request.SourceSummary)

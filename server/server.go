@@ -23,6 +23,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -282,6 +283,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 
 // Shutdown waits, bounded by ctx, for background server workers (task archive
 // worker and active/flushing side-question runs) to settle before stores close.
+//
+// lifecycleCtx returns the server's lifecycle context, falling back to
+// context.Background() when s or s.ctx is nil (e.g. unit-test Server struct
+// literals). All server methods outside New/initSideQuestions/lifecycleCtx
+// must read the server context through this helper instead of bare s.ctx.
+func (s *Server) lifecycleCtx() context.Context {
+	if s == nil || s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
+}
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -316,7 +328,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
-		if sideDone != nil && s.ctx != nil && s.ctx.Err() != nil {
+		if sideDone != nil && s.lifecycleCtx().Err() != nil {
 			select {
 			case <-sideDone:
 			case <-ctx.Done():
@@ -345,7 +357,7 @@ func (s *Server) restoreTaskRuntimes() {
 		if _, started := s.engine.started.Load(t.ID); !started {
 			needsRecovery := s.engine.hasIntentSettlements(t)
 			if !needsRecovery {
-				resetCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+				resetCtx, cancel := context.WithTimeout(s.lifecycleCtx(), 5*time.Second)
 				n, err := t.Store.ResetRunningIntentsContext(resetCtx)
 				cancel()
 				if n > 0 {
@@ -363,7 +375,7 @@ func (s *Server) restoreTaskRuntimes() {
 		// 任务级超时:为每个未终态、带 timeout 的任务起 deadline 协调器,独立于 planner/worker
 		// loop——非活跃任务重启后也能在到点后被收尾(deadline 已过则立即走收尾时序)。
 		if _, recovering := s.engine.recovering.Load(t.ID); !recovering && !isTerminalStatus(lifecycle.Status) {
-			s.engine.startDeadlineCoordinator(s.ctx, t)
+			s.engine.startDeadlineCoordinator(s.lifecycleCtx(), t)
 		}
 	}
 	// Restore every task that had already been admitted before shutdown. Starting
@@ -374,7 +386,7 @@ func (s *Server) restoreTaskRuntimes() {
 		lifecycle := t.lifecycleSnapshot()
 		_, recovering := s.engine.recovering.Load(t.ID)
 		if (!lifecycle.Queued && !isTerminalStatus(lifecycle.Status)) || recovering {
-			s.engine.Run(s.ctx, t)
+			s.engine.Run(s.lifecycleCtx(), t)
 		}
 	}
 }
@@ -1303,7 +1315,7 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		ID string `json:"id"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	if !s.m.SetActive(req.ID) {
@@ -1313,7 +1325,7 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	// resume the engine for the opened task (idempotent — no-op if already running).
 	// 排队中的任务:仅设为活跃可查看,不启动引擎(维持并发上限,由 reconcile 补位)。
 	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+		s.engine.Run(s.lifecycleCtx(), t)
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -1329,7 +1341,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	if req.Action != "pause" && req.Action != "resume" {
@@ -1370,7 +1382,7 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 		Mode   string `json:"mode"`   // cancel 专用:soft(默认,假删除)| hard(真删除,级联移除独占子孙)
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+		writeJSONDecodeErrMsg(w, err, "bad json: "+err.Error())
 		return
 	}
 	if req.Action != "pause" && req.Action != "resume" && req.Action != "cancel" {
@@ -1526,7 +1538,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		ReasoningEffort string  `json:"reasoning_effort"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
@@ -1608,7 +1620,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		MaxTokensField *string `json:"max_tokens_field"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
@@ -1714,7 +1726,7 @@ type createTaskReq struct {
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+		writeJSONDecodeErrMsg(w, err, "bad json: "+err.Error())
 		return
 	}
 	if strings.TrimSpace(req.Description) == "" {
@@ -1814,7 +1826,7 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		ActiveLLMProfileID *int64  `json:"active_llm_profile_id"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+		writeJSONDecodeErrMsg(w, err, "bad json: "+err.Error())
 		return
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
@@ -2017,11 +2029,11 @@ func (s *Server) seed(t *Task, text string) {
 }
 
 // isNeverTargetIP reports whether an address can never be a legitimate engagement
-// target: loopback, link-local (incl. the cloud metadata address 169.254.169.254),
-// multicast, unspecified. Private ranges are intentionally NOT included.
+// target by delegating to the authoritative httpsecurity boundary (cloud metadata
+// across AWS/GCP/Azure/Alibaba/IPv6, link-local, multicast, unspecified, NAT64,
+// and loopback). RFC1918 private ranges are intentionally allowed.
 func isNeverTargetIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified()
+	return httpsecurity.IsNeverTargetIP(ip)
 }
 
 // seedFirstIntent writes ONE open intent (summary = 描述+目标) into the task's
@@ -2184,7 +2196,7 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	if err := decode(w, r, &body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+		writeJSONDecodeErrMsg(w, err, "invalid JSON")
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -2622,7 +2634,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		VulnClass *string `json:"vulnclass"`
 	}
 	if err := decode(w, r, &input); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+		writeJSONDecodeErrMsg(w, err, "bad json: "+err.Error())
 		return
 	}
 	body = db.FindingManualPatch{Status: input.Status, Severity: input.Severity, Name: input.Name, VulnClass: input.VulnClass}
@@ -3259,13 +3271,11 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	var serverDone <-chan struct{}
-	if s.ctx != nil {
-		serverDone = s.ctx.Done()
-	}
+	lifecycle := s.lifecycleCtx()
+	serverDone := lifecycle.Done()
 	lines, cursor := logSink.recent(since, 1000)
 	for _, l := range lines {
-		if s.ctx != nil && s.ctx.Err() != nil {
+		if lifecycle.Err() != nil {
 			return
 		}
 		if !authorized(false) {
@@ -3289,7 +3299,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if s.ctx != nil && s.ctx.Err() != nil {
+			if lifecycle.Err() != nil {
 				return
 			}
 			if l.Seq <= since {
@@ -3369,13 +3379,11 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// so the client reconnects and retries from its last id (broadcast is lossy — the
 	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
 	// the id<=since skip below drops any that this replay already covered.
-	var serverDone <-chan struct{}
-	if s.ctx != nil {
-		serverDone = s.ctx.Done()
-	}
+	lifecycle := s.lifecycleCtx()
+	serverDone := lifecycle.Done()
 	const replayBatch = 500
 	for {
-		if s.ctx != nil && s.ctx.Err() != nil {
+		if lifecycle.Err() != nil {
 			return
 		}
 		if !authorized(false) {
@@ -3387,7 +3395,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, a := range items {
-			if s.ctx != nil && s.ctx.Err() != nil {
+			if lifecycle.Err() != nil {
 				return
 			}
 			if !authorized(false) {
@@ -3415,7 +3423,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if s.ctx != nil && s.ctx.Err() != nil {
+			if lifecycle.Err() != nil {
 				return
 			}
 			if a.ID <= since {
@@ -3557,7 +3565,7 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 		Hosts []string `json:"hosts"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, "invalid body")
+		writeJSONDecodeErrMsg(w, err, "invalid body")
 		return
 	}
 	hosts := make([]string, 0, len(req.Hosts))
@@ -3764,7 +3772,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	if req.ConstraintsInjectPlanner != nil {
@@ -3951,7 +3959,7 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	// Empty body is fine — fall back entirely to the saved config below.
 	if err := decode(w, r, &req); err != nil && err != io.EOF {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
@@ -4062,7 +4070,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		Seg         *int             `json:"seg,omitempty"`         // 目标主会话分段;缺省=最新段
 	}
 	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
 	agentMessage, ok := s.prepareChatMentionMessage(w, req.Message)
@@ -4083,7 +4091,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "主 Agent 正在处理上一条消息，请稍候")
 		return
 	}
-	ctx, cancel := context.WithCancelCause(s.ctx)
+	ctx, cancel := context.WithCancelCause(s.lifecycleCtx())
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel

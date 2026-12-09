@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,21 +12,11 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-type findingReviewDecision struct {
-	FindingID         int64  `json:"finding_id"`
-	Verdict           string `json:"verdict"`
-	Reason            string `json:"reason"`
-	RootCauseEvidence string `json:"root_cause_evidence"`
-}
-type findingReviewConclusion struct {
-	Summary   string                  `json:"summary"`
-	Decisions []findingReviewDecision `json:"decisions"`
-}
+type findingReviewDecision = db.FindingReviewDecision
+type findingReviewConclusion = db.FindingReviewConclusion
 
 func (s *Server) isHistoricalFindingReview(conv int64) (bool, error) {
-	var exists bool
-	err := s.m.pg.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_case_review_runs WHERE conversation_id=$1)`, conv).Scan(&exists)
-	return exists, err
+	return s.m.pg.IsHistoricalFindingReview(context.Background(), conv)
 }
 
 func (s *Server) toolCompleteFindingCaseReview() actool.CoreTool {
@@ -50,105 +39,12 @@ func (s *Server) toolCompleteFindingCaseReview() actool.CoreTool {
 }
 
 func (s *Server) saveFindingReviewConclusion(ctx context.Context, conv int64, a findingReviewConclusion) error {
-	if conv <= 0 {
-		return errors.New("仅用于有上下文的历史整理会话")
-	}
-	return s.m.pg.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		var taskID int64
-		if err := tx.QueryRow(`SELECT task_id FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&taskID); err != nil {
-			return err
-		}
-		if err := db.LockTaskEvidenceTx(tx, taskID); err != nil {
-			return err
-		}
-		var idsRaw, readsRaw json.RawMessage
-		var state string
-		if err := tx.QueryRow(`SELECT finding_ids,reviewed_ids,state FROM finding_case_review_runs WHERE conversation_id=$1 FOR UPDATE`, conv).Scan(&idsRaw, &readsRaw, &state); err != nil {
-			return err
-		}
-		if state != "running" {
-			return errors.New("整理会话未运行，不能提交验收")
-		}
-		var ids, reads []int64
-		if err := json.Unmarshal(idsRaw, &ids); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(readsRaw, &reads); err != nil {
-			return err
-		}
-		read := map[int64]bool{}
-		for _, id := range reads {
-			read[id] = true
-		}
-		decisions := map[int64]findingReviewDecision{}
-		for _, d := range a.Decisions {
-			if _, ok := decisions[d.FindingID]; ok {
-				return errors.New("重复的判断编号")
-			}
-			decisions[d.FindingID] = d
-		}
-		if strings.TrimSpace(a.Summary) == "" || len(ids) != len(decisions) {
-			return errors.New("须提供总结和覆盖全部所选记录的逐条判断")
-		}
-		for _, id := range ids {
-			d, ok := decisions[id]
-			if !ok || !read[id] {
-				return fmt.Errorf("请先 get_finding_record 读取并判断所选记录 #%d", id)
-			}
-			if strings.TrimSpace(d.Reason) == "" || strings.TrimSpace(d.RootCauseEvidence) == "" {
-				return fmt.Errorf("记录 #%d 缺少判断理由或根因证据", id)
-			}
-			var cid sql.NullInt64
-			if err := tx.QueryRow(`SELECT m.case_id FROM findings f LEFT JOIN finding_case_members m ON m.finding_id=f.id WHERE f.id=$1`, id).Scan(&cid); err != nil {
-				return err
-			}
-			switch d.Verdict {
-			case "merged":
-				if !cid.Valid {
-					return fmt.Errorf("记录 #%d 尚未归并", id)
-				}
-			case "suggested":
-				var pending bool
-				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_case_suggestions WHERE state='pending' AND (left_id=$1 OR right_id=$1) AND $2::jsonb @> jsonb_build_array(left_id) AND $2::jsonb @> jsonb_build_array(right_id))`, id, string(idsRaw)).Scan(&pending); err != nil {
-					return err
-				}
-				if !pending {
-					return fmt.Errorf("记录 #%d 须先保存待确认建议", id)
-				}
-			case "independent":
-				if cid.Valid {
-					return fmt.Errorf("记录 #%d 已在文件夹中，不能声明为独立", id)
-				}
-			default:
-				return errors.New("无效判断类型")
-			}
-			if cid.Valid {
-				var report string
-				var version, rv int64
-				var active bool
-				if err := tx.QueryRow(`SELECT report,version,report_version,active FROM finding_cases WHERE id=$1 FOR SHARE`, cid.Int64).Scan(&report, &version, &rv, &active); err != nil {
-					return err
-				}
-				if !active || rv != version {
-					return fmt.Errorf("文件夹 #%d 的统一报告待更新，请重新读取后更新", cid.Int64)
-				}
-				if err := validateUnifiedFindingReport(report); err != nil {
-					return err
-				}
-			}
-		}
-		raw, err := json.Marshal(a)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(`UPDATE finding_case_review_runs SET conclusion=$2 WHERE conversation_id=$1`, conv, string(raw))
-		return err
-	})
+	return s.m.pg.SaveFindingCaseReviewConclusion(ctx, conv, a, validateUnifiedFindingReport)
 }
 
 func (s *Server) validateFindingReviewCompletion(conv int64) error {
-	var raw json.RawMessage
-	if err := s.m.pg.QueryRow(`SELECT conclusion FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw); err != nil {
+	raw, err := s.m.pg.FindingCaseReviewConclusion(context.Background(), conv)
+	if err != nil {
 		return err
 	}
 	var a findingReviewConclusion
@@ -244,15 +140,9 @@ func (s *Server) historicalFindingReviewSelection(ctx context.Context) ([]int64,
 	if conv == 0 {
 		return nil, nil
 	}
-	var raw json.RawMessage
-	err := s.m.pg.QueryRow(`SELECT finding_ids FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	ids, found, err := s.m.pg.FindingCaseReviewSelection(ctx, conv)
+	if err != nil || !found {
 		return nil, err
 	}
-	ids := []int64{}
-	err = json.Unmarshal(raw, &ids)
-	return ids, err
+	return ids, nil
 }

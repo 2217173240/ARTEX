@@ -21,9 +21,9 @@ import (
 // sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致。
 func sortFindingsForExport(fs []*db.DBFinding) {
 	sort.SliceStable(fs, func(i, j int) bool {
-		ri, rj := severityRank(fs[i].Severity), severityRank(fs[j].Severity)
+		ri, rj := db.SeverityRank(fs[i].Severity), db.SeverityRank(fs[j].Severity)
 		if ri != rj {
-			return ri < rj // sevRank 越小越严重
+			return ri > rj // db.SeverityRank 越大越严重
 		}
 		return fs[i].CreatedAt.After(fs[j].CreatedAt)
 	})

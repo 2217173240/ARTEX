@@ -20,9 +20,7 @@ var (
 	ErrEvidenceNotFound = errors.New("流量证据不存在")
 )
 
-// This lock covers the evidence filesystem as well as its SQL references. All
-// processes sharing the database use it, including readers, exports and GC.
-const findingEvidenceLockKey int64 = 7337741004
+// findingEvidenceLockKey is registered in db/locks.go.
 
 func (d *DB) WithEvidenceTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := d.BeginTx(ctx, nil)
