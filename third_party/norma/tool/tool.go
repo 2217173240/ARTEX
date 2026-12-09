@@ -43,6 +43,8 @@ type ToolContext struct {
 	// unchanged. Used e.g. to route child-command HTTP through a proxy + trust a
 	// CA, without affecting the agent's own process.
 	Env []string
+	// DeferredPermission applies the current session policy to a nested tool call.
+	DeferredPermission func(context.Context, CoreTool, json.RawMessage) permission.Decision
 }
 
 func (tc *ToolContext) progress(msg string) {

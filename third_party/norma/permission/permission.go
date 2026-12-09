@@ -85,7 +85,7 @@ type Request struct {
 // over every mode, including bypass.
 func Evaluate(ctx context.Context, req Request) Decision {
 	// Stage 1 — deny rules (absolute priority).
-	if matchRule(req.Ctx.Disallowed, req.ToolName) {
+	if MatchesRule(req.Ctx.Disallowed, req.ToolName) {
 		return Denied("denied: tool '" + req.ToolName + "' is disallowed by policy")
 	}
 	// A tool that hard-denies (e.g. failed self-validation) is also absolute.
@@ -105,7 +105,7 @@ func Evaluate(ctx context.Context, req Request) Decision {
 	}
 
 	// Stage 3 — allow rules and mode-based auto-allows.
-	if matchRule(req.Ctx.Allowed, req.ToolName) {
+	if MatchesRule(req.Ctx.Allowed, req.ToolName) {
 		return Allowed()
 	}
 	if req.Ctx.Mode == ModeAcceptEdits && editTools[req.ToolName] {
@@ -135,9 +135,9 @@ func Evaluate(ctx context.Context, req Request) Decision {
 	return Denied("denied: no approval handler configured for '" + req.ToolName + "'")
 }
 
-// matchRule reports whether toolName matches any rule. A rule is either a bare
+// MatchesRule reports whether toolName matches any rule. A rule is either a bare
 // tool name, "*" (any), or "Name(...)" whose Name part matches.
-func matchRule(rules []string, toolName string) bool {
+func MatchesRule(rules []string, toolName string) bool {
 	for _, r := range rules {
 		r = strings.TrimSpace(r)
 		if r == "*" || r == toolName {

@@ -2,8 +2,12 @@ package agent
 
 import (
 	"bytes"
+	"net"
+	"strings"
 	"text/template"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 )
 
 // PromptOverride, if set, returns the stored system-prompt template for an agent
@@ -19,6 +23,24 @@ type PlannerVars struct{ Goal, Scope, AssetSummary, DataDir, Now string }
 type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string }
 type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now string }
 type GoalsVars struct{ EngagementDescription, DataDir, Now string }
+
+func workerTemplateVars(proxyAddr, dataDir string) WorkerVars {
+	vars := WorkerVars{DataDir: dataDir, Now: nowStr()}
+	_, _, err := net.SplitHostPort(proxyAddr)
+	bareAddress := err == nil && !strings.Contains(proxyAddr, "://")
+	if bareAddress {
+		proxyAddr = "http://" + proxyAddr
+	}
+	proxy, err := httpsecurity.ValidateProxyURL(proxyAddr)
+	if err != nil {
+		return vars
+	}
+	vars.ProxyAddr = proxy.String()
+	if bareAddress {
+		vars.ProxyAddr = proxy.URL().Host
+	}
+	return vars
+}
 
 // nowStr is the server-local wall-clock string exposed as the universal {{.Now}}
 // prompt variable. renderSystem runs on every agent turn/round, so this is fresh

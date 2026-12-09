@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"slices"
 	"strings"
 	"time"
 
@@ -325,11 +326,11 @@ func NewSession(opts Options) *Session {
 		s.sessionID = transcript.NewSessionID()
 	}
 	// Background task execution: a per-session manager plus the tools that read and
-	// control it. Only Bash starts background tasks, so without Bash in the final
-	// toolset the manager and its tools are never added. Also disabled by the
-	// global AGENT_CORE_DISABLE_BACKGROUND_TASKS env var or by setting
-	// Options.DisableBackgroundTasks for this session only.
-	if hasTool(tools, bashToolName) && !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
+	// control it. Monitor starts a shell, so automatic background tools require
+	// a directly available Bash grant.
+	directBash := hasTool(tools, bashToolName) && !slices.Contains(opts.DeferredTools, bashToolName) &&
+		!permission.MatchesRule(opts.DisallowedTools, bashToolName)
+	if directBash && !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
 		if mgr, err := tool.NewManager(s.sessionID); err == nil {
 			s.tasks = mgr
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())

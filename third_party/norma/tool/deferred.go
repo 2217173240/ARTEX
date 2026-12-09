@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -266,6 +267,17 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			}
 			if err := ValidateInput(t.InputSchema(), params); err != nil {
 				return Errorf("Error: invalid params for " + args.ToolName + ": " + err.Error()), nil
+			}
+			if tc == nil || tc.DeferredPermission == nil {
+				return Errorf("Tool call was not permitted: missing session permission policy"), nil
+			}
+			decision := tc.DeferredPermission(ctx, t, params)
+			if decision.Behavior != permission.Allow {
+				return Errorf("Tool call was not permitted: " + decision.Message), nil
+			}
+			// The wrapper's pre-tool hook authorized the original parameters.
+			if len(decision.UpdatedInput) > 0 && !bytes.Equal(decision.UpdatedInput, params) {
+				return Errorf("Tool call was not permitted: parameters changed after the pre-tool hook"), nil
 			}
 			return t.Call(ctx, params, tc)
 		},

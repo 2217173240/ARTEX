@@ -109,6 +109,25 @@ func TestNewSessionBackgroundTasksRequireBashAndEnablement(t *testing.T) {
 	}
 }
 
+func TestNewSessionRestrictedBashHasNoAutomaticBackgroundTools(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		disallowed []string
+		deferred   []string
+	}{
+		{name: "denied", disallowed: []string{"Bash"}},
+		{name: "deny all", disallowed: []string{"*"}},
+		{name: "deferred", deferred: []string{"Bash"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestSession(t, Options{Tools: []tool.CoreTool{tool.NewBash()}, DisallowedTools: tc.disallowed, DeferredTools: tc.deferred})
+			if s.tasks != nil || hasName(registryNames(s), "Monitor") {
+				t.Fatal("session created a background shell for a restricted Bash grant")
+			}
+		})
+	}
+}
+
 // NewSession must not append into the caller's Tools backing array.
 func TestNewSessionDoesNotAliasCallerTools(t *testing.T) {
 	base := make([]tool.CoreTool, 1, 8)

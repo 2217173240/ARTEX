@@ -60,15 +60,26 @@ func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
 }
 
 func TestSeedUnlockFromHistory(t *testing.T) {
-	skillCall := func(name string) llm.ContentBlock {
-		return llm.ContentBlock{Type: llm.BlockToolUse, Name: "Skill", Input: json.RawMessage(`{"name":"` + name + `"}`)}
+	skillCall := func(id, name string) llm.ContentBlock {
+		return llm.ContentBlock{Type: llm.BlockToolUse, ID: id, Name: "Skill", Input: json.RawMessage(`{"name":"` + name + `"}`)}
 	}
 	msgs := []llm.Message{
-		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{skillCall("browsing")}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{skillCall("1", "browsing")}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("1", "loaded", false)}},
 		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
 			{Type: llm.BlockToolUse, Name: "Bash", Input: json.RawMessage(`{}`)}, // ignored
-			skillCall("recon"),
+			skillCall("2", "recon"), skillCall("3", "denied"), skillCall("4", "unfinished"),
 		}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultText("3", "denied", true), llm.ToolResultText("2", "loaded", false),
+		}},
+		llm.UserText("next turn"),
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("4", "unrelated", false)}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{skillCall("2", "reused-without-result")}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{skillCall("5", "duplicate-id-a"), skillCall("5", "duplicate-id-b")}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("5", "loaded", false)}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{skillCall("6", "conflicting-results")}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("6", "denied", true), llm.ToolResultText("6", "loaded", false)}},
 	}
 	var got []string
 	seedUnlockFromHistory(msgs, func(name string) { got = append(got, name) })
