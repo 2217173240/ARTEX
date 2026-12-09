@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -119,7 +120,9 @@ subprocess.run([` + pythonStringLiteral(p) + `, '-c', ` + pythonStringLiteral(ch
 				t.Fatal("unbounded cancellation")
 			}
 			var buf [1]byte
-			if n, err := conn.Read(buf[:]); n != 0 || !errors.Is(err, io.EOF) {
+			// POSIX process termination closes sockets with FIN (io.EOF);
+			// Windows Job Object termination resets them with RST (WSAECONNRESET / ECONNRESET).
+			if n, err := conn.Read(buf[:]); n != 0 || (!errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET)) {
 				t.Fatalf("descendant socket after termination: read %d bytes, err %v", n, err)
 			}
 		})
