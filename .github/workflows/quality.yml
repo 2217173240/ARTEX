@@ -34,6 +34,7 @@ jobs:
       - name: Check meta-gate integrity
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
         shell: bash
@@ -41,6 +42,8 @@ jobs:
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$GITHUB_BASE_SHA" ]; then
             python3 scripts/check-gate-integrity.py --diff-base "$GITHUB_BASE_SHA"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$GITHUB_EVENT_BEFORE" ] && [[ "$GITHUB_EVENT_BEFORE" =~ [^0] ]]; then
+            python3 scripts/check-gate-integrity.py --diff-base "$GITHUB_EVENT_BEFORE"
           else
             python3 scripts/check-gate-integrity.py
           fi

@@ -6,12 +6,16 @@ name: CodeQL
       - README.md
       - CONTRIBUTING.md
       - docs/**/*.md
+      - '!docs/code-standards.md'
+      - '!docs/contracts/**'
   push:
     branches: [main]
     paths-ignore:
       - README.md
       - CONTRIBUTING.md
       - docs/**/*.md
+      - '!docs/code-standards.md'
+      - '!docs/contracts/**'
   schedule:
     - cron: '23 3 * * 1'
   workflow_dispatch:

@@ -97,6 +97,10 @@ class CIHelpersTest(unittest.TestCase):
         for path in (
             "AGENTS.md",
             "LESSONS.md",
+            "docs/code-standards.md",
+            "docs/contracts/agent-harness.md",
+            "docs/contracts/backend-boundaries.md",
+            "docs/contracts/web-ui.md",
             "agents.md",
             "CONTRIBUTING.MD",
             "SECURITY.md",
@@ -261,7 +265,11 @@ class TestStructuralLessonsParity(unittest.TestCase):
                 self.assertTrue(changes.is_docs_only(f"M\0{doc}\0".encode()))
         self.assertTrue(changes.is_docs_only(b"M\0docs/nested/guide.md\0"))
         self.assertNotIn("AGENTS.md", codeql, "AGENTS.md must trigger CodeQL and full CI")
+        self.assertIn("!docs/code-standards.md", codeql)
+        self.assertIn("!docs/contracts/**", codeql)
         self.assertFalse(changes.is_docs_only(b"M\0AGENTS.md\0"))
+        self.assertFalse(changes.is_docs_only(b"M\0docs/code-standards.md\0"))
+        self.assertFalse(changes.is_docs_only(b"M\0docs/contracts/web-ui.md\0"))
         self.assertNotIn("SECURITY.md", codeql)
 
     def test_package_timings_covers_all_go_packages(self):
@@ -418,6 +426,8 @@ class TestStructuralLessonsParity(unittest.TestCase):
 
         quality = (root / ".github/workflows/quality.yml").read_text(encoding="utf-8")
         self.assertIn("scripts/check-gate-integrity.py", quality)
+        self.assertIn('--diff-base "$GITHUB_BASE_SHA"', quality)
+        self.assertIn('--diff-base "$GITHUB_EVENT_BEFORE"', quality)
         self.assertIn("npx --no-install biome check", quality)
         self.assertIn("node scripts/check-dto-contract.mjs", quality)
         self.assertIn("go test -race -count=3 ./mcphttp ./selfupdate", quality)
@@ -432,6 +442,8 @@ class TestStructuralLessonsParity(unittest.TestCase):
         ok, report = gate_integrity.run_checks(root)
         self.assertTrue(ok, f"check-gate-integrity.py failed on repo: {report['errors']}")
         self.assertEqual(report["suppressions"]["py_skip"], 0)
+        self.assertEqual(report["suppressions"]["ts_suppress"], 0)
+        self.assertLess(gate_integrity.MAX_AGENTS_MD_LINES, 80)
 
         # Verify diff-base tamper detection on an isolated git repo fixture.
         with tempfile.TemporaryDirectory() as tmp:
@@ -441,6 +453,7 @@ class TestStructuralLessonsParity(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "CI fixture"], check=True)
             (repo / "server").mkdir()
             (repo / "web/src").mkdir(parents=True)
+            (repo / "web/scripts").mkdir(parents=True)
             (repo / "scripts").mkdir()
             (repo / "server/structural_invariants_test.go").write_text(
                 "package server\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {}\nfunc TestTwo(t *testing.T) {}\n",
@@ -448,19 +461,26 @@ class TestStructuralLessonsParity(unittest.TestCase):
             )
             (repo / "server/app.go").write_text("package server\nfunc ok() {}\n", encoding="utf-8")
             (repo / "web/src/app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (repo / "web/scripts/check.mjs").write_text("export const y = 1;\n", encoding="utf-8")
+            (repo / "scripts/sample_test.py").write_text("import unittest\n", encoding="utf-8")
             (repo / "scripts/audit-ui-browser.sh").write_text("min_a11y=\"${MIN_LH_A11Y:-100}\"\n", encoding="utf-8")
             (repo / "scripts/check-gate-integrity.py").write_text("MAX_NOLINT = 40\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
             base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
-            # Introduce multiple unapproved gate relaxations.
-            (repo / "server/app.go").write_text("package server\n//nolint:errcheck\nfunc ok() {}\n", encoding="utf-8")
+            # Introduce multiple unapproved gate relaxations (spaced nolint, web/scripts, TS suppress, Python skips).
+            (repo / "server/app.go").write_text("package server\n// nolint:errcheck\nfunc ok() {}\n", encoding="utf-8")
             (repo / "server/structural_invariants_test.go").write_text(
                 "package server\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) { t.Skip(\"flaky\") }\n",
                 encoding="utf-8",
             )
-            (repo / "web/src/app.ts").write_text("// biome-ignore lint: temp\nexport const x = 1;\n", encoding="utf-8")
+            (repo / "web/src/app.ts").write_text("// @" + "ts-expect-error\nexport const x = 1;\n", encoding="utf-8")
+            (repo / "web/scripts/check.mjs").write_text("// biome-ignore lint: temp\nexport const y = 1;\n", encoding="utf-8")
+            (repo / "scripts/sample_test.py").write_text(
+                "import unittest\n@" + "unittest.skip('later')\ndef f():\n    raise unittest." + "SkipTest('nope')\n",
+                encoding="utf-8",
+            )
             (repo / "scripts/audit-ui-browser.sh").write_text("min_a11y=\"${MIN_LH_A11Y:-80}\"\ncmd || true\n", encoding="utf-8")
             (repo / "scripts/check-gate-integrity.py").write_text("MAX_NOLINT = 99\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
@@ -471,6 +491,8 @@ class TestStructuralLessonsParity(unittest.TestCase):
             self.assertIn("//nolint", joined)
             self.assertIn("t.Skip", joined)
             self.assertIn("biome-ignore", joined)
+            self.assertIn("@ts-ignore/@ts-expect-error", joined)
+            self.assertIn("Python skip directive", joined)
             self.assertIn("structural invariant test", joined)
             self.assertIn("|| true", joined)
             self.assertIn("MIN_LH_A11Y", joined)

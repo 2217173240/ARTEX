@@ -10,6 +10,7 @@
 /AGENTS.md @2217173240
 /LESSONS.md @2217173240
 /docs/code-standards.md @2217173240
+/docs/contracts/** @2217173240
 
 /scripts/ci-*.py @2217173240
 /scripts/audit-*.sh @2217173240
@@ -23,3 +24,4 @@
 /web/scripts/audit-static-export.mjs @2217173240
 /web/scripts/i18n-audit.mjs @2217173240
 /web/scripts/check-dto-contract.mjs @2217173240
+/web/scripts/static-budget.json @2217173240

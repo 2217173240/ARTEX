@@ -6,7 +6,7 @@
 
 - PR 更新会取消同一个 PR 的旧运行，只验证最新版本。
 - 每次 main push 使用独立并发组，后续提交不会替换已排队的提交。
-- 只修改根目录 `README.md`、`CONTRIBUTING.md` 或 `docs/` 下 Markdown 文件时，保留路径分类、门禁完整性自检（`scripts/check-gate-integrity.py`）与必需的 `quality` 检查，跳过编译、测试和打包任务。`AGENTS.md`、`LESSONS.md`、`SECURITY.md`、工作流、配置及混合代码变更**一律执行完整检查与 CodeQL**，不允许借文档过滤绕过门禁。
+- 只修改根目录 `README.md`、`CONTRIBUTING.md` 或普通 `docs/` Markdown 文件（不含 `docs/code-standards.md` 与 `docs/contracts/**`）时，保留路径分类、门禁完整性自检（`scripts/check-gate-integrity.py`）与必需的 `quality` 检查，跳过编译、测试和打包任务。`AGENTS.md`、`LESSONS.md`、`docs/code-standards.md`、`docs/contracts/**`、`SECURITY.md`、工作流、配置及混合代码变更**一律执行完整检查与 CodeQL**，不允许借文档过滤绕过门禁。
 - 路径分类使用 PR 的三点差异或 push 的前后提交差异，检查重命名两端。缺少可靠差异时执行全量检查。
 - 手动触发 `quality` 始终执行全量检查，可用于验证缓存和运行时间。
 - CodeQL 保留 Actions、Go、JavaScript/TypeScript、Python 四种语言、默认查询、remote threat model 和每周扫描。文档路径过滤只影响 push/PR 触发，每周及手动扫描仍检查完整源码。

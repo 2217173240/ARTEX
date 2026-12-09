@@ -24,9 +24,10 @@ from typing import Dict, List, Optional, Tuple
 # Ratchet-only ceiling baselines measured at ARTEX @ 127d2e7c (with scripts/test_ci_helpers.py skip fixed to 0).
 MAX_NOLINT = 40
 MAX_BIOME_IGNORE = 42
+MAX_TS_SUPPRESS = 0
 MAX_GO_TSKIP = 256
 MAX_PY_SKIP = 0
-MAX_AGENTS_MD_LINES = 99
+MAX_AGENTS_MD_LINES = 79
 
 REQUIRED_META_FILES = (
     ".github/CODEOWNERS",
@@ -60,11 +61,13 @@ REQUIRED_CODEOWNERS_PATTERNS = (
     "AGENTS.md",
     "LESSONS.md",
     "docs/code-standards.md",
+    "docs/contracts/**",
     "server/structural_invariants_test.go",
     "web/biome.json",
     "web/scripts/audit-static-export.mjs",
     "web/scripts/i18n-audit.mjs",
     "web/scripts/check-dto-contract.mjs",
+    "web/scripts/static-budget.json",
 )
 
 REQUIRED_AGENTS_ROUTES = (
@@ -77,10 +80,11 @@ REQUIRED_AGENTS_ROUTES = (
     "LESSONS.md",
 )
 
-NOLINT_RE = re.compile(r"//nolint(?::[^\n]*)?")
+NOLINT_RE = re.compile(r"//\s*nolint(?:\b|:)")
 BIOME_IGNORE_RE = re.compile(r"\bbiome-ignore\b")
+TS_SUPPRESS_RE = re.compile(r"@ts-(?:ignore|expect-error)\b")
 GO_TSKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
-PY_SKIP_RE = re.compile(r"\bskipTest\s*\(")
+PY_SKIP_RE = re.compile(r"(?:\bskipTest\s*\(|@\s*unittest\.skip(?:If|Unless)?\b|\bunittest\.SkipTest\b)")
 APPROVAL_RE = re.compile(r"Gate-Relaxation-Approved:\s*\S+")
 
 
@@ -110,8 +114,16 @@ def list_repo_files(root: pathlib.Path) -> List[str]:
     return sorted(files)
 
 
+def _is_web_source_file(rel: str) -> bool:
+    return (
+        rel.startswith("web/")
+        and not rel.startswith(("web/node_modules/", "web/.next/", "web/out/"))
+        and rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs"))
+    )
+
+
 def count_suppressions(root: pathlib.Path) -> Dict[str, int]:
-    counts = {"nolint": 0, "biome_ignore": 0, "go_tskip": 0, "py_skip": 0}
+    counts = {"nolint": 0, "biome_ignore": 0, "ts_suppress": 0, "go_tskip": 0, "py_skip": 0}
     for rel in list_repo_files(root):
         path = root / rel
         if not path.is_file():
@@ -120,9 +132,10 @@ def count_suppressions(root: pathlib.Path) -> Dict[str, int]:
             text = path.read_text(encoding="utf-8", errors="replace")
             counts["nolint"] += len(NOLINT_RE.findall(text))
             counts["go_tskip"] += len(GO_TSKIP_RE.findall(text))
-        elif rel.startswith("web/src/") and rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")):
+        elif _is_web_source_file(rel):
             text = path.read_text(encoding="utf-8", errors="replace")
             counts["biome_ignore"] += len(BIOME_IGNORE_RE.findall(text))
+            counts["ts_suppress"] += len(TS_SUPPRESS_RE.findall(text))
         elif rel.startswith("scripts/") and rel.endswith(".py") and "test" in pathlib.Path(rel).name:
             text = path.read_text(encoding="utf-8", errors="replace")
             counts["py_skip"] += len(PY_SKIP_RE.findall(text))
@@ -133,9 +146,10 @@ def check_suppression_budgets(counts: Dict[str, int]) -> List[str]:
     errors: List[str] = []
     budgets = (
         ("nolint", MAX_NOLINT, "Go //nolint directives"),
-        ("biome_ignore", MAX_BIOME_IGNORE, "web/src biome-ignore directives"),
+        ("biome_ignore", MAX_BIOME_IGNORE, "web biome-ignore directives"),
+        ("ts_suppress", MAX_TS_SUPPRESS, "web @ts-ignore/@ts-expect-error directives"),
         ("go_tskip", MAX_GO_TSKIP, "Go t.Skip* calls"),
-        ("py_skip", MAX_PY_SKIP, "scripts/*test*.py skipTest calls"),
+        ("py_skip", MAX_PY_SKIP, "scripts/*test*.py skip directives"),
     )
     for key, limit, label in budgets:
         val = counts[key]
@@ -231,18 +245,22 @@ def check_meta_gate_invariants(root: pathlib.Path) -> List[str]:
             if not re.search(r"exit\s+[1-9]", recipe):
                 errors.append("Makefile test-go must exit non-zero when no PostgreSQL DSN is set")
 
-    # No AGENTS.md in docs-only CI/CodeQL bypasses
+    # No AGENTS.md or operational meta-policy docs in docs-only CI/CodeQL bypasses
     ci_changes_path = root / "scripts/ci-changes.py"
     if ci_changes_path.is_file():
         ci_changes_text = ci_changes_path.read_text(encoding="utf-8")
         if re.search(r'["\']AGENTS\.md["\']', ci_changes_text):
             errors.append("scripts/ci-changes.py must not classify AGENTS.md as docs-only")
+        if "docs/code-standards.md" not in ci_changes_text or "docs/contracts/" not in ci_changes_text:
+            errors.append("scripts/ci-changes.py must exclude docs/code-standards.md and docs/contracts/ from docs-only bypass")
 
     codeql_path = root / ".github/workflows/codeql.yml"
     if codeql_path.is_file():
         codeql_text = codeql_path.read_text(encoding="utf-8")
         if re.search(r"(?m)^\s*-\s+AGENTS\.md\s*$", codeql_text):
             errors.append(".github/workflows/codeql.yml must not list AGENTS.md in paths-ignore")
+        if "!docs/code-standards.md" not in codeql_text or "!docs/contracts/**" not in codeql_text:
+            errors.append(".github/workflows/codeql.yml must exclude !docs/code-standards.md and !docs/contracts/** from paths-ignore")
 
     return errors
 
@@ -330,12 +348,18 @@ def check_diff_tampering(root: pathlib.Path, base: str, head: str = "HEAD") -> L
                     f"{path}: net addition of {add_skip - rem_skip} t.Skip* call(s) without Gate-Relaxation-Approved:"
                 )
 
-        if path.startswith("web/src/") and path.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")):
+        if _is_web_source_file(path):
             add_biome = sum(len(BIOME_IGNORE_RE.findall(l)) for l in added)
             rem_biome = sum(len(BIOME_IGNORE_RE.findall(l)) for l in removed)
             if add_biome > rem_biome:
                 errors.append(
                     f"{path}: net addition of {add_biome - rem_biome} biome-ignore directive(s) without Gate-Relaxation-Approved:"
+                )
+            add_ts = sum(len(TS_SUPPRESS_RE.findall(l)) for l in added)
+            rem_ts = sum(len(TS_SUPPRESS_RE.findall(l)) for l in removed)
+            if add_ts > rem_ts:
+                errors.append(
+                    f"{path}: net addition of {add_ts - rem_ts} @ts-ignore/@ts-expect-error directive(s) without Gate-Relaxation-Approved:"
                 )
 
         if path.startswith("scripts/") and path.endswith(".py") and "test" in pathlib.Path(path).name:
@@ -343,7 +367,7 @@ def check_diff_tampering(root: pathlib.Path, base: str, head: str = "HEAD") -> L
             rem_pyskip = sum(len(PY_SKIP_RE.findall(l)) for l in removed)
             if add_pyskip > rem_pyskip:
                 errors.append(
-                    f"{path}: net addition of {add_pyskip - rem_pyskip} skipTest call(s) without Gate-Relaxation-Approved:"
+                    f"{path}: net addition of {add_pyskip - rem_pyskip} Python skip directive(s) without Gate-Relaxation-Approved:"
                 )
 
         # 2. Exit-code masking in audit scripts or workflows
@@ -366,7 +390,14 @@ def check_diff_tampering(root: pathlib.Path, base: str, head: str = "HEAD") -> L
 
         # 4. Threshold / ceiling relaxations
         if path == "scripts/check-gate-integrity.py":
-            ceiling_vars = ("MAX_NOLINT", "MAX_BIOME_IGNORE", "MAX_GO_TSKIP", "MAX_PY_SKIP", "MAX_AGENTS_MD_LINES")
+            ceiling_vars = (
+                "MAX_NOLINT",
+                "MAX_BIOME_IGNORE",
+                "MAX_TS_SUPPRESS",
+                "MAX_GO_TSKIP",
+                "MAX_PY_SKIP",
+                "MAX_AGENTS_MD_LINES",
+            )
             old_vals = _extract_numeric_assignments(removed, ceiling_vars)
             new_vals = _extract_numeric_assignments(added, ceiling_vars)
             for var in ceiling_vars:
@@ -430,6 +461,7 @@ def run_checks(root: pathlib.Path, diff_base: Optional[str] = None, head: str = 
         "ceilings": {
             "nolint": MAX_NOLINT,
             "biome_ignore": MAX_BIOME_IGNORE,
+            "ts_suppress": MAX_TS_SUPPRESS,
             "go_tskip": MAX_GO_TSKIP,
             "py_skip": MAX_PY_SKIP,
         },
@@ -457,8 +489,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[gate-integrity] suppressions: "
             f"nolint={sup['nolint']}/{ceil['nolint']} "
             f"biome-ignore={sup['biome_ignore']}/{ceil['biome_ignore']} "
+            f"ts-suppress={sup['ts_suppress']}/{ceil['ts_suppress']} "
             f"go-t.Skip={sup['go_tskip']}/{ceil['go_tskip']} "
-            f"py-skipTest={sup['py_skip']}/{ceil['py_skip']}"
+            f"py-skip={sup['py_skip']}/{ceil['py_skip']}"
         )
         if ok:
             print("[gate-integrity] PASS: all meta-gate invariants and budgets satisfied.")

@@ -31,6 +31,20 @@ def changed_paths(event):
     return None
 
 
+NON_DOC_META_PATHS = ("docs/code-standards.md",)
+NON_DOC_META_PREFIXES = ("docs/contracts/",)
+
+
+def _is_doc_only_path(path):
+    if path in {"README.md", "CONTRIBUTING.md"}:
+        return True
+    if path.startswith("docs/") and path.endswith(".md"):
+        if path in NON_DOC_META_PATHS or any(path.startswith(prefix) for prefix in NON_DOC_META_PREFIXES):
+            return False
+        return True
+    return False
+
+
 def is_docs_only(data):
     fields = data.split(b"\0")
     paths = []
@@ -43,7 +57,7 @@ def is_docs_only(data):
         index += count
     if not paths:
         return False
-    return all(path in {"README.md", "CONTRIBUTING.md"} or (path.startswith("docs/") and path.endswith(".md")) for path in paths)
+    return all(_is_doc_only_path(path) for path in paths)
 
 
 def main():
