@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/testpg"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -51,25 +52,11 @@ func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
 	}
 }
 
-// testDSN returns the configured DSN, skipping the test when neither the env var
-// nor a config file supplies one (DSN no longer has a built-in default).
-func testDSN(t *testing.T) string {
-	t.Helper()
-	dsn, _, err := DSN()
-	if err != nil {
-		t.Skipf("no database config (%v) — skipping", err)
-	}
-	return dsn
-}
-
 // TestOpenSeed opens the live dev PG, applies schema, seeds, and verifies the
 // builtin agents + their variable catalog exist. Skips if PG is unreachable.
 func TestOpenSeed(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
+	dsn := testpg.RequireDSN(t)
+	d := openTestDBAt(t, dsn)
 
 	wantAgents := len(builtinAgents)
 	var agents int
@@ -100,11 +87,7 @@ WHERE a.key = 'planner'`).Scan(&plannerVars); err != nil {
 	}
 
 	// re-open must be idempotent (no duplicate agents)
-	d2, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d2.Close()
+	d2 := openTestDBAt(t, dsn)
 	if err := d2.QueryRow(`SELECT count(*) FROM agents WHERE builtin`).Scan(&agents); err != nil {
 		t.Fatal(err)
 	}

@@ -11,11 +11,7 @@ import (
 // 因为数据库报错而失效，也可能被并发请求插队（bcrypt 要跑几十毫秒），所以"仅首次
 // 可设"的保证必须落在主键约束上，而不是上层的 if 判断。
 func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 
 	// 用测试专属 key，绝不碰开发库里真实的 auth.password_hash。
 	key := fmt.Sprintf("test.insert_if_absent.%d", time.Now().UnixNano())
@@ -47,11 +43,7 @@ func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
 }
 
 func TestCompareAndSetSettingConcurrentChange(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	key := fmt.Sprintf("test.compare_and_set.%d", time.Now().UnixNano())
 	defer func() { _, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, key) }()
 	if err := d.SetSetting(key, "authenticated-old-value"); err != nil {

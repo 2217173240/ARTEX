@@ -1,121 +1,65 @@
-import ts from "typescript";
-
+import { cookieJar } from "../../test/dom.mjs";
+import { replaceProperty } from "../../test/property.mjs";
+import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
 
-// Run the actual client with browser state and fetch controlled at its boundary.
-const source = readFileSync(new URL("./api.ts", import.meta.url), "utf8");
-const authCompiled = ts.transpileModule(readFileSync(new URL("./auth.ts", import.meta.url), "utf8"), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText;
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText;
-
-function apiHarness(response, browser = true, env = {}) {
-  const storage = new Map([
-    ["artex_token", "expired-token"],
-    ["theme", "dark"],
-  ]);
-  const cookies = new Map([
-    ["artex_token", "expired-token"],
-    ["theme", "dark"],
-  ]);
-  const cookieWrites = [];
-  const requests = [];
-  const downloads = [];
-  const blobs = [];
-  const revoked = [];
-  const location = { href: "/function/tasks", protocol: "http:", hostname: "localhost" };
-  const document = {
-    get cookie() {
-      return Array.from(cookies)
-        .filter(([key]) => key !== "artex_token" || env.LEGACY_COOKIE)
-        .map(([key, value]) => `${key}=${value}`)
-        .join("; ");
-    },
-    set cookie(value) {
-      cookieWrites.push(value);
-      const [pair] = value.split(";");
-      const [key, token] = pair.split("=");
-      if (/max-age=0/i.test(value)) cookies.delete(key);
-      else cookies.set(key, token);
-    },
-    body: { appendChild: () => undefined },
-    createElement(tag) {
-      assert.equal(tag, "a");
-      return {
-        href: "",
-        download: "",
-        click() {
-          downloads.push({ href: this.href, filename: this.download });
-        },
-        remove: () => undefined,
-      };
+function apiHarness(t, response, browser = true, { readableCookie = false, ...env } = {}) {
+  const url = "http://localhost/function/tasks";
+  const location = {
+    protocol: "http:",
+    hostname: "localhost",
+    pathname: "/function/tasks",
+    set href(value) {
+      this.pathname = new URL(value, url).pathname;
     },
   };
-  class BrowserURL extends URL {
-    static createObjectURL(blob) {
-      blobs.push(blob);
-      return `blob:test-${blobs.length}`;
-    }
-    static revokeObjectURL(url) {
-      revoked.push(url);
-    }
+  // JSDOM does not implement cross-document navigation.
+  const browserWindow = Object.create(document.defaultView, { location: { value: location } });
+  replaceProperty(t, globalThis, "window", browser ? browserWindow : undefined);
+  const overrides = { NODE_ENV: "production", NEXT_PUBLIC_MOCK: "0", NEXT_PUBLIC_SSE_BASE: undefined, ...env };
+  for (const [key, value] of Object.entries(overrides)) {
+    const previous = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
   }
-  const module = { exports: {} };
-  const modules = {
-    "@/lib/mock/enabled": { MOCK: env.NEXT_PUBLIC_MOCK === "1" },
-    "@/lib/mock/handler": {
-      mockHandle: () =>
-        env.NEXT_PUBLIC_MOCK === "1" ? { token: "mock-demo" } : assert.fail("unexpected mock request"),
-    },
-  };
-  const context = {
-    module,
-    exports: module.exports,
-    require(name) {
-      assert.ok(name in modules, `unexpected import: ${name}`);
-      return modules[name];
-    },
-    window: browser ? { location } : undefined,
-    localStorage: {
-      getItem: (key) => storage.get(key) ?? null,
-      removeItem: (key) => storage.delete(key),
-      setItem: (key, value) => storage.set(key, value),
-    },
-    document,
-    fetch: async (url, init) => {
-      requests.push({ url, init });
-      return typeof response === "function" ? response(url, init) : response;
-    },
-    crypto: {
-      getRandomValues(values) {
-        for (let index = 0; index < values.length; index++) values[index] = Math.floor(Math.random() * 0x100000000);
-        return values;
-      },
-    },
-    Blob,
-    File,
-    FormData,
-    Headers,
-    URL: BrowserURL,
-    URLSearchParams,
-    setTimeout: (callback) => callback(),
-  };
-  context.process = { env: { NODE_ENV: "production", ...env } };
-  const authModule = { exports: {} };
-  runInNewContext(authCompiled, { ...context, module: authModule, exports: authModule.exports });
-  modules["@/lib/auth"] = authModule.exports;
-  runInNewContext(compiled, context);
+  localStorage.clear();
+  localStorage.setItem("artex_token", "expired-token");
+  localStorage.setItem("theme", "dark");
+  cookieJar.removeAllCookiesSync();
+  cookieJar.setCookieSync(`artex_token=expired-token; Path=/${readableCookie ? "" : "; HttpOnly"}`, url);
+  cookieJar.setCookieSync("theme=dark; Path=/", url);
+  const cookie = t.mock.setter(document.defaultView.Document.prototype, "cookie");
+  const requests = [],
+    downloads = [],
+    blobs = [],
+    revoked = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url, init });
+    return typeof response === "function" ? response(url, init) : response.clone();
+  });
+  t.mock.method(URL, "createObjectURL", (blob) => {
+    blobs.push(blob);
+    return `blob:test-${blobs.length}`;
+  });
+  t.mock.method(URL, "revokeObjectURL", (value) => revoked.push(value));
+  t.mock.method(document.defaultView.HTMLAnchorElement.prototype, "click", function () {
+    downloads.push({ href: this.href, filename: this.download });
+  });
+
   return {
-    ...module.exports,
-    auth: authModule.exports.auth,
-    storage,
-    cookies,
-    cookieWrites,
+    ...loadWebModule("./api.ts", import.meta.url),
+    auth: loadWebModule("./auth.ts", import.meta.url).auth,
+    get cookies() {
+      return new Map(cookieJar.getCookiesSync(url).map(({ key, value }) => [key, value]));
+    },
+    get cookieWrites() {
+      return cookie.mock.calls.map(({ arguments: args }) => args[0]);
+    },
     location,
     requests,
     downloads,
@@ -124,46 +68,40 @@ function apiHarness(response, browser = true, env = {}) {
   };
 }
 
-test("an expired workspace upload removes legacy storage and redirects to login", async () => {
-  const client = apiHarness(new Response('{"error":"expired token"}', { status: 401 }));
+test("an expired workspace upload removes legacy storage and redirects to login", async (t) => {
+  const client = apiHarness(t, new Response('{"error":"expired token"}', { status: 401 }));
   await assert.rejects(client.api.workspaceUpload("uploads", [new File(["file"], "note.txt")]), (error) => {
     assert.ok(error instanceof client.ApiError);
     assert.equal(error.status, 401);
     return true;
   });
-  assert.equal(client.storage.has("artex_token"), false);
+  assert.equal(localStorage.getItem("artex_token"), null);
   assert.equal(client.cookies.has("artex_token"), true);
-  assert.equal(client.location.href, "/login");
-  assert.equal(client.storage.get("theme"), "dark");
+  assert.equal(client.location.pathname, "/login");
+  assert.equal(localStorage.getItem("theme"), "dark");
   assert.equal(client.cookies.get("theme"), "dark");
   assert.equal(client.cookieWrites.length, 0);
   assert.equal(client.downloads.length, 0);
 });
 
-test("a delayed write 401 preserves a newer login and never replays the write", async () => {
+test("a delayed write 401 preserves a newer login and never replays the write", async (t) => {
   let resolveResponse;
   const pendingResponse = new Promise((resolve) => {
     resolveResponse = resolve;
   });
-  let sessionValid = false;
-  const client = apiHarness((url) =>
-    url === "/api/auth/session"
-      ? new Response(sessionValid ? JSON.stringify({ user: { username: "ARTEX" } }) : null, {
-          status: sessionValid ? 200 : 401,
-        })
-      : pendingResponse,
-  );
+  let session = new Response(null, { status: 401 });
+  const client = apiHarness(t, (url) => (url === "/api/auth/session" ? session.clone() : pendingResponse));
   const pending = client.api.interceptSetToolConfig(["bash"]);
-  sessionValid = true;
+  session = Response.json({ user: { username: "ARTEX" } });
   await client.auth.signedIn();
   resolveResponse(new Response(null, { status: 401 }));
   await assert.rejects(pending, (error) => error.status === 401);
-  assert.equal(client.location.href, "/function/tasks");
+  assert.equal(client.location.pathname, "/function/tasks");
   assert.equal(client.requests.filter((request) => request.url !== "/api/auth/session").length, 1);
   assert.equal(client.cookieWrites.length, 0);
 });
 
-test("password rotation supersedes an old session response and a pending write 401", async () => {
+test("password rotation supersedes an old session response and a pending write 401", async (t) => {
   let resolveOldSession;
   let resolveOldWrite;
   const oldSession = new Promise((resolve) => {
@@ -173,7 +111,7 @@ test("password rotation supersedes an old session response and a pending write 4
     resolveOldWrite = resolve;
   });
   let sessionReads = 0;
-  const client = apiHarness((url) => {
+  const client = apiHarness(t, (url) => {
     if (url === "/api/auth/session") {
       return ++sessionReads === 1 ? oldSession : new Response(JSON.stringify({ user: { username: "ARTEX" } }));
     }
@@ -189,24 +127,24 @@ test("password rotation supersedes an old session response and a pending write 4
   assert.equal((await pendingSession).username, "ARTEX");
   resolveOldWrite(new Response(null, { status: 401 }));
   await assert.rejects(pendingWrite, (error) => error.status === 401);
-  assert.equal(client.location.href, "/function/tasks");
+  assert.equal(client.location.pathname, "/function/tasks");
   assert.equal(client.auth.getCurrentUser().username, "ARTEX");
   assert.equal(client.requests.filter(({ url }) => url === "/api/intercept/tool-config").length, 1);
   assert.equal(
-    [...client.storage.values()].some((value) => String(value).includes("password")),
+    Object.values(localStorage).some((value) => String(value).includes("password")),
     false,
   );
 });
 
-test("a rejected password change preserves the current session generation", async () => {
-  const client = apiHarness(new Response('{"error":"incorrect current password"}', { status: 403 }));
+test("a rejected password change preserves the current session generation", async (t) => {
+  const client = apiHarness(t, new Response('{"error":"incorrect current password"}', { status: 403 }));
   const before = client.auth.generation();
   await assert.rejects(client.api.changePassword("fixture-old", "fixture-new"), (error) => error.status === 403);
   assert.equal(client.auth.generation(), before);
 });
 
-test("initialization sends ownership proof only in the JSON body", async () => {
-  const client = apiHarness(new Response('{"token":"fixture-session"}'));
+test("initialization sends ownership proof only in the JSON body", async (t) => {
+  const client = apiHarness(t, new Response('{"token":"fixture-session"}'));
   await client.api.initPassword("fixture-new-password", "fixture-ownership-proof");
   assert.equal(client.requests[0].url, "/api/auth/init");
   assert.deepEqual(JSON.parse(client.requests[0].init.body), {
@@ -214,45 +152,45 @@ test("initialization sends ownership proof only in the JSON body", async () => {
     setup_token: "fixture-ownership-proof",
   });
   assert.equal(
-    [...client.storage.values()].some((value) => String(value).includes("ownership-proof")),
+    Object.values(localStorage).some((value) => String(value).includes("ownership-proof")),
     false,
   );
 });
 
-test("401 revalidates a cookie session established by another tab", async () => {
-  const client = apiHarness((url) =>
+test("401 revalidates a cookie session established by another tab", async (t) => {
+  const client = apiHarness(t, (url) =>
     url === "/api/auth/session"
       ? new Response(JSON.stringify({ user: { username: "ARTEX" } }))
       : new Response(null, { status: 401 }),
   );
   await assert.rejects(client.http("/settings"), (error) => error.status === 401);
-  assert.equal(client.location.href, "/function/tasks");
+  assert.equal(client.location.pathname, "/function/tasks");
   assert.equal(client.cookieWrites.length, 0);
 });
 
 for (const authorization of ["Bearer expired-token", "Bearer old-token", "Basic custom-credentials", ""]) {
-  test(`explicit Authorization ${JSON.stringify(authorization)} cannot log out a cookie session`, async () => {
-    const client = apiHarness(new Response(null, { status: 401 }));
+  test(`explicit Authorization ${JSON.stringify(authorization)} cannot log out a cookie session`, async (t) => {
+    const client = apiHarness(t, new Response(null, { status: 401 }));
     await assert.rejects(
       client.http("/settings", { method: "POST", headers: { Authorization: authorization } }),
       (error) => error.status === 401,
     );
     assert.equal(client.requests.length, 1);
-    assert.equal(client.location.href, "/function/tasks");
+    assert.equal(client.location.pathname, "/function/tasks");
     assert.equal(client.cookieWrites.length, 0);
   });
 }
 
-test("a server-side 401 throws the typed error without browser cleanup", async () => {
-  const client = apiHarness(new Response(null, { status: 401 }), false);
+test("a server-side 401 throws the typed error without browser cleanup", async (t) => {
+  const client = apiHarness(t, new Response(null, { status: 401 }), false);
   await assert.rejects(client.http("/settings"), (error) => {
     assert.ok(error instanceof client.ApiError);
     return error.status === 401 && error.message === "未授权";
   });
   assert.equal(new Headers(client.requests[0].init.headers).has("Authorization"), false);
-  assert.equal(client.storage.get("artex_token"), "expired-token");
+  assert.equal(localStorage.getItem("artex_token"), "expired-token");
   assert.equal(client.cookieWrites.length, 0);
-  assert.equal(client.location.href, "/function/tasks");
+  assert.equal(client.location.pathname, "/function/tasks");
 });
 
 const unauthorizedCalls = [
@@ -267,8 +205,8 @@ const unauthorizedCalls = [
 ];
 
 for (const [name, invoke] of unauthorizedCalls) {
-  test(`an expired ${name} removes legacy storage and redirects before consuming success data`, async () => {
-    const client = apiHarness(new Response('{"error":"expired token"}', { status: 401 }));
+  test(`an expired ${name} removes legacy storage and redirects before consuming success data`, async (t) => {
+    const client = apiHarness(t, new Response('{"error":"expired token"}', { status: 401 }));
     let message;
     await assert.rejects(invoke(client.api), (error) => {
       assert.ok(error instanceof client.ApiError);
@@ -276,9 +214,9 @@ for (const [name, invoke] of unauthorizedCalls) {
       message = error.message;
       return true;
     });
-    assert.equal(client.storage.has("artex_token"), false);
+    assert.equal(localStorage.getItem("artex_token"), null);
     assert.equal(client.cookies.has("artex_token"), true);
-    assert.equal(client.location.href, "/login");
+    assert.equal(client.location.pathname, "/login");
     assert.equal(message, "未授权");
     assert.equal(client.downloads.length, 0);
     assert.equal(client.blobs.length, 0);
@@ -308,9 +246,9 @@ const uploads = [
 ];
 
 for (const upload of uploads) {
-  test(`${upload.name} upload sends FormData with the generated multipart boundary and returns JSON`, async () => {
+  test(`${upload.name} upload sends FormData with the generated multipart boundary and returns JSON`, async (t) => {
     let encoded;
-    const client = apiHarness(async (url, init) => {
+    const client = apiHarness(t, async (url, init) => {
       const request = new Request(`http://localhost${url}`, init);
       encoded = { contentType: request.headers.get("Content-Type"), body: await request.text() };
       return Response.json(upload.result);
@@ -331,9 +269,9 @@ for (const upload of uploads) {
     assert.ok(encoded.body.endsWith(`--${boundary}--\r\n`));
     assert.ok(encoded.body.includes('name="file"; filename="note.txt"'));
     if (!upload.single) assert.ok(encoded.body.includes('name="file"; filename="skill.zip"'));
-    assert.equal(client.storage.get("artex_token"), "expired-token");
+    assert.equal(localStorage.getItem("artex_token"), "expired-token");
     assert.equal(client.cookieWrites.length, 0);
-    assert.equal(client.location.href, "/function/tasks");
+    assert.equal(client.location.pathname, "/function/tasks");
   });
 }
 
@@ -344,24 +282,24 @@ for (const [name, invoke] of [
   ["blob download", (client) => client.api.workspaceDownload("note.txt")],
   ["JSON request", (client) => client.http("/settings")],
 ]) {
-  test(`${name} retains the backend JSON error without clearing a valid login`, async () => {
-    const client = apiHarness(Response.json({ error: "  缺少 SKILL.md\n" }, { status: 409 }));
+  test(`${name} retains the backend JSON error without clearing a valid login`, async (t) => {
+    const client = apiHarness(t, Response.json({ error: "  缺少 SKILL.md\n" }, { status: 409 }));
     await assert.rejects(invoke(client), (error) => {
       assert.ok(error instanceof client.ApiError);
       assert.equal(error.status, 409);
       return error.message === "缺少 SKILL.md";
     });
-    assert.equal(client.storage.get("artex_token"), "expired-token");
+    assert.equal(localStorage.getItem("artex_token"), "expired-token");
     assert.equal(client.cookies.get("artex_token"), "expired-token");
     assert.equal(client.cookieWrites.length, 0);
-    assert.equal(client.location.href, "/function/tasks");
+    assert.equal(client.location.pathname, "/function/tasks");
     assert.equal(client.downloads.length, 0);
   });
 }
 
 for (const body of ["not JSON", JSON.stringify({ error: "  " }), JSON.stringify({ error: 123 })]) {
-  test(`an error without a usable JSON message uses the request status fallback: ${body}`, async () => {
-    const client = apiHarness(new Response(body, { status: 500 }));
+  test(`an error without a usable JSON message uses the request status fallback: ${body}`, async (t) => {
+    const client = apiHarness(t, new Response(body, { status: 500 }));
     await assert.rejects(client.api.workspaceUpload("uploads", []), (error) => {
       assert.ok(error instanceof client.ApiError);
       assert.equal(error.status, 500);
@@ -390,9 +328,11 @@ for (const download of [
     filename: "evidence-binding-1-response.bin",
   },
 ]) {
-  test(`successful ${download.name} download preserves binary data and its filename`, async () => {
+  test(`successful ${download.name} download preserves binary data and its filename`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const bytes = Uint8Array.from([0, 1, 255, 10, 13]);
     const client = apiHarness(
+      t,
       new Response(bytes, {
         headers: {
           "Content-Type": "application/octet-stream",
@@ -408,13 +348,16 @@ for (const download of [
     assert.equal(client.blobs[0].type, "application/octet-stream");
     assert.deepEqual(new Uint8Array(await client.blobs[0].arrayBuffer()), bytes);
     assert.deepEqual(client.downloads, [{ href: "blob:test-1", filename: download.filename }]);
+    t.mock.timers.tick(1000);
     assert.deepEqual(client.revoked, ["blob:test-1"]);
     assert.equal(client.cookieWrites.length, 0);
   });
 }
 
-test("JSON requests retain headers, JSON content type, response parsing and 204 behavior", async () => {
-  const client = apiHarness(Response.json({ ok: true }));
+test("JSON requests retain headers, JSON content type, response parsing and 204 behavior", async (t) => {
+  const client = apiHarness(t, (_url, init) =>
+    init.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ ok: true }),
+  );
   assert.deepEqual(
     await client.http("/settings", {
       method: "POST",
@@ -427,44 +370,45 @@ test("JSON requests retain headers, JSON content type, response parsing and 204 
   assert.equal(headers.get("Content-Type"), "application/json");
   assert.equal(headers.get("Authorization"), null);
   assert.equal(headers.get("X-Request-ID"), "1");
-  const empty = apiHarness(new Response(null, { status: 204 }));
-  assert.equal(await empty.http("/settings", { method: "DELETE" }), undefined);
+  assert.equal(await client.http("/settings", { method: "DELETE" }), undefined);
 });
 
-test("a JSON 401 keeps the same session revalidation and unauthorized error contract", async () => {
-  const client = apiHarness(new Response(null, { status: 401 }));
+test("a JSON 401 keeps the same session revalidation and unauthorized error contract", async (t) => {
+  const client = apiHarness(t, new Response(null, { status: 401 }));
   await assert.rejects(client.http("/settings"), (error) => {
     assert.ok(error instanceof client.ApiError);
     assert.equal(error.status, 401);
     return error.message === "未授权";
   });
-  assert.equal(client.storage.has("artex_token"), false);
+  assert.equal(localStorage.getItem("artex_token"), null);
   assert.equal(client.cookies.has("artex_token"), true);
-  assert.equal(client.location.href, "/login");
+  assert.equal(client.location.pathname, "/login");
 });
 
-test("report and tool config retain their text, JSON and void success responses", async () => {
-  const report = apiHarness(new Response("# Report\n\n原始报告内容"));
-  assert.equal(await report.api.report("task-1"), "# Report\n\n原始报告内容");
-  const getConfig = apiHarness(Response.json({ enabled_tools: ["bash"] }));
-  assert.deepEqual(await getConfig.api.interceptGetToolConfig(), { enabled_tools: ["bash"] });
-  const setConfig = apiHarness(new Response(null));
-  assert.equal(await setConfig.api.interceptSetToolConfig(["bash"]), undefined);
-  assert.equal(setConfig.requests[0].init.method, "PUT");
-  assert.equal(new Headers(setConfig.requests[0].init.headers).get("Content-Type"), "application/json");
-  assert.deepEqual(JSON.parse(setConfig.requests[0].init.body), { enabled_tools: ["bash"] });
+test("report and tool config retain their text, JSON and void success responses", async (t) => {
+  const client = apiHarness(t, (url, init) => {
+    if (url.split("?")[0] === "/api/report") return new Response("# Report\n\n原始报告内容");
+    return init.method === "PUT" ? new Response(null) : Response.json({ enabled_tools: ["bash"] });
+  });
+  assert.equal(await client.api.report("task-1"), "# Report\n\n原始报告内容");
+  assert.deepEqual(await client.api.interceptGetToolConfig(), { enabled_tools: ["bash"] });
+  assert.equal(await client.api.interceptSetToolConfig(["bash"]), undefined);
+  const { init } = client.requests[2];
+  assert.equal(init.method, "PUT");
+  assert.equal(new Headers(init.headers).get("Content-Type"), "application/json");
+  assert.deepEqual(JSON.parse(init.body), { enabled_tools: ["bash"] });
 });
 
-test("reload recovers verified display data, removes legacy storage, and logout awaits the server", async () => {
+test("reload recovers verified display data, removes legacy storage, and logout awaits the server", async (t) => {
   let finishLogout;
   const logout = new Promise((resolve) => {
     finishLogout = resolve;
   });
-  const client = apiHarness((url) =>
+  const client = apiHarness(t, (url) =>
     url === "/api/auth/logout" ? logout : new Response(JSON.stringify({ user: { username: "ARTEX" } })),
   );
   assert.equal((await client.auth.loadSession()).username, "ARTEX");
-  assert.equal(client.storage.has("artex_token"), false);
+  assert.equal(localStorage.getItem("artex_token"), null);
   const pending = client.auth.logout();
   assert.equal(client.auth.getCurrentUser().username, "ARTEX");
   finishLogout(new Response(JSON.stringify({ ok: true })));
@@ -477,18 +421,22 @@ test("reload recovers verified display data, removes legacy storage, and logout 
   assert.equal(client.cookieWrites.length, 0);
 });
 
-test("SSE URLs never expose tokens and default to same origin in production", () => {
-  const client = apiHarness(new Response(null));
+test("SSE URLs never expose tokens and default to same origin in production", (t) => {
+  const client = apiHarness(t, new Response(null));
   assert.equal(client.sseUrl("/api/logs/stream?since=0"), "/api/logs/stream?since=0");
 });
 
-test("development SSE connects directly to backend and never reads legacy JWT storage", () => {
-  const client = apiHarness(new Response(null), true, { NODE_ENV: "development" });
+test("development SSE connects directly to backend and never reads legacy JWT storage", (t) => {
+  const client = apiHarness(t, new Response(null), true, { NODE_ENV: "development" });
   assert.equal(client.sseUrl("/api/logs/stream"), "http://localhost:8787/api/logs/stream");
 });
 
-test("mock mode recovers a display session without real requests", async () => {
-  const client = apiHarness(new Response(null), true, { NEXT_PUBLIC_MOCK: "1" });
+test("mock mode recovers a display session without real requests", async (t) => {
+  const { register } = await import("tsx/esm/api");
+  t.after(register());
+  const cjs = await import("tsx/cjs/api");
+  t.after(cjs.register());
+  const client = apiHarness(t, new Response(null), true, { NEXT_PUBLIC_MOCK: "1" });
   assert.equal((await client.auth.loadSession()).username, "ARTEX");
   assert.equal(client.requests.length, 0);
   assert.equal((await client.api.login("ARTEX", "password")).token, "mock-demo");
@@ -496,31 +444,31 @@ test("mock mode recovers a display session without real requests", async () => {
   assert.equal(client.requests.length, 0);
 });
 
-test("session revalidation network failure retains typed original 401 without redirect", async () => {
-  const client = apiHarness((url) => {
+test("session revalidation network failure retains typed original 401 without redirect", async (t) => {
+  const client = apiHarness(t, (url) => {
     if (url === "/api/auth/session") throw new Error("offline");
     return new Response(null, { status: 401 });
   });
   await assert.rejects(client.http("/settings"), (error) => error instanceof client.ApiError && error.status === 401);
-  assert.equal(client.location.href, "/function/tasks");
+  assert.equal(client.location.pathname, "/function/tasks");
 });
 
-test("bootstrap removes an old readable JWT cookie without reissuing it", async () => {
-  const client = apiHarness(new Response(null, { status: 401 }), true, { LEGACY_COOKIE: true });
+test("bootstrap removes an old readable JWT cookie without reissuing it", async (t) => {
+  const client = apiHarness(t, new Response(null, { status: 401 }), true, { readableCookie: true });
   assert.equal(await client.auth.loadSession(), null);
-  assert.equal(client.storage.has("artex_token"), false);
+  assert.equal(localStorage.getItem("artex_token"), null);
   assert.equal(client.cookies.has("artex_token"), false);
   assert.equal(client.cookieWrites.length, 1);
   assert.match(client.cookieWrites[0], /max-age=0/);
 });
 
-test("a cross-tab login during pending failed session revalidation preserves the newer session", async () => {
+test("a cross-tab login during pending failed session revalidation preserves the newer session", async (t) => {
   let finishOldSession;
   const oldSession = new Promise((resolve) => {
     finishOldSession = resolve;
   });
   let sessionReads = 0;
-  const client = apiHarness((url) => {
+  const client = apiHarness(t, (url) => {
     if (url !== "/api/auth/session") return new Response(null, { status: 401 });
     sessionReads++;
     return sessionReads === 1 ? oldSession : new Response(JSON.stringify({ user: { username: "ARTEX" } }));
@@ -528,29 +476,30 @@ test("a cross-tab login during pending failed session revalidation preserves the
   const pending = client.http("/settings");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(sessionReads, 1);
-  client.storage.set("artex_session_epoch", "different-tab-new-login");
+  localStorage.setItem("artex_session_epoch", "different-tab-new-login");
   finishOldSession(new Response(null, { status: 401 }));
   await assert.rejects(pending, (error) => error.status === 401);
-  assert.equal(client.location.href, "/function/tasks");
+  assert.equal(client.location.pathname, "/function/tasks");
   assert.equal(client.auth.getCurrentUser().username, "ARTEX");
   assert.equal(client.cookieWrites.length, 0);
-  assert.equal(client.storage.get("artex_session_epoch"), "different-tab-new-login");
+  assert.equal(localStorage.getItem("artex_session_epoch"), "different-tab-new-login");
 });
 
-test("HTTP LAN login and logout work when crypto.randomUUID is unavailable", async () => {
-  const client = apiHarness(new Response(JSON.stringify({ user: { username: "ARTEX" } })));
+test("HTTP LAN login and logout work when crypto.randomUUID is unavailable", async (t) => {
+  const client = apiHarness(t, new Response(JSON.stringify({ user: { username: "ARTEX" } })));
+  replaceProperty(t, crypto, "randomUUID", undefined);
   await client.auth.signedIn();
-  const loginEpoch = client.storage.get("artex_session_epoch");
+  const loginEpoch = localStorage.getItem("artex_session_epoch");
   assert.ok(loginEpoch);
-  assert.equal(client.storage.has("artex_token"), false);
+  assert.equal(localStorage.getItem("artex_token"), null);
   await client.auth.logout();
-  assert.ok(client.storage.get("artex_session_epoch"));
-  assert.notEqual(client.storage.get("artex_session_epoch"), loginEpoch);
+  assert.ok(localStorage.getItem("artex_session_epoch"));
+  assert.notEqual(localStorage.getItem("artex_session_epoch"), loginEpoch);
   assert.equal(client.auth.getCurrentUser(), null);
 });
 
-test("case export selection retains raw IDs and optional originals without leaking filtered scope", async () => {
-  const client = apiHarness(new Response("report"));
+test("case export selection retains raw IDs and optional originals without leaking filtered scope", async (t) => {
+  const client = apiHarness(t, new Response("report"));
   await client.api.exportFindings({
     format: "md-single",
     scope: "selected",
@@ -567,8 +516,8 @@ test("case export selection retains raw IDs and optional originals without leaki
   assert.equal(params.has("asset_scope"), false);
 });
 
-test("approval pages serialize trimmed literal search and canonical UTC date filters for both scopes", async () => {
-  const client = apiHarness(() => new Response(JSON.stringify({ items: [], total: 0 })));
+test("approval pages serialize trimmed literal search and canonical UTC date filters for both scopes", async (t) => {
+  const client = apiHarness(t, () => new Response(JSON.stringify({ items: [], total: 0 })));
   const filter = {
     status: "denied",
     decision_source: "manual",

@@ -1,19 +1,17 @@
 package db
 
 import (
-	"database/sql"
+	"context"
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/testpg"
 )
 
 func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
-	dsn := testDSN(t)
-	d, err := Open(dsn)
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
-	defer d.Close()
+	dsn := testpg.RequireDSN(t)
+	d := openTestDBAt(t, dsn)
 
 	suffix := time.Now().UnixNano()
 	first, err := d.SaveProfile(&LLMProfile{
@@ -105,14 +103,10 @@ func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
 }
 
 func TestDeleteProfileLocksNonTaskReferencesBeforeProfile(t *testing.T) {
-	dsn := testDSN(t)
+	dsn := testpg.RequireDSN(t)
 
 	t.Run("agent", func(t *testing.T) {
-		d, err := Open(dsn)
-		if err != nil {
-			t.Skipf("postgres unavailable (%v) - skipping", err)
-		}
-		defer d.Close()
+		d := openTestDBAt(t, dsn)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -165,11 +159,7 @@ func TestDeleteProfileLocksNonTaskReferencesBeforeProfile(t *testing.T) {
 	})
 
 	t.Run("conversation", func(t *testing.T) {
-		d, err := Open(dsn)
-		if err != nil {
-			t.Skipf("postgres unavailable (%v) - skipping", err)
-		}
-		defer d.Close()
+		d := openTestDBAt(t, dsn)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -218,14 +208,10 @@ func TestDeleteProfileLocksNonTaskReferencesBeforeProfile(t *testing.T) {
 }
 
 func TestNonTaskProfileMutationsLockReferenceBeforeProfile(t *testing.T) {
-	dsn := testDSN(t)
+	dsn := testpg.RequireDSN(t)
 
 	t.Run("agent", func(t *testing.T) {
-		d, err := Open(dsn)
-		if err != nil {
-			t.Skipf("postgres unavailable (%v) - skipping", err)
-		}
-		defer d.Close()
+		d := openTestDBAt(t, dsn)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -269,11 +255,7 @@ func TestNonTaskProfileMutationsLockReferenceBeforeProfile(t *testing.T) {
 	})
 
 	t.Run("conversation", func(t *testing.T) {
-		d, err := Open(dsn)
-		if err != nil {
-			t.Skipf("postgres unavailable (%v) - skipping", err)
-		}
-		defer d.Close()
+		d := openTestDBAt(t, dsn)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -318,12 +300,8 @@ func TestNonTaskProfileMutationsLockReferenceBeforeProfile(t *testing.T) {
 }
 
 func TestCreateConversationAndDeleteProfileDoNotDeadlock(t *testing.T) {
-	dsn := testDSN(t)
-	d, err := Open(dsn)
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
-	defer d.Close()
+	dsn := testpg.RequireDSN(t)
+	d := openTestDBAt(t, dsn)
 
 	suffix := time.Now().UnixNano()
 	profileID, err := d.SaveProfile(&LLMProfile{
@@ -398,12 +376,8 @@ func TestCreateConversationAndDeleteProfileDoNotDeadlock(t *testing.T) {
 }
 
 func TestDeleteProfileRetriesReferenceCommittedAfterInitialScan(t *testing.T) {
-	dsn := testDSN(t)
-	d, err := Open(dsn)
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
-	defer d.Close()
+	dsn := testpg.RequireDSN(t)
+	d := openTestDBAt(t, dsn)
 
 	suffix := time.Now().UnixNano()
 	profileID, err := d.SaveProfile(&LLMProfile{
@@ -465,13 +439,9 @@ VALUES ($1,$2,0)`, task.ID, profileID); err != nil {
 
 func openSingleConnectionTestDB(t *testing.T, dsn string) (*DB, int) {
 	t.Helper()
-	sqlDB, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sqlDB := testpg.OpenSQL(t, dsn)
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
 	if _, err := sqlDB.Exec(`SET statement_timeout='10s'`); err != nil {
 		t.Fatal(err)
 	}
@@ -483,23 +453,26 @@ func openSingleConnectionTestDB(t *testing.T, dsn string) (*DB, int) {
 }
 
 func waitForBackendBlock(observer *DB, pid int, done <-chan error) error {
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
 		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for backend %d to block: %w", pid, ctx.Err())
 		case err := <-done:
-			return fmt.Errorf("mutation returned before reaching the expected reference-row lock: %v", err)
-		default:
+			return fmt.Errorf("backend %d returned before blocking: %v", pid, err)
+		case <-tick.C:
+			var blocked bool
+			if err := observer.QueryRowContext(ctx, "SELECT cardinality(pg_blocking_pids($1)) > 0", pid).Scan(&blocked); err != nil {
+				return err
+			}
+			if blocked {
+				return nil
+			}
 		}
-		var blockers int
-		if err := observer.QueryRow(`SELECT cardinality(pg_blocking_pids($1))`, pid).Scan(&blockers); err != nil {
-			return err
-		}
-		if blockers > 0 {
-			return nil
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	return fmt.Errorf("backend %d did not block within 5s", pid)
 }
 
 func assertProfilesUnlocked(t *testing.T, d *DB, profileIDs ...int64) {

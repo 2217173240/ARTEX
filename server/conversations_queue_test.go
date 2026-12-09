@@ -2,24 +2,14 @@ package server
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
-
-	"github.com/Autumn-27/artex/db"
 )
 
 func caseReviewQueueFixture(t *testing.T) (*Server, context.CancelFunc, []int64) {
 	t.Helper()
 	// Queue tests must never fall back to the user's configured database.
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pg := openServerTestDB(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{ctx: ctx, m: &Manager{pg: pg},
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{},

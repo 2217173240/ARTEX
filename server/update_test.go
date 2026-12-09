@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -18,11 +19,15 @@ func newTestCache(fetch func(context.Context, *http.Client) (*selfupdate.Release
 	return &releaseCache{fetch: fetch}
 }
 
+func cacheReleaseTag(patch int) string {
+	return fmt.Sprintf("v1.0.%d", patch)
+}
+
 func TestReleaseCacheServesFromCache(t *testing.T) {
 	calls := 0
 	c := newTestCache(func(context.Context, *http.Client) (*selfupdate.Release, error) {
 		calls++
-		return &selfupdate.Release{TagName: "v0.3.8"}, nil
+		return &selfupdate.Release{TagName: cacheReleaseTag(calls)}, nil
 	})
 
 	for range 5 {
@@ -30,7 +35,7 @@ func TestReleaseCacheServesFromCache(t *testing.T) {
 		if err != nil {
 			t.Fatalf("get: %v", err)
 		}
-		if rel.TagName != "v0.3.8" {
+		if rel.TagName != cacheReleaseTag(1) {
 			t.Fatalf("TagName = %q", rel.TagName)
 		}
 	}
@@ -43,7 +48,7 @@ func TestReleaseCacheForceBypasses(t *testing.T) {
 	calls := 0
 	c := newTestCache(func(context.Context, *http.Client) (*selfupdate.Release, error) {
 		calls++
-		return &selfupdate.Release{TagName: "v0.3.8"}, nil
+		return &selfupdate.Release{TagName: cacheReleaseTag(calls)}, nil
 	})
 
 	if _, err := c.get(t.Context(), nil, false); err != nil {
@@ -62,7 +67,7 @@ func TestReleaseCacheExpiresAfterTTL(t *testing.T) {
 	calls := 0
 	c := newTestCache(func(context.Context, *http.Client) (*selfupdate.Release, error) {
 		calls++
-		return &selfupdate.Release{TagName: "v0.3.8"}, nil
+		return &selfupdate.Release{TagName: cacheReleaseTag(calls)}, nil
 	})
 
 	if _, err := c.get(t.Context(), nil, false); err != nil {
@@ -110,7 +115,7 @@ func TestReleaseCacheUsesShorterTTLForErrors(t *testing.T) {
 }
 
 func TestReleaseCacheDoesNotPoisonOnCallerCancel(t *testing.T) {
-	good := &selfupdate.Release{TagName: "v0.3.8"}
+	good := &selfupdate.Release{TagName: cacheReleaseTag(1)}
 	c := newTestCache(func(ctx context.Context, _ *http.Client) (*selfupdate.Release, error) {
 		return good, nil
 	})
@@ -136,7 +141,7 @@ func TestReleaseCacheDoesNotPoisonOnCallerCancel(t *testing.T) {
 	if c.err != nil {
 		t.Fatalf("取消错误不应写进缓存，得到 %v", c.err)
 	}
-	if c.rel == nil || c.rel.TagName != "v0.3.8" {
+	if c.rel == nil || c.rel.TagName != good.TagName {
 		t.Fatalf("缓存应保留上一次的好结果，得到 %+v", c.rel)
 	}
 
@@ -149,7 +154,7 @@ func TestReleaseCacheDoesNotPoisonOnCallerCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("取消之后的正常请求不应报错: %v", err)
 	}
-	if rel == nil || rel.TagName != "v0.3.8" {
+	if rel == nil || rel.TagName != good.TagName {
 		t.Fatalf("应拿到正常结果，得到 %+v", rel)
 	}
 }

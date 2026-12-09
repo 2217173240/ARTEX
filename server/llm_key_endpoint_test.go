@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
@@ -163,15 +162,7 @@ func TestLLMGlobalEndpointGuard(t *testing.T) {
 }
 
 func TestLLMProfileEndpointGuardPostgres(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("ARTEX_PG_DSN required for isolated PostgreSQL integration")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pg.Close() })
+	pg := openServerTestDB(t)
 	pid, err := pg.SaveProfile(&db.LLMProfile{Name: "r42-endpoint-binding", Format: "openai", Model: "model", BaseURL: "https://saved.example/v1", APIKey: "profile-key"})
 	if err != nil {
 		t.Fatal(err)

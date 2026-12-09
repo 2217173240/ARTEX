@@ -63,7 +63,7 @@ func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
 			var result any
 			switch req.Method {
 			case "initialize":
-				result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "test", "version": "1"}}
+				result = map[string]any{"protocolVersion": LegacySSEProtocolVersion, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "test", "version": "1"}}
 			case "tools/list":
 				result = map[string]any{"tools": []any{map[string]any{"name": "echo", "description": "echo input", "inputSchema": map[string]any{"type": "object"}}}}
 			case "tools/call":
@@ -167,7 +167,7 @@ func TestLegacySSECloseUnblocksPendingCall(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.WriteHeader(http.StatusAccepted)
 		if req.Method == "initialize" {
-			raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
+			raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": LegacySSEProtocolVersion}})
 			messages <- raw
 			return
 		}

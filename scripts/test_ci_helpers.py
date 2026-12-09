@@ -193,11 +193,20 @@ class TestStructuralLessonsParity(unittest.TestCase):
         local_pg = (root / "scripts/test-pg-local.sh").read_text(encoding="utf-8")
         makefile = (root / "Makefile").read_text(encoding="utf-8")
 
-        import re
-        ci_dsns = set(re.findall(r"\bARTEX_[A-Z0-9_]*DSN\b", quality_yml + "\n" + ci_backend))
-        self.assertGreaterEqual(len(ci_dsns), 9, f"unexpected CI DSN set: {sorted(ci_dsns)}")
-        for var in sorted(ci_dsns):
-            self.assertIn(f"export {var}=", local_pg, f"scripts/test-pg-local.sh must export CI var {var}")
+        dsns = {"ARTEX_PG_DSN", "ARTEX_TEST_PG_ADMIN_DSN"}
+        for source in (ci_backend, local_pg):
+            self.assertEqual(set(re.findall(r"\bARTEX_[A-Z0-9_]*DSN\b", source)), dsns)
+        for var in dsns:
+            self.assertIn(f"export {var}=", local_pg)
+        self.assertIn("export ARTEX_TEST_PG_REQUIRED=1", local_pg)
+        self.assertIn('ARTEX_TEST_PG_REQUIRED="1"', ci_backend)
+        self.assertIn('ARTEX_TEST_PG_REQUIRED: "1"', quality_yml)
+        self.assertIn('ARTEX_TEST_PG_ADMIN_DSN:', quality_yml)
+        for rel in gate_integrity.list_repo_files(root):
+            if rel.endswith("_test.go") or rel == ".github/workflows/quality.yml":
+                path = root / rel
+                if path.is_file():
+                    self.assertNotRegex(path.read_text(), r"\bARTEX_[A-Z0-9_]+_TEST_[A-Z0-9_]*DSN\b", rel)
 
         self.assertIn("export ARTEX_CONFIG=/dev/null", local_pg)
         self.assertIn("-p 1", local_pg)
@@ -505,6 +514,22 @@ class TestStructuralLessonsParity(unittest.TestCase):
             for filename in ("pending.go", "ignored.go"):
                 (repo / filename).write_text("package example //nolint:stylecheck\n", encoding="utf-8")
             self.assertEqual(gate_integrity.count_suppressions(repo)["nolint"], 1)
+
+    def test_fixture_invariants_identify_offending_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            files = {
+                "contributor.env": "ARTEX_SAMPLE_" + "TEST_ADMIN_DSN=unused",
+                "web/src/lib/nested/component.test.mjs": "import vm from 'node:vm'",
+                gate_integrity.PG_FIXTURE: 'package testpg\nfunc broken(t testing.TB) { t.Skip("missing") }',
+            }
+            for rel, content in files.items():
+                path = repo / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            errors = gate_integrity.check_meta_gate_invariants(repo)
+            for rel in files:
+                self.assertTrue(any(error.startswith(rel + ":") for error in errors), rel)
 
     def test_gate_integrity_passes_repo_and_blocks_tampering(self):
         root = pathlib.Path(__file__).resolve().parents[1]

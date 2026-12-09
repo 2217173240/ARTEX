@@ -34,10 +34,7 @@ func TestCompanyScopeInputsAcceptStructuredAndLegacyRules(t *testing.T) {
 }
 
 func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 
 	stamp := time.Now().UnixNano()
@@ -74,10 +71,7 @@ func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.
 }
 
 func TestDeleteCompanyRefreshesLiveTaskCompanyIDs(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 
 	companyID, _, err := m.pg.Companies().UpsertCompany(
@@ -115,10 +109,7 @@ func TestDeleteCompanyRefreshesLiveTaskCompanyIDs(t *testing.T) {
 }
 
 func TestCompanyScopeHTTPErrorClassificationAndBounds(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	s := &Server{m: m}
 
@@ -189,10 +180,7 @@ func TestCompanyScopeHTTPErrorClassificationAndBounds(t *testing.T) {
 }
 
 func TestListAssetsClassifiesValidationAndDatabaseErrors(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	s := &Server{m: m}
 
@@ -215,10 +203,7 @@ func TestListAssetsClassifiesValidationAndDatabaseErrors(t *testing.T) {
 }
 
 func TestDeleteCompanyRejectsBadJSONAndReportsMissing(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	s := &Server{m: m}
 
@@ -254,10 +239,7 @@ func TestDeleteCompanyRejectsBadJSONAndReportsMissing(t *testing.T) {
 }
 
 func TestCompanyScopeSystemFailureIsHTTP500(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	s := &Server{m: m}
 	if err := m.pg.Close(); err != nil {

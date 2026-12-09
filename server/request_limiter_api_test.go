@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -25,18 +24,10 @@ import (
 // resolve the user's config file or ordinary database environment implicitly.
 func requestLimiterAPIFixture(t *testing.T) (*Server, *db.DB) {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_RATE_TEST_PG_DSN")
-	if dsn == "" {
-		t.Skip("explicit disposable ARTEX_RATE_TEST_PG_DSN required")
-	}
+	d := openIsolatedServerTestDB(t, "rate")
 	t.Setenv("ARTEX_CONFIG", "/dev/null")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
-	d, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}

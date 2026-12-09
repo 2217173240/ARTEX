@@ -5,24 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 )
 
 func TestCustomToolTestEndpointAppliesRules(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	d, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openServerTestDB(t)
 
 	marker := "panel-test-marker-r59"
 	rule, err := d.CreateInterceptRule("test-endpoint deny", "tool_input", "string", marker, "deny",

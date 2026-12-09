@@ -3,15 +3,16 @@ package db
 import (
 	"strconv"
 	"testing"
+
+	"github.com/Autumn-27/artex/internal/testpg"
 )
 
 func TestTaskLLMRecordGuard(t *testing.T) {
-	dsn := testDSN(t)
-	d, err := Open(dsn)
-	if err != nil {
+	dsn := testpg.RequireDSN(t)
+	d := openTestDBAt(t, dsn)
+	if err := d.EnsureLLMRecordsTable(); err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
 	newTask := func(t *testing.T) *Task {
 		t.Helper()
 		task, err := d.CreateTask("body guard", "local database regression", nil, 0, 0)

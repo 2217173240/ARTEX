@@ -140,10 +140,7 @@ type sideHTTPFixture struct {
 
 func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: []byte("btw-test-signing-key-only-32bytes-fixture"), chatBusy: map[string]bool{}}
 	s.initSideQuestions()
@@ -210,19 +207,16 @@ func decodeSide(t *testing.T, w *httptest.ResponseRecorder) sidequestion.Exchang
 }
 func waitSide(t *testing.T, d *db.DB, id, status string) *sidequestion.Exchange {
 	t.Helper()
-	until := time.Now().Add(3 * time.Second)
-	for time.Now().Before(until) {
-		e, err := d.SideRequest(t.Context(), id)
+	var exchange *sidequestion.Exchange
+	waitForCondition(t, 3*time.Second, "side request "+id+" to reach "+status, func() bool {
+		var err error
+		exchange, err = d.SideRequest(t.Context(), id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if e != nil && e.Status == status {
-			return e
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("side %s did not reach %s", id, status)
-	return nil
+		return exchange != nil && exchange.Status == status
+	})
+	return exchange
 }
 
 func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {

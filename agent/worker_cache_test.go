@@ -3,17 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
-	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 )
 
@@ -111,31 +106,7 @@ func TestWorkerSystemPromptSplitBoundary(t *testing.T) {
 }
 
 func TestWorkerSessionAttachesAnthropicCacheControl(t *testing.T) {
-	var (
-		mu     sync.Mutex
-		bodies []map[string]any
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		var m map[string]any
-		_ = json.Unmarshal(raw, &m)
-		mu.Lock()
-		bodies = append(bodies, m)
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`))
-	}))
-	defer srv.Close()
-
-	prov, err := llm.NewProvider(llm.Config{
-		Format:  llm.FormatAnthropic,
-		BaseURL: srv.URL,
-		APIKey:  "test-key",
-		Model:   "claude-sonnet-4-5",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	prov, firstRequest := newAnthropicCapture(t)
 
 	workDir := t.TempDir()
 	runDir := ensureRunDir(workDir, 7, 42)
@@ -162,14 +133,10 @@ func TestWorkerSessionAttachesAnthropicCacheControl(t *testing.T) {
 		t.Fatalf("captureRunSession failed: %v", err)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(bodies) == 0 {
-		t.Fatal("expected at least 1 Anthropic API request")
-	}
-	sysBlocks, ok := bodies[0]["system"].([]any)
+	systemField := firstRequest()["system"]
+	sysBlocks, ok := systemField.([]any)
 	if !ok || len(sysBlocks) != 2 {
-		t.Fatalf("expected 2 system blocks (cached prefix + dynamic per-intent suffix), got %#v", bodies[0]["system"])
+		t.Fatalf("expected 2 system blocks (cached prefix + dynamic per-intent suffix), got %#v", systemField)
 	}
 	b0, _ := sysBlocks[0].(map[string]any)
 	b1, _ := sysBlocks[1].(map[string]any)

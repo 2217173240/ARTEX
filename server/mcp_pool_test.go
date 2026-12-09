@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -94,51 +95,53 @@ func TestMCPClientPoolReusesClientAcrossAcquires(t *testing.T) {
 
 func TestMCPClientPoolDeduplicatesConcurrentAcquires(t *testing.T) {
 	t.Parallel()
-	pool := newMCPClientPool()
-	var dials atomic.Int32
-	dialEntered := make(chan struct{})
-	releaseDial := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		pool := newMCPClientPool()
+		var dials atomic.Int32
+		dialEntered := make(chan struct{})
+		releaseDial := make(chan struct{})
 
-	pool.setupFn = func(ctx context.Context, pg *db.DB, id, revision int64, budget time.Duration) (mcpClient, []actool.CoreTool, error) {
-		if dials.Add(1) == 1 {
-			close(dialEntered)
-		}
-		<-releaseDial
-		return &fakePoolMCPClient{id: id, rev: revision}, []actool.CoreTool{fakePoolTool("mcp__srv__tool")}, nil
-	}
-	pool.authFn = func(context.Context, *db.DB, int64, int64) error { return nil }
-
-	pg := &db.DB{}
-	const workers = 6
-	errs := make(chan error, workers)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func() {
-			defer wg.Done()
-			ts, err := pool.acquire(context.Background(), pg, 7, 3, time.Second)
-			if err == nil && len(ts) != 1 {
-				err = fmt.Errorf("expected 1 tool, got %d", len(ts))
+		pool.setupFn = func(ctx context.Context, pg *db.DB, id, revision int64, budget time.Duration) (mcpClient, []actool.CoreTool, error) {
+			if dials.Add(1) == 1 {
+				close(dialEntered)
 			}
-			errs <- err
-		}()
-	}
-
-	<-dialEntered
-	time.Sleep(20 * time.Millisecond)
-	close(releaseDial)
-	wg.Wait()
-	close(errs)
-
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("concurrent acquire failed: %v", err)
+			<-releaseDial
+			return &fakePoolMCPClient{id: id, rev: revision}, []actool.CoreTool{fakePoolTool("mcp__srv__tool")}, nil
 		}
-	}
-	if dials.Load() != 1 {
-		t.Fatalf("concurrent acquires dialed %d times, want 1", dials.Load())
-	}
-	pool.closeForDB(pg)
+		pool.authFn = func(context.Context, *db.DB, int64, int64) error { return nil }
+
+		pg := &db.DB{}
+		const workers = 6
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				ts, err := pool.acquire(context.Background(), pg, 7, 3, time.Second)
+				if err == nil && len(ts) != 1 {
+					err = fmt.Errorf("expected 1 tool, got %d", len(ts))
+				}
+				errs <- err
+			}()
+		}
+
+		<-dialEntered
+		synctest.Wait()
+		close(releaseDial)
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent acquire failed: %v", err)
+			}
+		}
+		if dials.Load() != 1 {
+			t.Fatalf("concurrent acquires dialed %d times, want 1", dials.Load())
+		}
+		pool.closeForDB(pg)
+	})
 }
 
 func TestMCPClientPoolDoesNotCacheFailureAndRecovers(t *testing.T) {

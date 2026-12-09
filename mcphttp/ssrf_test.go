@@ -159,7 +159,7 @@ func TestSSRFDialerBlocksRebindingAndAllowsLocalhost(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"local-mcp","version":"1"}}`),
+			Result:  json.RawMessage(`{"protocolVersion":"` + ProtocolVersion + `","capabilities":{},"serverInfo":{"name":"local-mcp","version":"1"}}`),
 		})
 	}))
 	defer srv.Close()

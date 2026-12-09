@@ -2,15 +2,14 @@ package guard
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/testpg"
 )
 
 // This opt-in regression uses only session-local temporary tables on an
@@ -18,20 +17,9 @@ import (
 // changes public tables, even if the supplied database already has a schema.
 func interceptConfigTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_INTERCEPT_TEST_DSN")
-	if dsn == "" {
-		t.Skip("set ARTEX_INTERCEPT_TEST_DSN to an isolated local PostgreSQL database")
-	}
-	conn, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := testpg.OpenSQL(t, testpg.RequireDSN(t))
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
-	t.Cleanup(func() { _ = conn.Close() })
-	if err := conn.Ping(); err != nil {
-		t.Fatal(err)
-	}
 	d := &db.DB{DB: conn}
 	if _, err := d.Exec(`SET search_path TO pg_temp`); err != nil {
 		t.Fatal(err)

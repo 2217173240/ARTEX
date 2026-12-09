@@ -29,8 +29,13 @@ import (
 )
 
 const (
-	protocolVersion          = "2025-06-18"
-	legacySSEProtocolVersion = "2024-11-05"
+	// ProtocolVersion is the current Streamable HTTP MCP protocol version supported by mcphttp.
+	ProtocolVersion = "2025-06-18"
+	// LegacySSEProtocolVersion is the legacy HTTP+SSE MCP protocol version supported by mcphttp.
+	LegacySSEProtocolVersion = "2024-11-05"
+
+	protocolVersion          = ProtocolVersion
+	legacySSEProtocolVersion = LegacySSEProtocolVersion
 	// mcpMaxRPCBytes caps a single SSE line or JSON-RPC event payload from an MCP server.
 	mcpMaxRPCBytes = 8 * 1024 * 1024
 )

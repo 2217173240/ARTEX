@@ -43,7 +43,7 @@ func newResultServer(t *testing.T, outputSchema string, result string) *resultSe
 		w.Header().Set("Content-Type", "application/json")
 		switch req.Method {
 		case "initialize":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}`, req.ID)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"`+ProtocolVersion+`","capabilities":{"tools":{}}}}`, req.ID)
 		case "tools/list":
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"t","inputSchema":{"type":"object"}%s}]}}`, req.ID, schema)
 		case "tools/call":

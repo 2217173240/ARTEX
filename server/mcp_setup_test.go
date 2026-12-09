@@ -17,28 +17,10 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-func setupTestMCP(t *testing.T, pg *db.DB, row *db.MCPServer) *db.MCPServer {
-	t.Helper()
-	row.Name = fmt.Sprintf("setup-%d", time.Now().UnixNano())
-	if _, err := pg.SaveMCP(row); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := pg.DeleteMCP(row.ID); err != nil {
-			t.Error(err)
-		}
-	})
-	approved, err := pg.SetMCPApproval(row.ID, row.Revision, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return approved
-}
-
 func TestMCPSetupBoundsUnresponsiveProcess(t *testing.T) {
 	for _, mode := range []string{"deadline", "parent_cancel"} {
 		t.Run(mode, func(t *testing.T) {
-			pg := mcpPolicyServer(t).m.pg
+			pg := openIsolatedServerTestDB(t, "mcp")
 			sh, err := exec.LookPath("sh")
 			if err != nil {
 				t.Skip("real sh executable required")
@@ -138,7 +120,7 @@ func TestMCPSetupOfficialServerSurvivesSetupCancellation(t *testing.T) {
 					t.Skip("official SDK SSE service not configured")
 				}
 			}
-			pg := mcpPolicyServer(t).m.pg
+			pg := openIsolatedServerTestDB(t, "mcp")
 			command := row.Command
 			commandPath := ""
 			if transport == "stdio" {

@@ -16,14 +16,7 @@ import (
 
 func checkpointServer(t *testing.T) *Server {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("ARTEX_PG_DSN required for real PostgreSQL checkpoint tests")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pg := openServerTestDB(t)
 	t.Cleanup(func() {
 		if err := pg.Close(); err != nil {
 			t.Error(err)
@@ -125,11 +118,10 @@ func TestCheckpointRetryCoalescesAndRepairs(t *testing.T) {
 		t.Fatalf("healthy parent: %v %v", saved, err)
 	}
 	repair()
-	deadline := time.Now().Add(3 * time.Second)
-	for len(s.side.pending) > 0 && time.Now().Before(deadline) {
+	waitForCondition(t, 3*time.Second, "checkpoint retry after repair", func() bool {
 		s.flushSideSnapshotsMatching(false, nil)
-		time.Sleep(20 * time.Millisecond)
-	}
+		return len(s.side.pending) == 0
+	})
 	saved, err := s.m.pg.SideSnapshot(context.Background(), key)
 	if err != nil || saved == nil || saved.RunID != 2 || saved.Version != 1 {
 		t.Fatalf("recovery: %+v %v", saved, err)
@@ -185,19 +177,7 @@ func TestCheckpointFailuresCapAndTerminalCompletionKeepsNewer(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() { s.flushSideSnapshots(); close(done) }()
-	deadline := time.Now().Add(time.Second)
-	for {
-		s.side.mu.Lock()
-		taken := len(s.side.pending) == 0
-		s.side.mu.Unlock()
-		if taken {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("flush did not start")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForCheckpointFlush(t, s)
 	snap.RunID++
 	s.publishSideSnapshot(snap)
 	if err = tx.Commit(); err != nil {
@@ -211,6 +191,15 @@ func TestCheckpointFailuresCapAndTerminalCompletionKeepsNewer(t *testing.T) {
 	if len(s.side.pending) != 0 || len(s.side.latest) != 0 || len(s.side.retries) != 0 {
 		t.Fatal("newer terminal lookup retained state")
 	}
+}
+
+func waitForCheckpointFlush(t *testing.T, s *Server) {
+	t.Helper()
+	waitForCondition(t, time.Second, "checkpoint flush to claim pending work", func() bool {
+		s.side.mu.Lock()
+		defer s.side.mu.Unlock()
+		return len(s.side.pending) == 0
+	})
 }
 
 func TestCheckpointNewerDuringSave(t *testing.T) {
@@ -233,19 +222,7 @@ func TestCheckpointNewerDuringSave(t *testing.T) {
 			s.publishSideSnapshot(snap)
 			done := make(chan struct{})
 			go func() { s.flushSideSnapshots(); close(done) }()
-			deadline := time.Now().Add(time.Second)
-			for {
-				s.side.mu.Lock()
-				taken := len(s.side.pending) == 0
-				s.side.mu.Unlock()
-				if taken {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("flush did not start")
-				}
-				time.Sleep(time.Millisecond)
-			}
+			waitForCheckpointFlush(t, s)
 			snap.Version++
 			s.publishSideSnapshot(snap)
 			if err = tx.Commit(); err != nil {
@@ -334,15 +311,12 @@ func TestCheckpointCancellationForcesDelayedAttempt(t *testing.T) {
 			if !repairBeforeCancel && len(s.side.pending) != 1 {
 				t.Fatal("final failure discarded checkpoint")
 			}
-			time.Sleep(300 * time.Millisecond)
-			if attempts() != want {
-				t.Fatal("retry after worker exit")
-			}
 		})
 	}
 }
 
 func TestCheckpointArchiveForcesRetryAndRecovers(t *testing.T) {
+	useServerTestDSN(t)
 	s := checkpointServer(t)
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

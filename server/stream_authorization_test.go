@@ -7,12 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/testpg"
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
@@ -21,31 +20,7 @@ import (
 // Every fixture owns its database; no developer credential or task is modified.
 func streamAuthFixture(t *testing.T) *Server {
 	t.Helper()
-	raw := os.Getenv("ARTEX_SSE_TEST_ADMIN_DSN")
-	if raw == "" {
-		t.Skip("ARTEX_SSE_TEST_ADMIN_DSN required for disposable SSE integration database")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		t.Fatal("SSE admin DSN must be a PostgreSQL URL")
-	}
-	admin, err := sql.Open("pgx", raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("artex_sse_%d", time.Now().UnixNano())
-	if _, err := admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`); err != nil {
-			t.Error(err)
-		}
-		admin.Close()
-	})
-	u.Path, u.RawPath = "/"+name, ""
-	t.Setenv("ARTEX_PG_DSN", u.String())
+	t.Setenv(testpg.EnvDSN, testpg.CreateTempDB(t, "sse"))
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)

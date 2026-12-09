@@ -5,30 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
-func mcpPolicyDB(t *testing.T) *DB {
-	t.Helper()
-	dsn := os.Getenv("ARTEX_MCP_TEST_DSN")
-	if dsn == "" {
-		dsn = os.Getenv("ARTEX_PG_DSN")
-	}
-	if dsn == "" {
-		t.Skip("explicit isolated ARTEX_MCP_TEST_DSN required")
-	}
-	d, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
-	return d
-}
 func TestMCPRevisionApprovalLifecycle(t *testing.T) {
-	d := mcpPolicyDB(t)
+	d := openTestDB(t)
 	for _, transport := range []string{"stdio", "http", "sse"} {
 		t.Run(transport, func(t *testing.T) {
 			m := &MCPServer{Name: fmt.Sprintf("r19-%s-%d", transport, time.Now().UnixNano()), Transport: transport, Command: "never-executed", Args: json.RawMessage(`["with spaces"]`), Env: json.RawMessage(`{"TOKEN":"fixture","A":"1"}`), URL: "http://127.0.0.1:1", Enabled: true, Approved: true, ApprovedRevision: 1}
@@ -120,7 +103,7 @@ func TestMCPRevisionApprovalLifecycle(t *testing.T) {
 	}
 }
 func TestMCPSecurityFieldsRevoke(t *testing.T) {
-	d := mcpPolicyDB(t)
+	d := openTestDB(t)
 	changes := map[string]func(*MCPServer){"name": func(m *MCPServer) { m.Name += "x" }, "transport": func(m *MCPServer) { m.Transport = "sse" }, "command": func(m *MCPServer) { m.Command = "other" }, "args": func(m *MCPServer) { m.Args = json.RawMessage(`["new"]`) }, "env": func(m *MCPServer) { m.Env = json.RawMessage(`{"TOKEN":"new"}`) }, "url": func(m *MCPServer) { m.URL += "/new" }, "insecure": func(m *MCPServer) { m.Insecure = true }}
 	for field, change := range changes {
 		t.Run(field, func(t *testing.T) {
@@ -150,7 +133,7 @@ func TestMCPSecurityFieldsRevoke(t *testing.T) {
 }
 
 func TestMCPLegacyMigrationPreservesDataWithoutApproval(t *testing.T) {
-	d := mcpPolicyDB(t)
+	d := openTestDB(t)
 	tx, err := d.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +178,7 @@ func TestMCPLegacyMigrationPreservesDataWithoutApproval(t *testing.T) {
 	}
 }
 func TestMCPConcurrentApprovalAndChange(t *testing.T) {
-	d := mcpPolicyDB(t)
+	d := openTestDB(t)
 	m := &MCPServer{Name: fmt.Sprintf("r19-race-%d", time.Now().UnixNano()), Transport: "http", URL: "http://127.0.0.1:1"}
 	if _, err := d.SaveMCP(m); err != nil {
 		t.Fatal(err)
@@ -234,7 +217,7 @@ func TestMCPConcurrentApprovalAndChange(t *testing.T) {
 }
 
 func TestMCPAuthorizationCancellationWhenPoolExhausted(t *testing.T) {
-	d := mcpPolicyDB(t)
+	d := openTestDB(t)
 	d.SetMaxOpenConns(1)
 	conn, err := d.Conn(context.Background())
 	if err != nil {
@@ -250,7 +233,7 @@ func TestMCPAuthorizationCancellationWhenPoolExhausted(t *testing.T) {
 	}
 }
 func TestMCPApprovalCancellationWhileRowLocked(t *testing.T) {
-	d := mcpPolicyDB(t)
+	d := openTestDB(t)
 	m := &MCPServer{Name: fmt.Sprintf("r19-lock-%d", time.Now().UnixNano()), Transport: "http"}
 	if _, err := d.SaveMCP(m); err != nil {
 		t.Fatal(err)
@@ -313,7 +296,7 @@ func TestMCPStringCollectionsRejectNullMembers(t *testing.T) {
 	}
 }
 func TestMCPNullMemberSavePreservesApprovedCredentials(t *testing.T) {
-	d := mcpPolicyDB(t)
+	d := openTestDB(t)
 	m := &MCPServer{Name: fmt.Sprintf("r19-null-%d", time.Now().UnixNano()), Transport: "http", Args: json.RawMessage(`["keep"]`), Env: json.RawMessage(`{"TOKEN":"fixture-secret"}`)}
 	if _, err := d.SaveMCP(m); err != nil {
 		t.Fatal(err)

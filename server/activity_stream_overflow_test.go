@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,13 +17,7 @@ import (
 // 使用真实广播溢出前缀和 PostgreSQL 数据，经实际 HTTP 连接验证游标补偿。
 // 此测试组合两个真实边界，不声称通过 TCP 背压确定性触发 handler 的溢出。
 func TestActivityStreamReconnectAfterOverflowPrefix(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	task, err := m.CreateTask("SSE overflow declared fixture", "persisted replay fixture", nil, 0, 0)
 	if err != nil {

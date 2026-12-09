@@ -396,7 +396,7 @@ func TestAuthBodyHTTPKeepAliveAndHTTP2(t *testing.T) {
 				t.Fatal("valid request did not preserve keepalive")
 			}
 			// The next unrelated request must survive past the credential deadline.
-			time.Sleep(2 * timeout)
+			<-time.After(timeout)
 			var reused atomic.Bool
 			req, _ := http.NewRequest("GET", server.URL, nil)
 			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) }}))

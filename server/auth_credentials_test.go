@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -97,15 +96,7 @@ func TestJWTKeyConcurrentCreationPreservesSinglePrivateKey(t *testing.T) {
 }
 
 func TestAuthInitConcurrentOwnershipPG(t *testing.T) {
-	dsn := os.Getenv("ARTEX_AUTH_TEST_DSN")
-	if dsn == "" {
-		t.Skip("dedicated ARTEX_AUTH_TEST_DSN not configured")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pg.Close()
+	pg := openIsolatedServerTestDB(t, "auth")
 	if _, exists, err := pg.GetSetting(authPassKey); err != nil || exists {
 		t.Fatalf("fixture must have no admin password: exists=%v err=%v", exists, err)
 	}

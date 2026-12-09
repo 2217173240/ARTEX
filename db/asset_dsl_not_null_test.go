@@ -84,7 +84,6 @@ func TestBuildDSLExclusionAndOperators(t *testing.T) {
 // false, so a bare comparison would drop it.
 func TestQueryDSLExclusionKeepsAssetsWithoutTheField(t *testing.T) {
 	d, assets, _ := testSetup(t)
-	t.Cleanup(func() { d.Close() })
 
 	stamp := time.Now().UnixNano()
 	marker := fmt.Sprintf("excl%d.invalid", stamp)
@@ -128,7 +127,6 @@ func TestQueryDSLExclusionKeepsAssetsWithoutTheField(t *testing.T) {
 // used to compile to the equality and return exactly the excluded assets.
 func TestQueryDSLExclusionOnCompanyAndTask(t *testing.T) {
 	d, assets, _ := testSetup(t)
-	t.Cleanup(func() { d.Close() })
 
 	stamp := time.Now().UnixNano()
 	marker := fmt.Sprintf("exclid%d.invalid", stamp)

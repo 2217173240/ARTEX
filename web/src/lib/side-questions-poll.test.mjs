@@ -1,5 +1,6 @@
 import { act, createElement, useLayoutEffect } from "react";
 
+import { replaceProperty } from "../../test/property.mjs";
 import { mount } from "../../test/render.mjs";
 import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
@@ -47,10 +48,7 @@ async function sideQuestionsHarness(t, initialRunningItem) {
       this.readyState = TestEventSource.CLOSED;
     }
   }
-  globalThis.EventSource = TestEventSource;
-  t.after(() => {
-    delete globalThis.EventSource;
-  });
+  replaceProperty(t, globalThis, "EventSource", TestEventSource);
 
   function Probe() {
     const next = useSideQuestions("/api/conversations/1");

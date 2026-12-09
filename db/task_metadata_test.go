@@ -7,11 +7,7 @@ import (
 )
 
 func TestTaskPinOrderingAndRename(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 
 	suffix := time.Now().UnixNano()
 	first, err := d.CreateTask(fmt.Sprintf("task-pin-first-%d", suffix), "goal", nil, 0, 0)
@@ -33,8 +29,10 @@ func TestTaskPinOrderingAndRename(t *testing.T) {
 	if err != nil || first == nil || !first.Pinned || first.PinnedAt == nil {
 		t.Fatalf("pin first = %+v, %v", first, err)
 	}
-	firstPinnedAt := *first.PinnedAt
-	time.Sleep(5 * time.Millisecond)
+	var firstPinnedAt time.Time
+	if err := d.QueryRow(`UPDATE tasks SET pinned_at = pinned_at - interval '1 day' WHERE id=$1 RETURNING pinned_at`, first.ID).Scan(&firstPinnedAt); err != nil {
+		t.Fatal(err)
+	}
 	second, err = d.UpdateTask(second.ID, TaskPatch{Pinned: &pinned})
 	if err != nil || second == nil || !second.Pinned || second.PinnedAt == nil {
 		t.Fatalf("pin second = %+v, %v", second, err)
@@ -69,11 +67,7 @@ func TestTaskPinOrderingAndRename(t *testing.T) {
 }
 
 func TestDeleteConversationsReturnsExistingIDs(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 
 	first, err := d.CreateConversation("mainagent", "batch-delete-first", nil)
 	if err != nil {

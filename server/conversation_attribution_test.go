@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"strconv"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
 )
@@ -47,15 +45,7 @@ func TestTriggerAttributionTasklessContext(t *testing.T) {
 }
 
 func TestTriggerAttributionRealTaskLookup(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pg.Close()
+	pg := openServerTestDB(t)
 	task, err := pg.CreateTask("trigger attribution", "verify ownership", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

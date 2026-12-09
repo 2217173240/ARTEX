@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,13 +14,7 @@ import (
 // The task report summarises the task's own assets, not every asset in the
 // shared library.
 func TestReportCountsOnlyTheTaskAssets(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	mine, err := m.CreateTask("report mine", "goal", nil, 0, 0)
 	if err != nil {

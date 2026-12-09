@@ -1,20 +1,11 @@
 package db
 
 import (
-	"os"
 	"testing"
 )
 
 func TestDomainSuffixConstraintUpgradePG(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("ARTEX_PG_DSN required for PostgreSQL constraint upgrade test")
-	}
-	d, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d, dsn := openIsolatedTestDB(t, "asset_constraint")
 
 	const oldKinds = `('exact_domain','exact_ip','exact_url','fuzzy_domain','fuzzy_ip','fuzzy_url','cidr')`
 	if _, err := d.Exec(`

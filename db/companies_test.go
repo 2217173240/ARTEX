@@ -1,19 +1,16 @@
 package db
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/Autumn-27/artex/internal/testpg"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // cleanup helpers to remove test data
@@ -23,11 +20,7 @@ func cleanupCompany(d *DB, id int64) {
 }
 
 func TestCompanyUpsertAndGet(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	id, created, err := cs.UpsertCompany("Test Corp", "https://example.com/logo.png")
@@ -70,11 +63,7 @@ func TestCompanyUpsertAndGet(t *testing.T) {
 }
 
 func TestCreateCompanyWithScopeRejectsNormalizedDuplicate(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	stamp := time.Now().UnixNano()
@@ -109,15 +98,11 @@ func TestCreateCompanyWithScopeRejectsNormalizedDuplicate(t *testing.T) {
 }
 
 func TestCreateCompanyWithScopeRollsBackOnScopeWriteFailure(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	name := fmt.Sprintf("Atomic Create %d", time.Now().UnixNano())
-	_, _, _, _, _, err = cs.CreateCompanyWithScope(name, "", []ScopeInput{
+	_, _, _, _, _, err := cs.CreateCompanyWithScope(name, "", []ScopeInput{
 		{Kind: "keyword", Value: "invalid\x00postgres-text"},
 	}, "test")
 	if err == nil {
@@ -134,11 +119,7 @@ func TestCreateCompanyWithScopeRollsBackOnScopeWriteFailure(t *testing.T) {
 }
 
 func TestCompanyScope(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ScopeTestCorp", "")
@@ -172,11 +153,7 @@ func TestCompanyScope(t *testing.T) {
 }
 
 func TestCompanyScopeInvalid(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("InvalidScopeCorp", "")
@@ -201,11 +178,7 @@ func TestCompanyScopeInvalid(t *testing.T) {
 }
 
 func TestResolveCompany(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ResolveCorp", "")
@@ -242,11 +215,7 @@ func TestResolveCompany(t *testing.T) {
 }
 
 func TestUpdateScope(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("UpdateScopeCorp", "")
@@ -287,11 +256,7 @@ func TestUpdateScope(t *testing.T) {
 }
 
 func TestUpdateScopeRollsBackOnInsertFailure(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	name := fmt.Sprintf("Atomic Scope Update %d", time.Now().UnixNano())
@@ -322,11 +287,7 @@ func TestUpdateScopeRollsBackOnInsertFailure(t *testing.T) {
 }
 
 func TestDeleteCompany(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("DeleteMeCorp", "")
@@ -350,11 +311,7 @@ func TestDeleteCompany(t *testing.T) {
 }
 
 func TestDeleteCompanyWithAssetsDeletesBoth(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	stamp := time.Now().UnixNano()
@@ -397,11 +354,7 @@ RETURNING id`, domain, id).Scan(&assetID); err != nil {
 }
 
 func TestRecomputeAttribution(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 	as := d.Assets()
 
@@ -439,11 +392,7 @@ func TestRecomputeAttribution(t *testing.T) {
 }
 
 func TestListCompanies(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ListTestCorp", "")
@@ -467,41 +416,14 @@ func TestListCompanies(t *testing.T) {
 	}
 }
 
-// 批量读取回归仅使用显式 DSN，并为每个用例创建独立 schema。
 func companyListTestDB(t *testing.T) *DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_COMPANY_TEST_DSN")
-	if dsn == "" {
-		t.Skip("set ARTEX_COMPANY_TEST_DSN to an isolated PostgreSQL database")
-	}
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
+	dsn := testpg.CreateTempDB(t, "company_list")
+	d := &DB{testpg.OpenSQL(t, dsn)}
+	d.SetMaxOpenConns(1)
+	if _, err := d.Exec(`SET timezone TO 'UTC'; SET statement_timeout TO '5s'`); err != nil {
 		t.Fatal(err)
 	}
-	admin := stdlib.OpenDB(*cfg)
-	t.Cleanup(func() { admin.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := admin.PingContext(ctx); err != nil {
-		t.Fatal(err)
-	}
-	schema := fmt.Sprintf("company_list_%d", time.Now().UnixNano())
-	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`); err != nil {
-			t.Errorf("clean up isolated schema: %v", err)
-		}
-	})
-	cfg = cfg.Copy()
-	cfg.RuntimeParams["search_path"] = schema
-	cfg.RuntimeParams["timezone"] = "UTC"
-	cfg.RuntimeParams["statement_timeout"] = "5000"
-	sqlDB := stdlib.OpenDB(*cfg)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { sqlDB.Close() })
-	d := &DB{sqlDB}
 	if _, err := d.Exec(`
 CREATE TABLE companies (
     id bigint PRIMARY KEY, name text NOT NULL, nkey text NOT NULL, logo text,

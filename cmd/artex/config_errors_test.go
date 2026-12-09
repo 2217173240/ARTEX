@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestDoctorConfigFailureDiagnosis(t *testing.T) {
@@ -87,32 +86,7 @@ func TestLauncherConfigFailureRepairPreservesFile(t *testing.T) {
 			t.Setenv("ARTEX_CONFIG", path)
 			t.Setenv("ARTEX_HOME", home)
 			t.Setenv("ARTEX_PG_DSN", "")
-			done := make(chan int, 1)
-			go func() { done <- launcherServe(home, io.Discard, io.Discard) }()
-			var state launcherState
-			for i := 0; i < 100; i++ {
-				b, _ := os.ReadFile(filepath.Join(home, "launcher.json"))
-				if json.Unmarshal(b, &state) == nil && state.Address != "" {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			if state.Address == "" {
-				t.Fatal("launcher did not start")
-			}
-			defer func() {
-				resp, err := launcherRequest(state, "POST", "/stop")
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				resp.Body.Close()
-				select {
-				case <-done:
-				case <-time.After(5 * time.Second):
-					t.Error("launcher did not stop")
-				}
-			}()
+			state := startTestLauncher(t, home)
 			resp, err := launcherRequest(state, "GET", "/status")
 			if err != nil {
 				t.Fatal(err)

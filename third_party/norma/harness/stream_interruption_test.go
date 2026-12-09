@@ -174,6 +174,7 @@ func TestStreamFailurePreservesActualAndUnknownOutcomes(t *testing.T) {
 			var results []llm.ContentBlock
 			var dispositions []ToolResultDisposition
 			uses := 0
+			// ablation-staged: exercise interruption handling with legacy budget nudges enabled.
 			for ev, err := range Query(ctx, QueryInput{Tools: tool.NewRegistry(probe), PermissionMode: permission.ModeBypass, Recorder: recorder, Compactor: compactor, TokenBudget: 100, TokenBudgetNudges: true, MaxTurns: 1, Settlement: &Settlement{Prompt: "wrap up"}}, QueryDeps{CallModel: model}) {
 				if err != nil {
 					t.Fatal(err)
@@ -268,6 +269,7 @@ func TestCompletedEmptyInputStillExecutesOnce(t *testing.T) {
 		}
 	}
 	var term *Terminal
+	// ablation-staged: exercise interruption handling with legacy budget nudges enabled.
 	for ev, err := range Query(t.Context(), QueryInput{Tools: tool.NewRegistry(probe), PermissionMode: permission.ModeBypass, TokenBudget: 20, TokenBudgetNudges: true}, QueryDeps{CallModel: model}) {
 		if err != nil {
 			t.Fatal(err)

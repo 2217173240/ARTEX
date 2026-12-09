@@ -22,14 +22,16 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 # Ratchet-only ceiling baselines locked after Magpie convergence refactor (only allowed to decrease).
-MAX_NOLINT = 38
+MAX_NOLINT = 37
 MAX_BIOME_IGNORE = 33
 MAX_TS_SUPPRESS = 0
-MAX_GO_TSKIP = 256
+MAX_GO_TSKIP = 44
 MAX_PY_SKIP = 0
 MAX_AGENTS_MD_LINES = 79
+PG_FIXTURE = "internal/testpg/testpg.go"
 
 REQUIRED_META_FILES = (
+    PG_FIXTURE,
     ".github/CODEOWNERS",
     ".github/workflows/quality.yml",
     ".github/workflows/codeql.yml",
@@ -95,6 +97,12 @@ NOLINT_RE = re.compile(r"//\s*nolint(?:\b|:)")
 BIOME_IGNORE_RE = re.compile(r"\bbiome-ignore\b")
 TS_SUPPRESS_RE = re.compile(r"@ts-(?:ignore|expect-error)\b")
 GO_TSKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
+LEGACY_DSN_RE = re.compile(rb"\bARTEX_[A-Z0-9_]+_TEST_[A-Z0-9_]*DSN\b")
+GUARDED_PG_SKIP_RE = re.compile(
+    r"^func skipOrFail\([^\n]*\)\s*\{\s*t\.Helper\(\)\s*"
+    r"if IsRequired\(\)\s*\{\s*t\.Fatalf\([^\n]*\)\s*\}\s*"
+    r"t\.Skipf\([^\n]*\)\s*\}", re.MULTILINE
+)
 PY_SKIP_RE = re.compile(r"(?:\bskipTest\s*\(|@\s*unittest\.skip(?:If|Unless)?\b|\bunittest\.SkipTest\b)")
 APPROVAL_RE = re.compile(r"Gate-Relaxation-Approved:\s*\S+")
 
@@ -168,6 +176,22 @@ def check_suppression_budgets(counts: Dict[str, int]) -> List[str]:
 
 def check_meta_gate_invariants(root: pathlib.Path) -> List[str]:
     errors: List[str] = []
+
+    for rel in list_repo_files(root):
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
+        content = path.read_bytes()
+        legacy = LEGACY_DSN_RE.search(content)
+        if legacy:
+            errors.append(f"{rel}: obsolete PostgreSQL fixture variable {legacy[0].decode()}")
+        if rel.startswith("web/src/lib/") and rel.endswith(".test.mjs") and b"node:vm" in content:
+            errors.append(f"{rel}: library tests must import production modules directly (node:vm)")
+        if rel == PG_FIXTURE:
+            source = content.decode()
+            skips = GO_TSKIP_RE.findall(source)
+            if skips and (len(skips) > 1 or not GUARDED_PG_SKIP_RE.search(source)):
+                errors.append(f"{rel}: only skipOrFail may skip, after failing required fixtures")
 
     for rel in REQUIRED_META_FILES:
         if not (root / rel).is_file():
@@ -394,7 +418,7 @@ def check_diff_tampering(root: pathlib.Path, base: str, head: str = "HEAD") -> L
                 )
             add_skip = sum(len(GO_TSKIP_RE.findall(l)) for l in added)
             rem_skip = sum(len(GO_TSKIP_RE.findall(l)) for l in removed)
-            if add_skip > rem_skip:
+            if add_skip > rem_skip and path != PG_FIXTURE:
                 errors.append(
                     f"{path}: net addition of {add_skip - rem_skip} t.Skip* call(s) without Gate-Relaxation-Approved:"
                 )

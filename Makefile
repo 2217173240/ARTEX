@@ -6,7 +6,6 @@ TARGETARCH ?= amd64
 POSTGRES_IMAGE ?=
 OUTPUT ?= dist/offline
 DECISIONS_TSV ?=
-SERVER_PG_ONLY_TESTS := ^(TestFindingCase|TestFindingRecordChatTools|TestHistoricalFindingReview|TestFindingTraffic|TestFindingWorkflow|TestUpdateFindingReportTaskOwnership|TestLLMTestAndListModelsSSRFGuard|TestNotify|TestGetReportExcludesTriagedFindingsPG|TestLiveContextReview)
 SERVER_SOAK_TESTS := ^(TestReleaseCache|TestNoRawSQLOutsideStorage|TestAllOutboundHTTPUsesSafeTransport|TestAllHTTPBodyReadsBounded|TestNoInFunctionRegexpMustCompile|TestNoBareServerCtxReads|TestAllResolveTaskCallersUseCanonicalID|TestAllMCPMutationsEvictPool|TestTaskDeleteBarrier|TestEngineDeleteBarrier|TestBeginTaskDelete|TestServerShutdown)
 
 help:
@@ -52,7 +51,7 @@ test-mitmproxy:
 	cd third_party/go-mitmproxy && go test -race -count=1 ./...
 
 test-go-unit:
-	ARTEX_CONFIG=/dev/null go test -race -count=1 -skip '$(SERVER_PG_ONLY_TESTS)' ./...
+	ARTEX_CONFIG=/dev/null go test -race -count=1 -skip '^TestLiveContextReview$$' ./...
 
 test-go:
 	@if [ -n "$$ARTEX_PG_DSN" ] || [ -n "$$ARTEX_TEST_PG_ADMIN_DSN" ]; then \

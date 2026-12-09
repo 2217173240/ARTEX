@@ -183,7 +183,7 @@ func TestLegacySSEGuardRecoveryAndClose(t *testing.T) {
 		if req.ID != 0 {
 			result := json.RawMessage(`{"content":[]}`)
 			if req.Method == "initialize" {
-				result = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"guard-test","version":"1"}}`)
+				result = json.RawMessage(`{"protocolVersion":"` + LegacySSEProtocolVersion + `","capabilities":{},"serverInfo":{"name":"guard-test","version":"1"}}`)
 			}
 			payload, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
 			messages <- payload

@@ -1,32 +1,24 @@
 package db
 
 import (
-	"database/sql"
 	"fmt"
 	"net/url"
-	"os"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/testpg"
 	"github.com/jackc/pgx/v5"
 )
 
 func TestEnsureDatabaseQuotedIdentifier(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("isolated PostgreSQL fixture is not configured")
-	}
+	dsn := testpg.RequireAdminDSN(t)
 	u, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatal("fixture DSN is not a URL")
 	}
 	maintenance := *u
 	maintenance.Path, maintenance.RawPath = "/postgres", ""
-	admin, err := sql.Open("pgx", maintenance.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
+	admin := testpg.OpenSQL(t, maintenance.String())
 	name := fmt.Sprintf("artex_identifier_fixture_%d\"name", time.Now().UnixNano())
 	target := *u
 	target.Path, target.RawPath = "/"+name, ""

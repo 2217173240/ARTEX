@@ -7,18 +7,14 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testpg"
 )
 
-// testDB opens a DB connection, skipping if PG is unavailable.
 func testDB(t *testing.T) *db.DB {
 	t.Helper()
-	dsn, _, err := db.DSN()
+	d, err := db.Open(testpg.RequireDSN(t))
 	if err != nil {
-		t.Skipf("no database config (%v)", err)
-	}
-	d, err := db.Open(dsn)
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
+		t.Fatalf("open agent test database: %v", err)
 	}
 	return d
 }

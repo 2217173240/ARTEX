@@ -8,7 +8,6 @@ import "testing"
 // company scope already stores it.
 func TestAddScopeStoresCanonicalNetwork(t *testing.T) {
 	d, assets, _ := testSetup(t)
-	t.Cleanup(func() { d.Close() })
 	task, err := d.CreateTask("scope canonical net", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

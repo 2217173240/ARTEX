@@ -1,36 +1,14 @@
-import ts from "typescript";
+import { act, createElement } from "react";
 
-import * as helpers from "./approval-history.ts";
-import * as approvalQueue from "./approval-queue.ts";
+import { byText, choose, click, inputValue } from "../../test/interaction.mjs";
+import { mount } from "../../test/render.mjs";
+import { freshWebModules, loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 
-const lib = path.dirname(fileURLToPath(import.meta.url));
-function loadTS(filename, context = {}, cache = new Map()) {
-  if (cache.has(filename)) return cache.get(filename).exports;
-  const module = { exports: {} };
-  cache.set(filename, module);
-  const output = ts.transpileModule(readFileSync(filename, "utf8"), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-  }).outputText;
-  runInNewContext(output, {
-    module,
-    exports: module.exports,
-    URLSearchParams,
-    structuredClone,
-    setTimeout: (callback) => {
-      callback();
-      return 1;
-    },
-    require: (name) => loadTS(path.resolve(path.dirname(filename), `${name}.ts`), context, cache),
-    ...context,
-  });
-  return module.exports;
-}
+const helpers = loadWebModule("./approval-history.ts", import.meta.url);
+const { ApprovalRecords } = loadWebModule("../components/approval-records.tsx", import.meta.url);
+const { api } = loadWebModule("./api.ts", import.meta.url);
 const { approvalFilterError, approvalDecisionSource } = helpers;
 const ids = (response) => Array.from(response.items, (row) => row.id);
 
@@ -81,9 +59,9 @@ test("only matching exact human audit evidence proves a legacy manual source", (
   assert.equal(approvalDecisionSource(row({ decision_source: "unknown", rule_id: 1 })), "unknown");
 });
 
-function mockHarness() {
-  const cache = new Map();
-  const fixtures = loadTS(path.join(lib, "mock/data.ts"), {}, cache);
+function mockHarness(t) {
+  const load = freshWebModules(t);
+  const fixtures = load("./mock/data.ts", import.meta.url);
   fixtures.interceptHistory.push(
     row({
       id: 101,
@@ -97,11 +75,11 @@ function mockHarness() {
     row({ id: 105, task_id: "t-acme-web", created_at: "2026-07-26T23:30:00-01:00" }),
   );
   fixtures.interceptDetails[103] = { decision_reason: "人工允许执行", output: "Unique audit evidence" };
-  return loadTS(path.join(lib, "mock/handler.ts"), {}, cache).mockHandle;
+  return load("./mock/handler.ts", import.meta.url).mockHandle;
 }
 
-test("actual mock history has literal search, exact ID, UTC day, task and manual-source parity", async () => {
-  const request = mockHarness();
+test("actual mock history has literal search, exact ID, UTC day, task and manual-source parity", async (t) => {
+  const request = mockHarness(t);
   const get = (query, endpoint = "/intercept/history") => request("GET", `${endpoint}?${new URLSearchParams(query)}`);
   assert.deepEqual(ids(await get({ q: "100%" })), [101]);
   assert.deepEqual(ids(await get({ q: "needle_under" })), [101]);
@@ -136,210 +114,53 @@ test("actual mock history has literal search, exact ID, UTC day, task and manual
   assert.match(detail.audit.initial_reason, /^\[模型\]/);
 });
 
-function elements(node) {
-  if (Array.isArray(node)) return node.flatMap(elements);
-  if (node && typeof node === "object") return [node, ...elements(node.props?.children)];
-  return [];
-}
-function text(node) {
-  if (Array.isArray(node)) return node.map(text).join("");
-  if (node && typeof node === "object") return text(node.props?.children);
-  return node == null || node === false ? "" : String(node);
-}
-const sameDeps = (a, b) => a && b && a.length === b.length && a.every((item, index) => Object.is(item, b[index]));
-const translateUI = (value, params = {}) => value.replace(/\{(\w+)\}/g, (match, key) => String(params[key] ?? match));
-
-function pageHarness(initialTask) {
-  let taskId = initialTask;
-  const hooks = [],
-    effects = [],
-    timers = new Map(),
-    requests = [],
+function pageHarness(t, taskId) {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const { render, container } = mount(t);
+  const requests = [],
     pendingRequests = [];
-  let hookIndex = 0,
-    timerId = 0,
-    dirty = true,
-    tree;
-  const React = {
-    useState(initial) {
-      const i = hookIndex++;
-      hooks[i] ??= { value: initial };
-      return [
-        hooks[i].value,
-        (update) => {
-          const next = typeof update === "function" ? update(hooks[i].value) : update;
-          if (!Object.is(next, hooks[i].value)) {
-            hooks[i].value = next;
-            dirty = true;
-          }
-        },
-      ];
-    },
-    useRef(value) {
-      const i = hookIndex++;
-      hooks[i] ??= { current: value };
-      return hooks[i];
-    },
-    useId() {
-      hookIndex++;
-      return "filters";
-    },
-    useCallback(callback, deps) {
-      const i = hookIndex++;
-      if (!sameDeps(hooks[i]?.deps, deps)) hooks[i] = { deps, callback };
-      return hooks[i].callback;
-    },
-    useEffect(callback, deps) {
-      const i = hookIndex++,
-        before = hooks[i];
-      if (!sameDeps(before?.deps, deps)) {
-        hooks[i] = { deps, cleanup: before?.cleanup };
-        effects.push(() => {
-          hooks[i].cleanup?.();
-          hooks[i].cleanup = callback();
-        });
-      }
-    },
-  };
-  const deferred = (list, extra = {}) => {
-    let resolve, reject;
-    const promise = new Promise((yes, no) => {
-      resolve = yes;
-      reject = no;
-    });
-    list.push({ ...extra, resolve, reject });
-    return promise;
-  };
-  const api = {
-    interceptHistoryPage: (page, size, filter) => deferred(requests, { page, size, filter }),
-    interceptTaskPage: (scope, page, size, filter) => deferred(requests, { scope, page, size, filter }),
-    interceptPending: () => deferred(pendingRequests),
-  };
-  const schedule = (callback, delay, interval = false) => {
-    const id = ++timerId;
-    timers.set(id, { callback, delay, interval });
-    return id;
-  };
-  const components = new Proxy({}, { get: (_, name) => name });
-  const module = loadTS(path.join(lib, "../components/approval-records.tsx"), {
-    require: (name) =>
-      ({
-        react: React,
-        "react/jsx-runtime": { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
-        "@/lib/api": { api },
-        "@/lib/approval-history": helpers,
-        "@/lib/approval-queue": approvalQueue,
-        "@/lib/chat-send-mode": {
-          isImeComposing: (e) => Boolean(e?.nativeEvent?.isComposing || e?.nativeEvent?.keyCode === 229),
-        },
-        "@/lib/i18n": { useI18n: () => ({ t: translateUI }), getActiveLocale: () => "zh-CN", tActive: translateUI },
-        "@/lib/utils": {
-          cn: (...values) => values.filter(Boolean).join(" "),
-          copyText: async () => true,
-        },
-        "@/lib/visibility-poll": {
-          startVisibilityPoll: (fn, delay, options) => {
-            if (options?.immediate !== false) void fn();
-            const id = schedule(
-              () => {
-                if (options?.isPaused?.()) return;
-                void fn();
-              },
-              delay,
-              true,
-            );
-            return () => timers.delete(id);
-          },
-        },
-        sonner: { toast: { success: () => undefined, error: () => undefined } },
-      })[name] ?? components,
-    setTimeout: schedule,
-    clearTimeout: (id) => timers.delete(id),
-    setInterval: (callback, delay) => schedule(callback, delay, true),
-    clearInterval: (id) => timers.delete(id),
-  });
-  async function flush() {
-    for (let turn = 0; turn < 30; turn++) {
-      if (dirty) {
-        dirty = false;
-        hookIndex = 0;
-        tree = module.ApprovalRecords({ taskId });
-        effects.splice(0).forEach((effect) => {
-          effect();
-        });
-      }
-      await Promise.resolve();
-    }
-    assert.equal(dirty, false);
+  function defer(list, fields) {
+    const request = Promise.withResolvers();
+    list.push({ ...fields, ...request });
+    return request.promise;
   }
-  const find = (type, predicate = () => true) => {
-    const node = elements(tree).find(
-      (item) => (typeof item.type === "function" ? item.type.name : item.type) === type && predicate(item.props),
+  t.mock.method(api, "interceptHistoryPage", (page, size, filter) => defer(requests, { page, size, filter }));
+  t.mock.method(api, "interceptTaskPage", (scope, page, size, filter) =>
+    defer(requests, { scope, page, size, filter }),
+  );
+  t.mock.method(api, "interceptPending", () => defer(pendingRequests, {}));
+  const input = (suffix) => container.querySelector(`input[id$="${suffix}"]`);
+  const ids = (label) =>
+    [...container.querySelectorAll(`table[aria-label="${label}"] button[aria-expanded]`)].map((button) =>
+      Number(button.getAttribute("aria-label").split("#").at(-1)),
     );
-    assert.ok(node, `missing ${type}`);
-    return node.props;
-  };
   return {
     requests,
-    pendingRequests,
-    flush,
-    rows: () =>
-      elements(tree)
-        .filter((item) => item.type?.name === "ApprovalTable" && item.props.label === "审批记录列表")
-        .flatMap((item) => Array.from(item.props.rows, (item) => item.id)),
-    pending: () => find("ApprovalTable", (props) => props.label === "待处理审批").rows,
-    text: () => text(tree),
-    input: (suffix) => find("Input", (props) => props.id.endsWith(suffix)),
-    async change(suffix, value) {
-      find("Input", (props) => props.id.endsWith(suffix)).onChange({ target: { value } });
-      await flush();
-    },
-    async source(value) {
-      find(
-        "Select",
-        (props) => props.value === "all" && elements(props.children).some((item) => item.props.value === "manual"),
-      ).onValueChange(value);
-      await flush();
-    },
-    async page(value) {
-      find("TablePagination").onPageChange(value);
-      await flush();
-    },
-    async task(value) {
-      taskId = value;
-      dirty = true;
-      await flush();
-    },
-    async clear() {
-      find("Button", (props) => text(props.children) === "清除筛选").onClick();
-      await flush();
-    },
-    async timers(delay) {
-      for (const [id, timer] of [...timers]) {
-        if (timer.delay !== delay) continue;
-        if (!timer.interval) timers.delete(id);
-        timer.callback();
-      }
-      await flush();
-    },
-    async resolve(index, items = [], total = 100) {
-      requests[index].resolve({ items, total });
-      pendingRequests.forEach((request) => {
-        request.resolve([]);
-      });
-      await flush();
-    },
-    async pendingResolve(items) {
-      pendingRequests.forEach((request) => {
-        request.resolve(items);
-      });
-      await flush();
-    },
+    input,
+    flush: () => render(createElement(ApprovalRecords, { taskId })),
+    rows: () => ids("审批记录列表"),
+    pending: () => ids("待处理审批"),
+    text: () => container.textContent,
+    change: (suffix, value) => inputValue(input(suffix), value),
+    page: (value) => click(container.querySelector(`button[aria-label="第 ${value} 页"]`)),
+    source: () => choose(container.querySelector('[id$="-source"]'), "人工判定"),
+    task: (taskId) => render(createElement(ApprovalRecords, { taskId })),
+    clear: () => click(byText(container, "button", "清除筛选")),
+    timers: (delay) => act(async () => t.mock.timers.tick(delay)),
+    resolve: (index, items = [], total = 100) =>
+      act(async () => {
+        requests[index].resolve({ items, total });
+        for (const request of pendingRequests) request.resolve([]);
+      }),
+    pendingResolve: (items) =>
+      act(async () => {
+        for (const request of pendingRequests) request.resolve(items);
+      }),
   };
 }
 
-test("search debounces, resets page, and discards old responses before the debounce completes", async () => {
-  const page = pageHarness();
+test("search debounces, resets page, and discards old responses before the debounce completes", async (t) => {
+  const page = pageHarness(t);
   await page.flush();
   await page.resolve(0, [row()]);
   await page.page(3);
@@ -357,11 +178,11 @@ test("search debounces, resets page, and discards old responses before the debou
   assert.deepEqual(page.rows(), [2]);
   await page.change("-search", "final   ");
   assert.deepEqual(page.rows(), [2]);
-  assert.equal(page.input("-search").maxLength, undefined);
+  assert.equal(page.input("-search").hasAttribute("maxlength"), false);
 });
 
-test("invalid search and date ranges skip history requests while keeping pending approvals usable", async () => {
-  const page = pageHarness("t-acme-web");
+test("invalid search and date ranges skip history requests while keeping pending approvals usable", async (t) => {
+  const page = pageHarness(t, "t-acme-web");
   await page.flush();
   await page.resolve(0);
   await page.change("-from", "2026-10-13");
@@ -369,8 +190,8 @@ test("invalid search and date ranges skip history requests while keeping pending
   const count = page.requests.length;
   await page.pendingResolve([row({ id: 7, task_id: "t-acme-web", status: "pending" })]);
   assert.match(page.text(), /开始日期不能晚于结束日期/);
-  assert.equal(page.input("-to")["aria-invalid"], true);
-  assert.equal(page.pending()[0].id, 7);
+  assert.equal(page.input("-to").getAttribute("aria-invalid"), "true");
+  assert.equal(page.pending()[0], 7);
   await page.timers(5000);
   assert.equal(page.requests.length, count);
   await page.change("-to", "2026-10-13");
@@ -386,12 +207,12 @@ test("invalid search and date ranges skip history requests while keeping pending
   assert.equal(Object.keys(page.requests.at(-1).filter).length, 0);
 });
 
-test("filters apply per task, manual source resets page, task switches reject stale results", async () => {
-  const page = pageHarness("t-acme-web");
+test("filters apply per task, manual source resets page, task switches reject stale results", async (t) => {
+  const page = pageHarness(t, "t-acme-web");
   await page.flush();
   await page.resolve(0);
   await page.page(3);
-  await page.source("manual");
+  await page.source();
   assert.equal(page.requests.at(-1).page, 1);
   assert.equal(page.requests.at(-1).filter.decision_source, "manual");
   const stale = page.requests.length - 1;

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -41,9 +40,6 @@ func TestTaskEvidenceValidationAndAvailability(t *testing.T) {
 }
 
 func TestTaskEvidenceBodySurvivesFindingUnbind(t *testing.T) {
-	if dsn := os.Getenv("ARTEX_PG_DSN"); dsn == "" || dsn == "invalid" {
-		t.Skip("requires isolated ARTEX_PG_DSN fixture")
-	}
 	s, finding, request := trafficEvidenceServer(t)
 	ctx := t.Context()
 	body := bytes.Repeat([]byte("原始证据\n"), 3000)
@@ -101,13 +97,7 @@ func TestTaskEvidenceBodySurvivesFindingUnbind(t *testing.T) {
 }
 
 func TestTaskEvidenceRoutesScopeAndPagination(t *testing.T) {
-	if dsn := os.Getenv("ARTEX_PG_DSN"); dsn == "" || dsn == "invalid" {
-		t.Skip("requires isolated ARTEX_PG_DSN fixture")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { _ = m.Close() })
 	create := func() (*Task, int64, *db.Node) {
 		t.Helper()
@@ -215,13 +205,7 @@ func payloadIntent(t *testing.T, node *db.Node) int64 {
 }
 
 func TestEvidenceToolUpgradePreservesRuntimeCustomization(t *testing.T) {
-	if dsn := os.Getenv("ARTEX_PG_DSN"); dsn == "" || dsn == "invalid" {
-		t.Skip("requires isolated ARTEX_PG_DSN fixture")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { _ = m.Close() })
 	before := agent.ToolResolve
 	t.Cleanup(func() { agent.ToolResolve = before })

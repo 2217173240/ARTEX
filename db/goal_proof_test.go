@@ -3,28 +3,10 @@ package db
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 )
-
-func goalProofDB(t *testing.T) *DB {
-	t.Helper()
-	dsn := os.Getenv("ARTEX_GOAL_PROOF_TEST_DSN")
-	if dsn == "" {
-		dsn = os.Getenv("ARTEX_PG_DSN")
-	}
-	if dsn == "" {
-		t.Skip("ARTEX_GOAL_PROOF_TEST_DSN or ARTEX_PG_DSN must explicitly identify a test PostgreSQL database")
-	}
-	d, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
-	return d
-}
 
 func proofTask(t *testing.T, d *DB, sources ...int64) *Task {
 	t.Helper()
@@ -57,7 +39,7 @@ func proofNode(t *testing.T, s *ExplorationStore, kind string) int64 {
 }
 
 func TestGoalProofTransaction(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	task := proofTask(t, d)
 	s := d.Exploration(task.ExplorationID)
 	goal, other, fact := proofNode(t, s, KindGoal), proofNode(t, s, KindGoal), proofNode(t, s, KindFact)
@@ -96,7 +78,7 @@ func TestGoalProofTransaction(t *testing.T) {
 }
 
 func TestGoalProofConcurrent(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	task := proofTask(t, d)
 	s := d.Exploration(task.ExplorationID)
 	goals := []int64{proofNode(t, s, KindGoal), proofNode(t, s, KindGoal)}
@@ -125,7 +107,7 @@ func TestGoalProofConcurrent(t *testing.T) {
 }
 
 func TestGoalProofCountsEveryGoal(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	task := proofTask(t, d)
 	s := d.Exploration(task.ExplorationID)
 	oldest := proofNode(t, s, KindGoal)
@@ -141,7 +123,7 @@ func TestGoalProofCountsEveryGoal(t *testing.T) {
 }
 
 func TestGoalProofSourceBoundary(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	grand := proofTask(t, d)
 	source := proofTask(t, d, grand.ID)
 	current := proofTask(t, d, source.ID)
@@ -184,7 +166,7 @@ func TestGoalProofSourceBoundary(t *testing.T) {
 }
 
 func TestGoalProofWriteFailuresRollback(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	for _, stage := range []string{"edge", "goal", "zero_rows", "commit"} {
 		t.Run(stage, func(t *testing.T) {
 			task := proofTask(t, d)
@@ -240,7 +222,7 @@ func TestGoalProofWriteFailuresRollback(t *testing.T) {
 }
 
 func TestGoalProofCountFailureRollsBack(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	d.SetMaxOpenConns(1)
 	task := proofTask(t, d)
 	s := d.Exploration(task.ExplorationID)
@@ -286,7 +268,7 @@ RAISE EXCEPTION 'goal proof count failure'; END IF; RETURN true; END $$`); err !
 }
 
 func TestGoalProofTaskDeletionLockOrder(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	for _, target := range []string{"owner", "source"} {
 		t.Run(target, func(t *testing.T) {
 			source := proofTask(t, d)
@@ -354,7 +336,7 @@ WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock')`, pid).Scan(&blo
 }
 
 func TestGoalProofWithoutTask(t *testing.T) {
-	d := goalProofDB(t)
+	d := openTestDB(t)
 	expID, err := d.CreateExploration("proof without task", "proof without task")
 	if err != nil {
 		t.Fatal(err)
