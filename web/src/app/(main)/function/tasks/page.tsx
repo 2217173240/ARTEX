@@ -120,9 +120,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import { isImeComposing } from "@/lib/chat-send-mode";
 import { isArchiveRestoreMissingError } from "@/lib/archive-restore";
-import { useI18n } from "@/lib/i18n";
+import { isImeComposing } from "@/lib/chat-send-mode";
+import { tActive, useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -140,6 +140,7 @@ import type {
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 // fmtBytes renders a human file size for the upload manifest.
 function fmtBytes(n: number): string {
@@ -156,12 +157,13 @@ const UPLOAD_MARKER = "【上传文件（绝对路径）】";
 // Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
 // first upload adds the header, later uploads append bullets under it.
 function appendUploads(desc: string, atts: ChatAttachment[]): string {
-  const bullets = atts.map((a) => `- ${a.abs ?? a.path}（${fmtBytes(a.size)}）`).join("\n");
-  if (desc.includes(UPLOAD_MARKER)) {
+  const bullets = atts.map((a) => `- ${a.abs ?? a.path} (${fmtBytes(a.size)})`).join("\n");
+  const marker = tActive(UPLOAD_MARKER);
+  if (desc.includes(marker) || desc.includes(UPLOAD_MARKER)) {
     return `${desc.replace(/\s*$/, "")}\n${bullets}\n`;
   }
   const head = desc.trim() ? `${desc.replace(/\s*$/, "")}\n\n` : "";
-  return `${head}${UPLOAD_MARKER} worker 可用 Read/Bash 按路径打开：\n${bullets}\n`;
+  return `${head}${tActive("{v0} worker 可用 Read/Bash 按路径打开：", { v0: marker })}\n${bullets}\n`;
 }
 
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
@@ -482,10 +484,8 @@ export default function TasksPage() {
       });
   }, []);
   React.useEffect(() => {
-    load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
+    return startVisibilityPoll(load, POLL_MS);
   }, [load, loadCategories]);
   const refreshCategoriesAndTasks = React.useCallback(() => {
     lastRef.current = "";
@@ -516,9 +516,7 @@ export default function TasksPage() {
   // tick every second so running tasks' 运行时长 counts up live.
   React.useEffect(() => {
     if (!hasRunning) return;
-    setNowSec(Math.floor(Date.now() / 1000));
-    const i = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(i);
+    return startVisibilityPoll(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
   }, [hasRunning]);
   const deleteTask = React.useCallback(
     async (id: string, options: DeleteTaskOptions) => {
@@ -1868,9 +1866,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
     }
   }, [onChanged, page, pageSize, query, stateFilter, t]);
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 2000);
-    return () => clearInterval(timer);
+    return startVisibilityPoll(load, 2000);
   }, [load]);
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -2142,7 +2138,10 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-0.5">
-                        <TaskOutcomeDialog taskId={String(archive.task_id)} taskName={archive.task_name || archive.task_description} />
+                        <TaskOutcomeDialog
+                          taskId={String(archive.task_id)}
+                          taskName={archive.task_name || archive.task_description}
+                        />
                         {ARCHIVE_FAILED_STATES.has(archive.state) && (
                           <Button
                             size="icon"

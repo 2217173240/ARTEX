@@ -1,16 +1,29 @@
 "use client";
 
 import * as React from "react";
+
 import { toast } from "sonner";
-import { useI18n } from "@/lib/i18n";
+
 import {
-  AlertDialog, AlertDialogTrigger, AlertDialogContent, AlertDialogHeader,
-  AlertDialogTitle, AlertDialogDescription, AlertDialogFooter,
-  AlertDialogCancel, AlertDialogAction,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { useI18n } from "@/lib/i18n";
 
 /** The caller reports errors and returns false to keep the confirmation retryable. */
-export function DeleteConfirmation({ name, description, onConfirm, children }: {
+export function DeleteConfirmation({
+  name,
+  description,
+  onConfirm,
+  children,
+}: {
   name: string;
   description: string;
   onConfirm: () => Promise<boolean>;
@@ -37,13 +50,23 @@ export function DeleteConfirmation({ name, description, onConfirm, children }: {
   }
 
   return (
-    <AlertDialog open={open} onOpenChange={(next) => { if (!inFlight.current) setOpen(next); }}>
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!inFlight.current) setOpen(next);
+      }}
+    >
       <AlertDialogTrigger asChild>{children}</AlertDialogTrigger>
       <AlertDialogContent
         aria-busy={pending}
         onClick={(event) => event.stopPropagation()}
-        onOpenAutoFocus={(event) => { event.preventDefault(); cancelRef.current?.focus(); }}
-        onEscapeKeyDown={(event) => { if (inFlight.current) event.preventDefault(); }}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          cancelRef.current?.focus();
+        }}
+        onEscapeKeyDown={(event) => {
+          if (inFlight.current) event.preventDefault();
+        }}
       >
         <AlertDialogHeader>
           <AlertDialogTitle>{t("确认删除？")}</AlertDialogTitle>
@@ -52,12 +75,20 @@ export function DeleteConfirmation({ name, description, onConfirm, children }: {
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel ref={cancelRef} disabled={pending}>{t("取消")}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" disabled={pending} onClick={(event) => {
-            event.preventDefault();
-            // Each caller handles API failures using its existing error notification.
-            void confirm();
-          }}>{pending ? t("正在删除…") : t("确认删除")}</AlertDialogAction>
+          <AlertDialogCancel ref={cancelRef} disabled={pending}>
+            {t("取消")}
+          </AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={pending}
+            onClick={(event) => {
+              event.preventDefault();
+              // Each caller handles API failures using its existing error notification.
+              void confirm();
+            }}
+          >
+            {pending ? t("正在删除…") : t("确认删除")}
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

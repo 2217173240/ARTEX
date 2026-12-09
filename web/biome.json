@@ -90,6 +90,7 @@
         "noArrayIndexKey": "warn",
         "noConstantBinaryExpressions": "error",
         "noEmptyBlockStatements": "error",
+        "noExplicitAny": "error",
         "noUnknownAtRules": "off",
         "noImportCycles": "error",
         "noUnnecessaryConditions": "warn"

@@ -7,6 +7,21 @@ import english from "./en.json";
 export type Locale = "zh-CN" | "en";
 export const LOCALE_STORAGE_KEY = "artex-locale";
 const dictionary: Record<string, string> = english;
+let activeLocaleState: Locale = "zh-CN";
+
+/** Returns the active UI locale tag ("zh-CN" or "en") for date/number formatting outside hooks. */
+export function getActiveLocale(): Locale {
+  if (typeof document !== "undefined") {
+    const lang = document.documentElement?.lang;
+    if (lang === "en" || lang === "zh-CN") return lang;
+  }
+  return activeLocaleState;
+}
+
+/** Translates application-owned UI text outside React hooks using the active locale. */
+export function tActive(text: string, params?: Record<string, string | number | null | undefined>): string {
+  return translate(getActiveLocale(), text, params);
+}
 
 /** Only call with application-owned UI text. Evidence and user content stay verbatim. */
 export function translate(
@@ -45,9 +60,11 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     }
   }, []);
   useEffect(() => {
+    activeLocaleState = locale;
     document.documentElement.lang = locale;
   }, [locale]);
   const setLocale = useCallback((next: Locale) => {
+    activeLocaleState = next;
     updateLocale(next);
     try {
       localStorage.setItem(LOCALE_STORAGE_KEY, next);

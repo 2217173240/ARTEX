@@ -1,21 +1,20 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
-import { toast } from "sonner";
+
 import {
+  AlertTriangleIcon,
   ChevronRightIcon,
+  FilePlusIcon,
+  FileTextIcon,
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
-  FileTextIcon,
-  FilePlusIcon,
   PlusIcon,
   Trash2Icon,
   UploadIcon,
-  AlertTriangleIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import {
   AlertDialog,
@@ -27,24 +26,25 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cn } from "@/lib/utils";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { isImeComposing } from "@/lib/chat-send-mode";
-import type { Agent, SkillItem, MCPServer, SkillCall, MissingSkill } from "@/lib/types";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
+import type { Agent, MCPServer, MissingSkill, SkillCall, SkillItem } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 function fmtTime(ts?: string) {
   if (!ts) return "从未调用";
-  return new Date(ts).toLocaleString("zh-CN", {
+  return new Date(ts).toLocaleString(getActiveLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -179,17 +179,17 @@ function SkillsOverview({
   }
 
   const stats: { label: string; value: React.ReactNode; hint?: string }[] = [
-    { label: "Skill 总数", value: skills.length, hint: `${agg.usedCount} 个被调用过` },
-    { label: "累计调用", value: agg.totalCalls },
+    { label: uiText("Skill 总数"), value: skills.length, hint: uiText("{v0} 个被调用过", { v0: agg.usedCount }) },
+    { label: uiText("累计调用"), value: agg.totalCalls },
     {
-      label: "未使用",
+      label: uiText("未使用"),
       value: agg.neverUsed.length,
-      hint: agg.neverUsed.length > 0 ? "从未被任何 agent 加载" : "全部用过",
+      hint: agg.neverUsed.length > 0 ? uiText("从未被任何 agent 加载") : uiText("全部用过"),
     },
     {
-      label: "未命中调用",
+      label: uiText("未命中调用"),
       value: agg.missingCalls,
-      hint: missing.length > 0 ? `${missing.length} 个不存在的 skill` : "无",
+      hint: missing.length > 0 ? uiText("{v0} 个不存在的 skill", { v0: missing.length }) : uiText("无"),
     },
   ];
 
@@ -357,27 +357,37 @@ export default function SkillsPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last agent list on transient error.
+      });
     api
       .mcpServers()
       .then(setMcpOptions)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last MCP option list on transient error.
+      });
     api
       .missingSkills()
       .then(setMissing)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last missing-skills list on transient error.
+      });
     api
       .skills()
       .then((ss) => {
         setSkills(ss);
-        ss.forEach((s) =>
-          api
+        for (const s of ss) {
+          void api
             .skillVisibility(s.name)
             .then((ids) => setVisibility((v) => ({ ...v, [s.name]: ids })))
-            .catch(() => {}),
-        );
+            .catch(() => {
+              // Keep existing visibility map on transient error.
+            });
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Keep last skills list on transient error.
+      });
   }, []);
 
   React.useEffect(() => {
@@ -397,9 +407,8 @@ export default function SkillsPage() {
       if (!overwrite && msg.includes("已存在")) {
         setPendingOverwrite({ file, message: msg });
         return;
-      } else {
-        toast.error(uiText("上传失败：") + msg);
       }
+      toast.error(uiText("上传失败：") + msg);
     } finally {
       setUploading(false);
     }
@@ -407,7 +416,7 @@ export default function SkillsPage() {
   function onUploadPick(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     e.target.value = ""; // reset so picking the same file again re-fires
-    if (f) uploadZip(f);
+    if (f) void uploadZip(f);
   }
 
   React.useEffect(() => {
@@ -454,7 +463,7 @@ export default function SkillsPage() {
       })
       .catch(() => toast.error(uiText("读取文件失败")))
       .finally(() => setFileLoading(false));
-  }, [selected]);
+  }, [selected, uiText]);
 
   // ── Expand helpers ────────────────────────────────────────────────────────
   function toggleExpanded(key: string) {
@@ -1129,15 +1138,19 @@ export default function SkillsPage() {
                       <p className="text-xs text-muted-foreground">{uiText("暂无 MCP，可在「MCP」页添加。")}</p>
                     ) : (
                       <div className="flex flex-wrap gap-x-4 gap-y-2">
-                        {mcpOptions.map((m) => (
-                          <label key={m.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                            <Checkbox
-                              checked={detailMcps.includes(m.name)}
-                              onCheckedChange={(on) => toggleSkillMcp(selectedSkill.name, m.name, !!on)}
-                            />
-                            {m.name}
-                          </label>
-                        ))}
+                        {mcpOptions.map((m) => {
+                          const cbId = `skill-detail-mcp-${m.id}`;
+                          return (
+                            <label key={m.id} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                              <Checkbox
+                                id={cbId}
+                                checked={detailMcps.includes(m.name)}
+                                onCheckedChange={(on) => toggleSkillMcp(selectedSkill.name, m.name, !!on)}
+                              />
+                              {m.name}
+                            </label>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -1145,15 +1158,19 @@ export default function SkillsPage() {
                   <div className="space-y-2">
                     <Label className="text-xs text-muted-foreground">{uiText("可见性（按 Agent 授权）")}</Label>
                     <div className="space-y-2">
-                      {agents.map((a) => (
-                        <label key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
-                          <Checkbox
-                            checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
-                            onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
-                          />
-                          {a.name}
-                        </label>
-                      ))}
+                      {agents.map((a) => {
+                        const cbId = `skill-detail-agent-${a.key}`;
+                        return (
+                          <label key={a.key} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                            <Checkbox
+                              id={cbId}
+                              checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
+                              onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
+                            />
+                            {a.name}
+                          </label>
+                        );
+                      })}
                       {agents.length === 0 && (
                         <span className="text-xs text-muted-foreground">{uiText("（暂无 Agent）")}</span>
                       )}
@@ -1359,17 +1376,21 @@ export default function SkillsPage() {
                 <p className="text-xs text-muted-foreground">{uiText("暂无 MCP，可在「MCP」页添加。")}</p>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {mcpOptions.map((m) => (
-                    <label key={m.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={newMcps.includes(m.name)}
-                        onCheckedChange={(on) =>
-                          setNewMcps((cur) => (on ? [...cur, m.name] : cur.filter((n) => n !== m.name)))
-                        }
-                      />
-                      {m.name}
-                    </label>
-                  ))}
+                  {mcpOptions.map((m) => {
+                    const cbId = `new-skill-mcp-${m.id}`;
+                    return (
+                      <label key={m.id} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                        <Checkbox
+                          id={cbId}
+                          checked={newMcps.includes(m.name)}
+                          onCheckedChange={(on) =>
+                            setNewMcps((cur) => (on ? [...cur, m.name] : cur.filter((n) => n !== m.name)))
+                          }
+                        />
+                        {m.name}
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </TabsContent>
@@ -1381,17 +1402,21 @@ export default function SkillsPage() {
                 <p className="text-xs text-muted-foreground">{uiText("（暂无 Agent）")}</p>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={newVisibility.includes(a.id)}
-                        onCheckedChange={(on) =>
-                          setNewVisibility((cur) => (on ? [...cur, a.id] : cur.filter((id) => id !== a.id)))
-                        }
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+                  {agents.map((a) => {
+                    const cbId = `new-skill-agent-${a.key}`;
+                    return (
+                      <label key={a.key} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                        <Checkbox
+                          id={cbId}
+                          checked={newVisibility.includes(a.id)}
+                          onCheckedChange={(on) =>
+                            setNewVisibility((cur) => (on ? [...cur, a.id] : cur.filter((id) => id !== a.id)))
+                          }
+                        />
+                        {a.name}
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </TabsContent>

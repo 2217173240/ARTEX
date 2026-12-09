@@ -230,6 +230,12 @@ function queueHarness(options = {}) {
     Fragment: React.Fragment,
   };
 
+  const visibilityPoll = loadTS(path.join(libDir, "visibility-poll.ts"), {
+    document: doc,
+    setInterval: (callback, delay) => schedule(callback, delay, true),
+    clearInterval: (id) => timers.delete(id),
+  });
+
   const module = loadTS(path.join(libDir, "../components/approval-records.tsx"), {
     require: (name) =>
       ({
@@ -241,11 +247,12 @@ function queueHarness(options = {}) {
         "@/lib/chat-send-mode": {
           isImeComposing: (e) => Boolean(e?.nativeEvent?.isComposing || e?.nativeEvent?.keyCode === 229),
         },
-        "@/lib/i18n": { useI18n: () => ({ t: translateUI }) },
+        "@/lib/i18n": { useI18n: () => ({ t: translateUI }), getActiveLocale: () => "zh-CN", tActive: translateUI },
         "@/lib/utils": {
           cn: (...values) => values.filter(Boolean).join(" "),
           copyText: async () => true,
         },
+        "@/lib/visibility-poll": visibilityPoll,
         sonner: {
           toast: {
             success: (msg) => toastMessages.success.push(msg),

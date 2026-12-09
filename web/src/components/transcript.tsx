@@ -1,8 +1,7 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
+
 import {
   CheckIcon,
   ChevronDown,
@@ -18,12 +17,14 @@ import {
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+
+import { ApprovalDetail } from "@/components/approval-records";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ApprovalDetail } from "@/components/approval-records";
+import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import {
   computeVirtualWindow,
   type Group,
@@ -80,19 +81,21 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
 
 // Group and incremental updateGroupedSteps live in @/lib/transcript-groups.
 
-const kindLabel = (k: string) => (k === "thinking" ? "推理" : k === "result" ? "总结" : "说明");
+const kindLabel = (k: string, t: (text: string) => string) =>
+  k === "thinking" ? t("推理") : k === "result" ? t("总结") : t("说明");
 
 function ActivityTime({ ts }: { ts: string }) {
+  const { locale } = useI18n();
   const date = new Date(ts);
   if (!ts || Number.isNaN(date.getTime())) return null;
   return (
     <time
       dateTime={date.toISOString()}
-      title={date.toLocaleString("zh-CN")}
+      title={date.toLocaleString(locale)}
       className="text-[10px] text-muted-foreground tabular-nums"
       suppressHydrationWarning
     >
-      {date.toLocaleString("zh-CN", {
+      {date.toLocaleString(locale, {
         month: "2-digit",
         day: "2-digit",
         hour: "2-digit",
@@ -336,7 +339,7 @@ const ToolBlock = React.memo(function ToolBlock({
   // effect below re-fetches — so the output shows up instead of being cached out.
   const loadedKey = React.useRef<string | null>(null);
   const { use, result } = group;
-  const toolName = use?.tool || result?.tool || "工具";
+  const toolName = use?.tool || result?.tool || uiText("工具");
   const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
   const running = !result;
   const ok = !!result && !result.is_error;
@@ -349,27 +352,31 @@ const ToolBlock = React.memo(function ToolBlock({
     use && use.summary.startsWith(toolName) ? use.summary.slice(toolName.length).trimStart() : (use?.summary ?? "");
   const cmd = toolInputText(toolName, rawCmd);
   // status only — the full result lives behind the expand (【输出】), not previewed inline
-  const statusText = running ? "执行中…" : ok ? "✓" : "✕ 失败";
+  const statusText = running ? uiText("执行中…") : ok ? "✓" : uiText("✕ 失败");
 
   // key over the seqs we'd load; changes when the result (or command) arrives.
   const detailKey = `${use?.seq ?? ""}:${result?.seq ?? ""}`;
   React.useEffect(() => {
     if (!open || loadedKey.current === detailKey) return;
     let live = true;
-    const segs: { label: string; seq: number }[] = [];
-    if (use) segs.push({ label: "命令", seq: use.seq });
-    if (result) segs.push({ label: "输出" + (result.is_error ? " ✕" : " ✓"), seq: result.seq });
+    const segs: { isCommand: boolean; label: string; seq: number }[] = [];
+    if (use) segs.push({ isCommand: true, label: uiText("命令"), seq: use.seq });
+    if (result)
+      segs.push({ isCommand: false, label: uiText("输出") + (result.is_error ? " ✕" : " ✓"), seq: result.seq });
     void Promise.all(
       segs.map((x) =>
         getDetail(x.seq)
-          .then((d) => d || "（空）")
-          .catch(() => "（加载失败）"),
+          .then((d) => d || uiText("（空）"))
+          .catch(() => uiText("（加载失败）")),
       ),
     ).then((parts) => {
       if (!live) return;
       setDetail(
         segs
-          .map((x, i) => `【${x.label}】\n${x.label === "命令" ? toolInputText(toolName, parts[i]) : parts[i]}`)
+          .map(
+            (x, i) =>
+              `${uiText("【{label}】", { label: x.label })}\n${x.isCommand ? toolInputText(toolName, parts[i]) : parts[i]}`,
+          )
           .join("\n\n"),
       );
       loadedKey.current = detailKey;
@@ -377,7 +384,7 @@ const ToolBlock = React.memo(function ToolBlock({
     return () => {
       live = false;
     };
-  }, [open, detailKey, use, result, getDetail, toolName]);
+  }, [open, detailKey, use, result, getDetail, toolName, uiText]);
 
   const scrolledRef = React.useRef(false);
   React.useEffect(() => {
@@ -484,13 +491,17 @@ const MessageBlock = React.memo(function MessageBlock({
       ),
     ).then((parts) => {
       if (!live) return;
-      setDetail(group.steps.map((s, i) => `【${kindLabel(s.kind)}】\n${parts[i]}`).join("\n\n"));
+      setDetail(
+        group.steps
+          .map((s, i) => `${uiText("【{label}】", { label: kindLabel(s.kind, uiText) })}\n${parts[i]}`)
+          .join("\n\n"),
+      );
       loadedKey.current = detailKey;
     });
     return () => {
       live = false;
     };
-  }, [open, detailKey, group.steps, getDetail]);
+  }, [open, detailKey, group.steps, getDetail, uiText]);
 
   function toggle() {
     setOpen((o) => !o);
@@ -822,7 +833,9 @@ function ExecView({
       const relScrollTop = Math.max(0, vp.scrollTop - listOffsetTop);
       const viewportHeight = vp.clientHeight;
       setVpState((prev) =>
-        prev.hasViewport && Math.abs(prev.scrollTop - relScrollTop) < 4 && Math.abs(prev.viewportHeight - viewportHeight) < 2
+        prev.hasViewport &&
+        Math.abs(prev.scrollTop - relScrollTop) < 4 &&
+        Math.abs(prev.viewportHeight - viewportHeight) < 2
           ? prev
           : { scrollTop: relScrollTop, viewportHeight, hasViewport: true },
       );
@@ -863,7 +876,15 @@ function ExecView({
       viewportHeight: vpState.viewportHeight,
       focusIndex,
     });
-  }, [shouldVirtualize, vpState.hasViewport, vpState.scrollTop, vpState.viewportHeight, groups, focusIndex, measureVer]);
+  }, [
+    shouldVirtualize,
+    vpState.hasViewport,
+    vpState.scrollTop,
+    vpState.viewportHeight,
+    groups,
+    focusIndex,
+    measureVer,
+  ]);
 
   if (!win) {
     return (

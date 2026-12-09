@@ -14,6 +14,8 @@
     "prepare": "cd .. && husky web/.husky",
     "test": "node --test src/lib/*.test.mjs src/lib/i18n/i18n.test.mjs",
     "typecheck": "tsc --noEmit",
+    "check:dto": "node scripts/check-dto-contract.mjs",
+    "check:ui-invariants": "node scripts/ui-invariants.mjs",
     "i18n:audit": "node scripts/i18n-audit.mjs",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts"
   },

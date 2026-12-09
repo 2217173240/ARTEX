@@ -37,7 +37,7 @@ import {
   removeDecidingId,
 } from "@/lib/approval-queue";
 import { isImeComposing } from "@/lib/chat-send-mode";
-import { useI18n } from "@/lib/i18n";
+import { getActiveLocale, tActive, useI18n } from "@/lib/i18n";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -47,10 +47,11 @@ import type {
   InterceptReviewInput,
 } from "@/lib/types";
 import { cn, copyText } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 function fmtTime(value?: string) {
   if (!value) return "—";
-  return new Date(value).toLocaleString("zh-CN", {
+  return new Date(value).toLocaleString(getActiveLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -61,14 +62,14 @@ function fmtTime(value?: string) {
 
 function originLabel(row: InterceptApprovalRow) {
   if (row.task_id) return row.task_id;
-  if (row.conversation_id) return `对话 #${row.conversation_id}`;
+  if (row.conversation_id) return tActive("对话 #{v0}", { v0: row.conversation_id });
   return "—";
 }
 
 function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; detail?: boolean }) {
   const { t: uiText } = useI18n();
   const [locating, setLocating] = React.useState(false);
-  const label = detail && row.task_id ? `任务 ${row.task_id}` : originLabel(row);
+  const label = detail && row.task_id ? uiText("任务 {v0}", { v0: row.task_id }) : originLabel(row);
   const query = new URLSearchParams({ approval: String(row.id) });
   let href: string | undefined;
   if (row.conversation_id) {
@@ -401,7 +402,7 @@ export function ApprovalDetail({
       <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-3">
           <CodeBlock
-            label={`${current.agent_name || current.conv_agent_key || "Agent"} · 工具请求`}
+            label={uiText("{v0} · 工具请求", { v0: current.agent_name || current.conv_agent_key || "Agent" })}
             text={JSON.stringify(row.tool_input ?? {}, null, 2)}
           />
           {command ? (
@@ -906,25 +907,10 @@ export function ApprovalRecords({ taskId, readOnly = false }: { taskId?: string;
   latestLoad.current = load;
 
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      void load();
-    }, 5000);
-    const onVisibilityChange = () => {
-      if (typeof document !== "undefined" && !document.hidden) {
-        void load();
-      }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
+    const stop = startVisibilityPoll(() => load(), 5000);
     return () => {
       request.current++;
-      clearInterval(timer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
+      stop();
     };
   }, [load]);
 
@@ -1030,19 +1016,14 @@ export function ApprovalRecords({ taskId, readOnly = false }: { taskId?: string;
     .map((row) => ({
       conv_title: "",
       conv_agent_key: "",
-      rule_name: row.rule_id ? `规则 #${row.rule_id}` : "",
+      rule_name: row.rule_id ? uiText("规则 #{v0}", { v0: row.rule_id }) : "",
       ...historyById.get(row.id),
       ...row,
     }));
   const hasCountdownPending = pending.some((row) => approvalRemainingSeconds(row, Date.now()) !== null);
   React.useEffect(() => {
     if (!hasCountdownPending) return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      setNowMs(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
+    return startVisibilityPoll(() => setNowMs(Date.now()), 1000);
   }, [hasCountdownPending]);
   const title = taskId ? uiText("拦截审批") : uiText("审批记录");
   return (

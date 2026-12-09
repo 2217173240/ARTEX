@@ -1,13 +1,12 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
 import type { ParsedCompanyScopeText } from "@/lib/company-scope";
+import { useI18n } from "@/lib/i18n";
 import type { CompanyScopeKind } from "@/lib/types";
 
 const SCOPE_KIND_LABELS: Record<CompanyScopeKind, string> = {
@@ -64,7 +63,7 @@ export function ScopeTextEditor({
             const count = counts.get(kind as CompanyScopeKind) ?? 0;
             return count > 0 ? (
               <Badge key={kind} variant="secondary" className="font-mono tabular-nums">
-                {kindLabel} {count}
+                {uiText(kindLabel)} {count}
               </Badge>
             ) : null;
           })}
@@ -75,7 +74,7 @@ export function ScopeTextEditor({
           {parsed.errors.slice(0, 5).map((item) => (
             <span key={`${item.line}-${item.error}`} className="block">
               {uiText("第")} {item.line} {uiText("行：")}
-              {item.error}
+              {uiText(item.error)}
             </span>
           ))}
           {parsed.errors.length > 5 && (

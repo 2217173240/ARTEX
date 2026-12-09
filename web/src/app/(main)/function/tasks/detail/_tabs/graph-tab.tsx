@@ -2,10 +2,11 @@
 
 import * as React from "react";
 
-import { Card, CardContent } from "@/components/ui/card";
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import type { Edge, TaskNode } from "@/lib/types";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 export function GraphTab({ taskId }: { taskId: string }) {
   const [nodes, setNodes] = React.useState<TaskNode[]>([]);
@@ -37,11 +38,10 @@ export function GraphTab({ taskId }: { taskId: string }) {
           /* keep last good data */
         });
     };
-    load();
-    const timer = setInterval(load, 20000);
+    const stop = startVisibilityPoll(load, 20000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId]);
 

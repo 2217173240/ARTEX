@@ -7,9 +7,13 @@ import vm from "node:vm";
 const require = createRequire(import.meta.url);
 const ts = require("typescript");
 const source = fs.readFileSync(new URL("./index.tsx", import.meta.url), "utf8");
-const output = ts.transpileModule(source, { compilerOptions: {
-  module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
-} }).outputText;
+const output = ts.transpileModule(source, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    jsx: ts.JsxEmit.ReactJSX,
+    esModuleInterop: true,
+  },
+}).outputText;
 const module = { exports: {} };
 vm.runInNewContext(output, { require, module, exports: module.exports });
 const { translate, I18nProvider, useI18n } = module.exports;
@@ -42,44 +46,83 @@ test("preference hydration, toggling, document language, and blocked storage", (
   let blocked = false;
   const document = { documentElement: { lang: "zh-CN" } };
   const localStorage = {
-    getItem: () => { if (blocked) throw Error("denied"); return stored; },
-    setItem: (_key, value) => { if (blocked) throw Error("denied"); stored = value; },
+    getItem: () => {
+      if (blocked) throw Error("denied");
+      return stored;
+    },
+    setItem: (_key, value) => {
+      if (blocked) throw Error("denied");
+      stored = value;
+    },
   };
-  const hookReact = { ...React,
-    useState: () => [state, (value) => { state = value; }],
-    useEffect: (effect) => { effects.push(effect); },
+  const hookReact = {
+    ...React,
+    useState: () => [
+      state,
+      (value) => {
+        state = value;
+      },
+    ],
+    useEffect: (effect) => {
+      effects.push(effect);
+    },
     useCallback: (callback) => callback,
     useMemo: (factory) => factory(),
   };
   const sandboxModule = { exports: {} };
-  vm.runInNewContext(output, { require: (id) => id === "react" ? hookReact : require(id),
-    module: sandboxModule, exports: sandboxModule.exports, localStorage, document });
-  const render = () => { effects = []; return sandboxModule.exports.I18nProvider({ children: null }).props.value; };
+  vm.runInNewContext(output, {
+    require: (id) => (id === "react" ? hookReact : require(id)),
+    module: sandboxModule,
+    exports: sandboxModule.exports,
+    localStorage,
+    document,
+  });
+  const render = () => {
+    effects = [];
+    return sandboxModule.exports.I18nProvider({ children: null }).props.value;
+  };
   assert.equal(render().locale, "zh-CN");
-  effects.forEach((effect) => effect());
+  for (const effect of effects) effect();
   const hydrated = render();
   assert.equal(hydrated.locale, "en");
-  effects.forEach((effect) => effect());
+  for (const effect of effects) effect();
   assert.equal(document.documentElement.lang, "en");
   hydrated.setLocale("zh-CN");
   assert.equal(stored, "zh-CN");
   blocked = true;
   assert.doesNotThrow(() => render().setLocale("en"));
   assert.equal(state, "en");
-  assert.doesNotThrow(() => effects.forEach((effect) => effect()));
+  assert.doesNotThrow(() => {
+    for (const effect of effects) effect();
+  });
 });
 
 test("language selector exposes translated accessible label and switches locale", () => {
   const toggleSource = fs.readFileSync(new URL("../../components/language-toggle.tsx", import.meta.url), "utf8");
-  const toggleOutput = ts.transpileModule(toggleSource, { compilerOptions: {
-    module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
-  } }).outputText;
+  const toggleOutput = ts.transpileModule(toggleSource, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  }).outputText;
   let locale = "en";
   const toggleModule = { exports: {} };
   vm.runInNewContext(toggleOutput, {
-    require: (id) => id === "@/lib/i18n" ? { useI18n: () => ({ locale,
-      t: (text) => translate(locale, text), setLocale: (next) => { locale = next; } }) } : require(id),
-    module: toggleModule, exports: toggleModule.exports,
+    require: (id) =>
+      id === "@/lib/i18n"
+        ? {
+            useI18n: () => ({
+              locale,
+              t: (text) => translate(locale, text),
+              setLocale: (next) => {
+                locale = next;
+              },
+            }),
+          }
+        : require(id),
+    module: toggleModule,
+    exports: toggleModule.exports,
   });
   const selector = toggleModule.exports.LanguageToggle();
   assert.equal(selector.type, "select");

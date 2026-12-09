@@ -679,7 +679,7 @@ export function FindingCaseList({
                 <CardContent
                   id={`finding-case-members-${group.id}`}
                   role="region"
-                  aria-label={`${group.title}的原始子报告`}
+                  aria-label={uiText("{v0}的原始子报告", { v0: group.title })}
                   className="border-t bg-muted/20 px-4 py-4 sm:px-6"
                 >
                   <p className="mb-3 text-muted-foreground text-xs">{uiText("原始子报告 · 各自等级和证据保留")}</p>

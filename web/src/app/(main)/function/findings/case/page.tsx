@@ -32,7 +32,7 @@ import { useI18n } from "@/lib/i18n";
 import type { FindingCaseDetail } from "@/lib/types";
 
 function CaseDetailInner() {
-  const { t: uiText } = useI18n();
+  const { locale, t: uiText } = useI18n();
   const params = useSearchParams();
   const id = params.get("id") ?? "";
   const contextTask = params.get("context_task") ?? undefined;
@@ -284,7 +284,7 @@ function CaseDetailInner() {
                         report_updated: uiText("更新统一报告"),
                       } as Record<string, string>
                     )[e.action] ?? e.action}{" "}
-                    · {new Date(e.created_at).toLocaleString("zh-CN")}
+                    · {new Date(e.created_at).toLocaleString(locale)}
                   </p>
                   <p className="text-muted-foreground">
                     {e.reason}

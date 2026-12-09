@@ -1,8 +1,9 @@
+import ts from "typescript";
+
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import ts from "typescript";
 
 const source = readFileSync(new URL("./api.ts", import.meta.url), "utf8");
 const tree = ts.createSourceFile("api.ts", source, ts.ScriptTarget.Latest, true);

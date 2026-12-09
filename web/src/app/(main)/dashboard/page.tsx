@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import Link from "next/link";
@@ -24,6 +22,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
+import { tActive, useI18n } from "@/lib/i18n";
 import type {
   Activity,
   Agent,
@@ -57,12 +56,12 @@ function fmtRel(ts?: string | number): string {
   if (!ts) return "—";
   const ms = Date.now() - (typeof ts === "number" ? ts * 1000 : Date.parse(ts as string));
   const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s 前`;
+  if (s < 60) return tActive("{v0}s 前", { v0: s });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m 前`;
+  if (m < 60) return tActive("{v0}m 前", { v0: m });
   const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h 前`;
-  return `${Math.floor(h / 24)}d 前`;
+  if (h < 24) return tActive("{v0}h 前", { v0: h });
+  return tActive("{v0}d 前", { v0: Math.floor(h / 24) });
 }
 
 function fmtTokens(n: number): string {
@@ -1069,7 +1068,7 @@ export default function DashboardPage() {
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
         {/* 资产分布 */}
         <Card className="p-4">
-          <SectionTitle icon={NetworkIcon} sub="按类型">
+          <SectionTitle icon={NetworkIcon} sub={uiText("按类型")}>
             {uiText("资产分布")}
           </SectionTitle>
 
@@ -1102,7 +1101,7 @@ export default function DashboardPage() {
 
         {/* 流量状态码 */}
         <Card className="p-4">
-          <SectionTitle icon={ActivityIcon} sub={`${traffic.length} 次请求`}>
+          <SectionTitle icon={ActivityIcon} sub={uiText("{v0} 次请求", { v0: traffic.length })}>
             {uiText("流量状态码")}
           </SectionTitle>
 

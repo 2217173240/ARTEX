@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import { toast } from "sonner";
@@ -19,6 +17,7 @@ import {
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import type { Finding, FindingsPage } from "@/lib/types";
 
 export function LinkTrafficDialog({

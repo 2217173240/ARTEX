@@ -232,10 +232,24 @@ function pageHarness(initialTask) {
         "@/lib/chat-send-mode": {
           isImeComposing: (e) => Boolean(e?.nativeEvent?.isComposing || e?.nativeEvent?.keyCode === 229),
         },
-        "@/lib/i18n": { useI18n: () => ({ t: translateUI }) },
+        "@/lib/i18n": { useI18n: () => ({ t: translateUI }), getActiveLocale: () => "zh-CN", tActive: translateUI },
         "@/lib/utils": {
           cn: (...values) => values.filter(Boolean).join(" "),
           copyText: async () => true,
+        },
+        "@/lib/visibility-poll": {
+          startVisibilityPoll: (fn, delay, options) => {
+            if (options?.immediate !== false) void fn();
+            const id = schedule(
+              () => {
+                if (options?.isPaused?.()) return;
+                void fn();
+              },
+              delay,
+              true,
+            );
+            return () => timers.delete(id);
+          },
         },
         sonner: { toast: { success: () => undefined, error: () => undefined } },
       })[name] ?? components,

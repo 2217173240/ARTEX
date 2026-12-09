@@ -1,10 +1,10 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
+
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import type { Activity, InterceptExecution } from "@/lib/types";
 
 // Resolve one exact persisted call, independently of transcript pagination.
@@ -98,7 +98,7 @@ export function useApprovalHistory(
     return () => {
       cancelled = true;
     };
-  }, [source, loaded, loadPage, mergePage]);
+  }, [source, loaded, loadPage, mergePage, uiText]);
   return {
     ready: !!source && result?.source === source && !result.error,
     error: result?.source === source ? result?.error : undefined,

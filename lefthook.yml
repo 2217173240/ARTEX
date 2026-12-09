@@ -11,3 +11,9 @@ pre-commit:
       glob: '*.{js,ts,jsx,tsx}'
       run: npx --no-install biome check --write --no-errors-on-unmatched {staged_files}
       stage_fixed: true
+    03-i18n-audit:
+      glob: "web/src/**"
+      run: cd web && node scripts/i18n-audit.mjs
+    04-dto-contract:
+      glob: "{web/src/lib/types.ts,server/dto.go}"
+      run: cd web && node scripts/check-dto-contract.mjs

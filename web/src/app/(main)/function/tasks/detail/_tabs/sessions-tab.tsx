@@ -49,15 +49,17 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useSessionIntents } from "@/hooks/use-session-intents";
 import { useSideQuestions } from "@/hooks/use-side-questions";
-import { api, sseUrl } from "@/lib/api";
+import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
-import { useI18n } from "@/lib/i18n";
-import { createFrameBatcher } from "@/lib/transcript-groups";
+import { type EventStreamHandle, openEventStream } from "@/lib/event-stream";
+import { tActive, useI18n } from "@/lib/i18n";
 import { MOCK } from "@/lib/mock/enabled";
 import { readActivityHistoryGap, startActivityFallback } from "@/lib/session-activity-fallback";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
+import { createFrameBatcher } from "@/lib/transcript-groups";
 import type {
   Activity,
   ChatAttachment,
@@ -72,6 +74,7 @@ import type {
   TokenTotal,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 // resolutionLabel names the LLM a session runs on. The badge shows this alone and
 // keeps the model id in its tooltip. Env-backed configs can arrive without a name,
@@ -252,7 +255,7 @@ const roleMeta = {
 // segment is a switchable UI session; only the current (highest) one is writable.
 const mainSessionId = (seg: number) => `s-main-${seg}`;
 const mainSessionKey = (seg: number) => `main:${seg}`;
-const mainSessionTitle = (seg: number) => `主 Agent · 会话 #${seg + 1}`;
+const mainSessionTitle = (seg: number) => tActive("主 Agent · 会话 #{v0}", { v0: seg + 1 });
 const MAIN_ID = mainSessionId(0);
 const MAIN_SESSION: Session = {
   id: MAIN_ID,
@@ -534,16 +537,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const storeRef = React.useRef(store);
   storeRef.current = store;
   // Worker sessions derived from exploration intents (paged past the old 300 cap).
-  const [intents, setIntents] = React.useState<TaskNode[]>([]);
-  const [intentAssets, setIntentAssets] = React.useState<IntentAsset[]>([]);
-  const [olderIntents, setOlderIntents] = React.useState<TaskNode[]>([]);
-  const [firstIntentsHasMore, setFirstIntentsHasMore] = React.useState(false);
-  const [olderIntentsHasMore, setOlderIntentsHasMore] = React.useState(false);
-  const [hasLoadedOlderIntentsPage, setHasLoadedOlderIntentsPage] = React.useState(false);
-  const [loadingOlderIntents, setLoadingOlderIntents] = React.useState(false);
-  const olderIntentsRequestRef = React.useRef<{ taskId: string; busy: boolean } | null>(null);
-  // Invalidate during navigation, before the replacement list effect runs.
-  if (olderIntentsRequestRef.current?.taskId !== taskId) olderIntentsRequestRef.current = null;
+  const { loadingOlderIntents, allIntents, intentAssetsByID, intentsHasMore, loadOlderIntents, patchIntentState } =
+    useSessionIntents(taskId);
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
@@ -598,15 +593,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     }
   }
 
-  const patchIntentState = React.useCallback((intentId: string, state?: string) => {
-    const patch = (rows: TaskNode[]) =>
-      state
-        ? rows.map((row) => (row.id === intentId ? { ...row, state } : row))
-        : rows.filter((row) => row.id !== intentId);
-    setIntents(patch);
-    setOlderIntents(patch);
-  }, []);
-
   const controlWorker = React.useCallback(
     async (session: Session, action: "pause" | "resume" | "cancel", reason?: string, mode?: "soft" | "hard") => {
       if (!session.intent_id || session.inherited || controllingIntent) return;
@@ -627,7 +613,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           // 真删除:意图及独占下游已物理移除,从列表剔除该行。
           patchIntentState(session.intent_id);
           const d = res.deleted;
-          const extra = d ? `（含 ${d.intents} 意图 / ${d.facts} 事实 / ${d.findings} 漏洞）` : "";
+          const extra = d
+            ? uiText("（含 {v0} 意图 / {v1} 事实 / {v2} 漏洞）", {
+                v0: d.intents,
+                v1: d.facts,
+                v2: d.findings,
+              })
+            : "";
           toast.success(uiText("Worker #{v0} 及其独占下游已彻底删除{v1}", { v0: session.intent_id, v1: extra }));
           setCancelReason("");
         } else {
@@ -658,12 +650,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
   // Refs backing SSE/loading without re-render churn.
   const snapshotRef = React.useRef(0); // task-level snapshot cursor → SSE since=
-  const esRef = React.useRef<EventSource | null>(null);
+  const esRef = React.useRef<EventStreamHandle | null>(null);
   const activeKeyRef = React.useRef(mainSessionKey(0)); // current session key (for SSE dispatch/unread)
   const atBottomRef = React.useRef(true); // transcript pinned to bottom?
   const llmToastSeqRef = React.useRef<Set<number>>(new Set());
   const chatStatusRequestRef = React.useRef(0);
-  const firstIntentsRef = React.useRef<TaskNode[]>([]);
   // Per-key request token: a stale response for a key is ignored (guards fast
   // latest/older interleaving). Writes are ALWAYS keyed, so a late response can only
   // touch its own session cache — never the currently-viewed one (see §7.5).
@@ -812,11 +803,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const t = setInterval(load, 5000);
+    const stop = startVisibilityPoll(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, [taskId]);
 
@@ -835,11 +825,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           // activity remains a conservative fallback.
         });
     };
-    void load();
-    const timer = setInterval(load, 2000);
+    const stop = startVisibilityPoll(load, 2000);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId]);
 
@@ -854,11 +843,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const timer = setInterval(load, 10_000);
+    const stop = startVisibilityPoll(load, 10_000);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId]);
 
@@ -873,11 +861,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const t = setInterval(load, 5000);
+    const stop = startVisibilityPoll(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, [taskId]);
 
@@ -893,12 +880,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // ID) resumes from the DB, so a dropped realtime link self-heals; seq-merge dedups.
   React.useEffect(() => {
     setStore({});
-    setIntents([]);
-    setIntentAssets([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    setHasLoadedOlderIntentsPage(false);
     setTaskTokens(null);
     setSessionTokens({});
     setLLMResolutions(null);
@@ -1025,41 +1006,42 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           };
         });
         // Open the single task SSE from the snapshot cursor.
-        const es = new EventSource(
-          sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
-          { withCredentials: true },
+        const stream = openEventStream(
+          `/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`,
+          {
+            onOpen: () => setSseLive(true),
+            onError: () => setSseLive(false), // EventSource auto-reconnects; DB compensates the gap
+            onMessage: (e) => {
+              let a: Activity;
+              try {
+                a = JSON.parse(e.data) as Activity;
+              } catch {
+                return; // ignore malformed frame
+              }
+              if ((a.kind === "llm_switch" || a.kind === "llm_failover") && !llmToastSeqRef.current.has(a.seq)) {
+                llmToastSeqRef.current.add(a.seq);
+                const transition = a.metadata?.llm_transition;
+                if (transition?.mode === "exhausted" || a.is_error) {
+                  toast.error(a.summary, { id: `task-${taskId}-llm-${a.seq}` });
+                } else if (transition?.mode === "automatic") {
+                  toast.success(a.summary, { id: `task-${taskId}-llm-${a.seq}` });
+                } else {
+                  toast.info(a.summary, { id: `task-${taskId}-llm-${a.seq}` });
+                }
+                void api
+                  .taskLLMResolution(taskId)
+                  .then((value) => {
+                    if (alive) setLLMResolutions(value);
+                  })
+                  .catch(() => {
+                    // The periodic resolver poll will retry if this event-triggered refresh fails.
+                  });
+              }
+              sseBatcher.push(a);
+            },
+          },
         );
-        esRef.current = es;
-        es.onopen = () => setSseLive(true);
-        es.onerror = () => setSseLive(false); // EventSource auto-reconnects; DB compensates the gap
-        es.onmessage = (e) => {
-          let a: Activity;
-          try {
-            a = JSON.parse(e.data) as Activity;
-          } catch {
-            return; // ignore malformed frame
-          }
-          if ((a.kind === "llm_switch" || a.kind === "llm_failover") && !llmToastSeqRef.current.has(a.seq)) {
-            llmToastSeqRef.current.add(a.seq);
-            const transition = a.metadata?.llm_transition;
-            if (transition?.mode === "exhausted" || a.is_error) {
-              toast.error(a.summary, { id: `task-${taskId}-llm-${a.seq}` });
-            } else if (transition?.mode === "automatic") {
-              toast.success(a.summary, { id: `task-${taskId}-llm-${a.seq}` });
-            } else {
-              toast.info(a.summary, { id: `task-${taskId}-llm-${a.seq}` });
-            }
-            void api
-              .taskLLMResolution(taskId)
-              .then((value) => {
-                if (alive) setLLMResolutions(value);
-              })
-              .catch(() => {
-                // The periodic resolver poll will retry if this event-triggered refresh fails.
-              });
-          }
-          sseBatcher.push(a);
-        };
+        esRef.current = stream;
       })
       .catch((err) => {
         if (!alive || reqTokenRef.current.mainboot !== token) return;
@@ -1076,117 +1058,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     };
   }, [taskId, patchStore]);
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () =>
-      api
-        .taskIntentAssets(taskId)
-        .then((assets) => {
-          if (active) setIntentAssets(assets);
-        })
-        .catch(() => {
-          // The next poll retries; Worker controls and transcripts remain available.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  // ── worker (intent) session list — paged, poll first page lightly ───────────────
-  React.useEffect(() => {
-    const request = { taskId, busy: false };
-    olderIntentsRequestRef.current = request;
-    firstIntentsRef.current = [];
-    setIntents([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    setHasLoadedOlderIntentsPage(false);
-    setLoadingOlderIntents(false);
-    const load = () =>
-      api
-        .intentsPage(taskId, 0, 300)
-        .then((r) => {
-          if (olderIntentsRequestRef.current !== request) return;
-          const freshIds = new Set(r.items.map((item) => item.id));
-          const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-          const displaced = r.hasMore
-            ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-            : [];
-          if (displaced.length > 0) {
-            setOlderIntents((previous) => {
-              const byId = new Map(previous.map((item) => [item.id, item]));
-              for (const item of displaced) byId.set(item.id, item);
-              return [...byId.values()];
-            });
-          }
-          firstIntentsRef.current = r.items;
-          setIntents(r.items);
-          setFirstIntentsHasMore(r.hasMore);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      if (olderIntentsRequestRef.current === request) olderIntentsRequestRef.current = null;
-      clearInterval(t);
-    };
-  }, [taskId]);
-
-  const loadOlderIntents = React.useCallback(() => {
-    const request = olderIntentsRequestRef.current;
-    if (!request || request.busy || request.taskId !== taskId) return;
-    const all = [...intents, ...olderIntents];
-    const minId = all.reduce((m, n) => Math.min(m, Number(n.id)), Infinity);
-    if (!Number.isFinite(minId)) return;
-    request.busy = true;
-    setLoadingOlderIntents(true);
-    api
-      .intentsPage(taskId, minId, 300)
-      .then((r) => {
-        if (olderIntentsRequestRef.current !== request) return;
-        setOlderIntents((prev) => {
-          const seen = new Set([...intents, ...prev].map((n) => n.id));
-          return [...prev, ...r.items.filter((n) => !seen.has(n.id))];
-        });
-        setOlderIntentsHasMore(r.hasMore);
-        setHasLoadedOlderIntentsPage(true);
-      })
-      .catch(() => {
-        // A later manual retry can fetch this page again.
-      })
-      .finally(() => {
-        if (olderIntentsRequestRef.current !== request) return;
-        request.busy = false;
-        setLoadingOlderIntents(false);
-      });
-  }, [taskId, intents, olderIntents]);
-
-  // Combined, de-duplicated worker list (newest first page + older loaded pages).
-  const allIntents = React.useMemo(() => {
-    const byId = new Map<string, TaskNode>();
-    for (const n of olderIntents) byId.set(n.id, n);
-    for (const n of intents) byId.set(n.id, n); // fresh poll wins over older snapshot
-    return [...byId.values()].sort((a, b) => Number(b.id) - Number(a.id));
-  }, [intents, olderIntents]);
-  const intentAssetsByID = React.useMemo(() => {
-    const grouped = new Map<string, IntentAsset[]>();
-    for (const asset of intentAssets) {
-      const key = String(asset.intent_id);
-      const current = grouped.get(key);
-      if (current) current.push(asset);
-      else grouped.set(key, [asset]);
-    }
-    return grouped;
-  }, [intentAssets]);
-
   const workerSessions = React.useMemo(() => allIntents.map(intentToSession), [allIntents]);
-  const intentsHasMore = hasLoadedOlderIntentsPage ? olderIntentsHasMore : firstIntentsHasMore;
 
   // For each worker session (intent), derive the display title from the intent
   // payload summary. Also store the full TaskNode for the hover-JSON tooltip.
@@ -1322,20 +1194,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const hasLiveActivity = liveMainSeg !== null || plannerLive || mainBusy || workerSessions.some((s) => s.live);
   React.useEffect(() => {
     if (!hasLiveActivity) return;
-    const tick = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      setTick((t) => t + 1);
-    };
-    const id = setInterval(tick, 1500);
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", tick);
-    }
-    return () => {
-      clearInterval(id);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", tick);
-      }
-    };
+    return startVisibilityPoll(() => setTick((t) => t + 1), 1500, { immediate: false });
   }, [hasLiveActivity]);
   // 折叠态（手机端）标题栏要替代整张列表：显示当前会话名 + 其它会话的未读合计，
   // 否则收起后既不知道自己在看哪个会话，也看不到别处有新消息。

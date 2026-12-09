@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import { useEffect, useState } from "react";
 
 import { useRouter } from "next/navigation";
@@ -11,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
+import { useI18n } from "@/lib/i18n";
 
 export default function SetupPage() {
   const { t: uiText } = useI18n();
@@ -76,7 +75,6 @@ export default function SetupPage() {
           <div className="absolute size-80 rounded-full border border-primary-foreground/10" />
           <div className="absolute size-60 rounded-full border border-primary-foreground/15" />
           <div className="absolute size-40 rounded-full border border-primary-foreground/20" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/logo.svg" alt="ARTEX" width={160} height={160} className="relative brightness-0 invert" />
         </div>
       </div>
@@ -150,7 +148,11 @@ export default function SetupPage() {
               {error && (
                 <p className="text-sm text-destructive">{"key" in error ? uiText(error.key) : error.message}</p>
               )}
-              <Button type="submit" className="w-full" disabled={loading || !setupToken.trim() || !password || !confirm}>
+              <Button
+                type="submit"
+                className="w-full"
+                disabled={loading || !setupToken.trim() || !password || !confirm}
+              >
                 {loading ? uiText("保存中...") : uiText("设置密码并登录")}
               </Button>
             </form>

@@ -1,7 +1,6 @@
+import { httpHref, sameOriginImageSrc } from "./markdown-url.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-
-import { httpHref, sameOriginImageSrc } from "./markdown-url.ts";
 
 test("sameOriginImageSrc allows only same-origin /api/ and /uploads/ paths", () => {
   const origin = "http://127.0.0.1:8080";

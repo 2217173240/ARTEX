@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import { useEffect, useRef, useState } from "react";
 
 import { useRouter } from "next/navigation";
@@ -15,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
+import { useI18n } from "@/lib/i18n";
 
 export default function LoginPage() {
   const { t } = useI18n();
@@ -26,7 +25,7 @@ export default function LoginPage() {
   const [agreed, setAgreed] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [readToEnd, setReadToEnd] = useState(false);
-  const termsBodyRef = useRef<HTMLDivElement>(null);
+  const termsBodyRef = useRef<HTMLElement>(null);
 
   // 滚动到条款底部（含无需滚动即可完整展示的情况）方可点击「同意」。
   function handleTermsScroll() {
@@ -40,7 +39,10 @@ export default function LoginPage() {
     // 打开时重置，并处理内容本就不足一屏、无法触发滚动的场景。
     setReadToEnd(false);
     const el = termsBodyRef.current;
-    if (el && el.scrollHeight <= el.clientHeight + 8) setReadToEnd(true);
+    if (el) {
+      el.tabIndex = 0;
+      if (el.scrollHeight <= el.clientHeight + 8) setReadToEnd(true);
+    }
   }, [termsOpen]);
 
   useEffect(() => {
@@ -96,7 +98,6 @@ export default function LoginPage() {
           <div className="absolute size-80 rounded-full border border-primary-foreground/10" />
           <div className="absolute size-60 rounded-full border border-primary-foreground/15" />
           <div className="absolute size-40 rounded-full border border-primary-foreground/20" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/logo.svg" alt="ARTEX" width={160} height={160} className="relative brightness-0 invert" />
         </div>
       </div>
@@ -175,10 +176,8 @@ export default function LoginPage() {
             </div>
           </DialogHeader>
 
-          <div
+          <section
             ref={termsBodyRef}
-            tabIndex={0}
-            role="region"
             aria-label={t("使用须知正文")}
             onScroll={handleTermsScroll}
             className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -317,7 +316,7 @@ export default function LoginPage() {
                 )}
               </p>
             </section>
-          </div>
+          </section>
 
           <DialogFooter className="mx-0 mb-0 flex-col items-stretch gap-2 rounded-b-xl px-6 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-xs text-muted-foreground">
