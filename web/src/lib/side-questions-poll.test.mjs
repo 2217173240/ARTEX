@@ -111,7 +111,7 @@ function sideQuestionsHarness({ initialRunningItem }) {
   }
 
   const visibilityPoll = loadTS(path.join(libDir, "visibility-poll.ts"), {
-    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    document: { hidden: false, addEventListener: () => undefined, removeEventListener: () => undefined },
     setInterval(callback, delay) {
       const id = ++timerId;
       timers.set(id, { callback, delay });
@@ -123,13 +123,21 @@ function sideQuestionsHarness({ initialRunningItem }) {
   });
 
   const sidePoll = loadTS(path.join(libDir, "side-questions-poll.ts"));
+  const eventStream = loadTS(path.join(libDir, "event-stream.ts"), {
+    EventSource: FakeEventSource,
+    require: (name) => {
+      if (name === "@/lib/api") return { sseUrl: (p) => p };
+      throw new Error(`unexpected require: ${name}`);
+    },
+  });
 
   const hookMod = loadTS(path.join(libDir, "../hooks/use-side-questions.ts"), {
     require: (name) =>
       ({
         react: React,
-        sonner: { toast: { error() {} } },
+        sonner: { toast: { error: () => undefined } },
         "@/lib/api": { sseUrl: (p) => p },
+        "@/lib/event-stream": eventStream,
         "@/lib/side-questions": {
           isBtwCommand: () => false,
           sideAPI: {
@@ -150,12 +158,14 @@ function sideQuestionsHarness({ initialRunningItem }) {
     EventSource: FakeEventSource,
   });
 
+  const runSideQuestions = hookMod.useSideQuestions;
+
   async function flush() {
     for (let turn = 0; turn < 20; turn++) {
       if (dirty) {
         dirty = false;
         hookIndex = 0;
-        result = hookMod.useSideQuestions("/api/conversations/1");
+        result = runSideQuestions("/api/conversations/1");
         effects.splice(0).forEach((effect) => {
           effect();
         });

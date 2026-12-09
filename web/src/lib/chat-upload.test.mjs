@@ -49,7 +49,8 @@ function deferred() {
 }
 
 // Model the default Chinese locale while retaining parameter interpolation.
-const uiText = (key, params = {}) => key.replace(/\{(\w+)\}/g, (match, name) => Object.hasOwn(params, name) ? String(params[name]) : match);
+const uiText = (key, params = {}) =>
+  key.replace(/\{(\w+)\}/g, (match, name) => (Object.hasOwn(params, name) ? String(params[name]) : match));
 
 function draftHarness(options = {}) {
   const creates = [];

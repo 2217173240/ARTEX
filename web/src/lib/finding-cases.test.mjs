@@ -102,6 +102,8 @@ function harness(component, initialProps) {
           useI18n: () => ({
             t: translateUI,
           }),
+          getActiveLocale: () => "zh-CN",
+          tActive: translateUI,
         },
         "@/lib/utils": { cn: (...v) => v.filter(Boolean).join(" ") },
       })[name] ?? components,

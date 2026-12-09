@@ -255,7 +255,12 @@ html {
 
 .http-line-row::before {
   content: attr(data-line);
-  content: attr(data-line) / "";
+}
+
+@supports (content: "" / "") {
+  .http-line-row::before {
+    content: attr(data-line) / "";
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,60 +1,14 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
-import { Input } from "@/components/ui/input";
+
 import { Button } from "@/components/ui/button";
-import { sseUrl } from "@/lib/api";
-import { MOCK } from "@/lib/mock/enabled";
+import { Input } from "@/components/ui/input";
+import { api } from "@/lib/api";
+import { openEventStream } from "@/lib/event-stream";
+import { useI18n } from "@/lib/i18n";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-// Mock demo：无后端 SSE，塞几行示例日志。
-const MOCK_LOGS: LogLine[] = [
-  {
-    seq: 1,
-    ts: "2026-07-26T03:55:00Z",
-    level: "info",
-    tag: "engine",
-    text: "ARTEX v0.1.0 backend listening on :8787 (workers=3)",
-  },
-  {
-    seq: 2,
-    ts: "2026-07-26T03:55:01Z",
-    level: "info",
-    tag: "config",
-    text: "LLM configured from DB: anthropic / claude-opus-4-8",
-  },
-  {
-    seq: 3,
-    ts: "2026-07-26T03:56:10Z",
-    level: "info",
-    tag: "planner",
-    text: "task t-acme-web: 第 3 轮规划，生成意图 i-4",
-  },
-  {
-    seq: 4,
-    ts: "2026-07-26T03:57:00Z",
-    level: "warn",
-    tag: "guard",
-    text: "block bash: 目标越界 out.evil.example 不在 scope 内",
-  },
-  {
-    seq: 5,
-    ts: "2026-07-26T03:57:30Z",
-    level: "info",
-    tag: "work#1",
-    text: "report_finding: Default Credentials (high) 已落库",
-  },
-  {
-    seq: 6,
-    ts: "2026-07-26T03:58:20Z",
-    level: "error",
-    tag: "work#3",
-    text: "intercept: mysqldump 命中破坏性规则，等待人工审批",
-  },
-];
 
 const levelTone: Record<LogLine["level"], string> = {
   info: "text-foreground/80",
@@ -101,9 +55,14 @@ export default function LogsPage() {
   // Live tail via SSE. on connect, replays whatever is in the ring (includes
   // DB-restored history from the last 100 rows written before restart).
   React.useEffect(() => {
-    if (MOCK) {
-      setLines(MOCK_LOGS);
-      return;
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      let active = true;
+      void import("@/lib/mock/handler").then(({ MOCK_LOGS }) => {
+        if (active) setLines(MOCK_LOGS);
+      });
+      return () => {
+        active = false;
+      };
     }
     const flushPending = () => {
       rafRef.current = null;
@@ -115,21 +74,22 @@ export default function LogsPage() {
         return fresh.length ? [...prev, ...fresh].slice(-3000) : prev;
       });
     };
-    const es = new EventSource(sseUrl("/api/logs/stream?since=0"), { withCredentials: true });
-    es.onmessage = (e) => {
-      if (pausedRef.current) return;
-      try {
-        const l = JSON.parse(e.data) as LogLine;
-        pendingLogsRef.current.push(l);
-        if (rafRef.current === null) {
-          rafRef.current = requestAnimationFrame(flushPending);
+    const stream = openEventStream("/api/logs/stream?since=0", {
+      onMessage: (e) => {
+        if (pausedRef.current) return;
+        try {
+          const l = JSON.parse(e.data) as LogLine;
+          pendingLogsRef.current.push(l);
+          if (rafRef.current === null) {
+            rafRef.current = requestAnimationFrame(flushPending);
+          }
+        } catch {
+          /* ignore malformed frame */
         }
-      } catch {
-        /* ignore malformed frame */
-      }
-    };
+      },
+    });
     return () => {
-      es.close();
+      stream.close();
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -147,10 +107,7 @@ export default function LogsPage() {
     if (loadingHistory) return;
     setLoadingHistory(true);
     try {
-      const params = minDbId > 0 ? `?before=${minDbId}&limit=200` : `?limit=200`;
-      const res = await fetch(`/api/logs/history${params}`);
-      if (!res.ok) return;
-      const data = (await res.json()) as { items: LogLine[]; has_more: boolean };
+      const data = await api.logsHistory({ before: minDbId > 0 ? minDbId : undefined, limit: 200 });
       if (data.items?.length) {
         // Assign synthetic seq numbers below current minimum to keep dedup working.
         setLines((prev) => {
@@ -172,6 +129,8 @@ export default function LogsPage() {
         });
       }
       setHasMore(data.has_more ?? false);
+    } catch {
+      // Keep current log buffer; user can retry loading older history.
     } finally {
       setLoadingHistory(false);
     }
@@ -186,11 +145,18 @@ export default function LogsPage() {
     );
   }, [lines, q, level]);
 
+  const filteredLength = filtered.length;
   React.useEffect(() => {
-    if (stick.current && !paused && scrollContainerRef.current) {
+    if (filteredLength >= 0 && stick.current && !paused && scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
     }
-  }, [filtered, paused]);
+  }, [filteredLength, paused]);
+
+  React.useEffect(() => {
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.tabIndex = 0;
+    }
+  }, []);
 
   const counts = React.useMemo(() => {
     let warn = 0,
@@ -254,7 +220,6 @@ export default function LogsPage() {
 
         <div
           ref={scrollContainerRef}
-          tabIndex={0}
           role="log"
           aria-label={uiText("运行日志")}
           onScroll={(e) => {

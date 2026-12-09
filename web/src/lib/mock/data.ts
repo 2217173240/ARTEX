@@ -25,8 +25,8 @@ import type {
   LLMTask,
   MCPServer,
   MCPTool,
-  NotificationChannel,
   MissingSkill,
+  NotificationChannel,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -61,7 +61,6 @@ export const tasks: Task[] = [
     status: "running",
     created_at: T("2026-07-24T09:12:00Z"),
     created_unix: 1785489120,
-    last_activity: T("2026-07-26T03:58:22Z"),
     last_activity_unix: 1785643102,
     paused: false,
     active: true,
@@ -87,7 +86,6 @@ export const tasks: Task[] = [
     status: "running",
     created_at: T("2026-07-25T14:05:00Z"),
     created_unix: 1785592500,
-    last_activity: T("2026-07-26T03:40:10Z"),
     last_activity_unix: 1785642010,
     paused: false,
     active: false,
@@ -113,7 +111,6 @@ export const tasks: Task[] = [
     status: "paused",
     created_at: T("2026-07-22T08:30:00Z"),
     created_unix: 1785313800,
-    last_activity: T("2026-07-23T18:40:10Z"),
     last_activity_unix: 1785436810,
     paused: true,
     active: false,
@@ -140,7 +137,6 @@ export const tasks: Task[] = [
     created_unix: 1784966400,
     completed_at: T("2026-07-20T22:11:00Z"),
     completed_unix: 1785190260,
-    last_activity: T("2026-07-20T22:11:00Z"),
     last_activity_unix: 1785190260,
     paused: false,
     active: false,
@@ -4233,16 +4229,18 @@ export function llmRecordDetail(id: number, records = llmRecords) {
 
 // Notification demo fixtures are disabled and contain no credentials. The .invalid
 // endpoint is illustrative only; the mock implements no delivery/network action.
-export const notificationChannels: NotificationChannel[] = [{
-  id: 9001,
-  name: "Synthetic demo notification channel",
-  kind: "webhook",
-  enabled: false,
-  mode: "realtime",
-  config: { url: "https://notifications.example.invalid/demo", method: "POST" },
-  filter: {},
-  rate_per_min: 10,
-  secret_keys: [],
-  created_at: "2026-10-15T00:00:00Z",
-  updated_at: "2026-10-15T00:00:00Z",
-}];
+export const notificationChannels: NotificationChannel[] = [
+  {
+    id: 9001,
+    name: "Synthetic demo notification channel",
+    kind: "webhook",
+    enabled: false,
+    mode: "realtime",
+    config: { url: "https://notifications.example.invalid/demo", method: "POST" },
+    filter: {},
+    rate_per_min: 10,
+    secret_keys: [],
+    created_at: "2026-10-15T00:00:00Z",
+    updated_at: "2026-10-15T00:00:00Z",
+  },
+];

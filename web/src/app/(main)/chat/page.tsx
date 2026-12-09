@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import {
@@ -24,10 +22,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
-import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { Transcript } from "@/components/transcript";
 import {
   AlertDialog,
@@ -59,6 +57,7 @@ import { mergeActivities } from "@/lib/activity-merge";
 import { ApiError, api, conversationTailRetryDelay } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { isImeComposing, shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
@@ -308,7 +307,11 @@ function LLMProfileRow({
   const [open, setOpen] = React.useState(false);
   const activeDefault = profiles.find((p) => p.is_default);
   const current = selected != null ? profiles.find((p) => Number(p.id) === selected) : null;
-  const label = current ? current.name : `默认${activeDefault ? `（${activeDefault.name}）` : ""}`;
+  const label = current
+    ? current.name
+    : activeDefault
+      ? uiText("默认（{v0}）", { v0: activeDefault.name })
+      : uiText("默认");
 
   return (
     <div className="flex min-w-0 shrink-0 items-center gap-1 px-1 pt-0.5 pb-1">
@@ -991,7 +994,7 @@ const ConversationItem = React.memo(function ConversationItem({
         <Checkbox
           checked={selectedForDelete}
           onCheckedChange={(checked) => onSelectedForDeleteChange(conv.id, checked === true)}
-          aria-label={`选择对话「${conv.title || uiText("新对话")}」`}
+          aria-label={uiText("选择对话「{v0}」", { v0: conv.title || uiText("新对话") })}
           className="ml-1 shrink-0"
         />
       )}
@@ -1041,7 +1044,7 @@ const ConversationItem = React.memo(function ConversationItem({
               </>
             )}
             <span className="shrink-0">
-              {new Date(conv.created_at).toLocaleDateString("zh-CN", {
+              {new Date(conv.created_at).toLocaleDateString(getActiveLocale(), {
                 month: "numeric",
                 day: "numeric",
                 hour: "2-digit",
@@ -1058,7 +1061,7 @@ const ConversationItem = React.memo(function ConversationItem({
             variant="ghost"
             size="icon-sm"
             className="text-muted-foreground shrink-0"
-            aria-label={`管理对话「${conv.title || uiText("新对话")}」`}
+            aria-label={uiText("管理对话「{v0}」", { v0: conv.title || uiText("新对话") })}
           >
             <MoreHorizontalIcon />
           </Button>
@@ -1145,7 +1148,7 @@ function AgentGroupHeader({
 let lastViewedConversation: { generation: string; id: number } | null = null;
 
 export default function ChatPage() {
-  const { t: uiText } = useI18n();
+  const { locale, t: uiText } = useI18n();
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
@@ -1349,8 +1352,8 @@ export default function ChatPage() {
     if (agentFilter !== null) keys.add(agentFilter);
     return [...keys]
       .map((key) => ({ key, name: agentByKey.get(key)?.name || key, count: counts.get(key) ?? 0 }))
-      .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
-  }, [convs, chatAgents, agentByKey, agentFilter]);
+      .sort((a, b) => a.name.localeCompare(b.name, locale));
+  }, [convs, chatAgents, agentByKey, agentFilter, locale]);
   const conversationCountLabel =
     agentFilter === null
       ? uiText("共 {v0} 个", { v0: convs.length })

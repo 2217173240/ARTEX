@@ -24,7 +24,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { findingReportHref, findingReturnHref, findingReturnTab, returnTaskId } from "@/lib/finding-navigation";
-import { useI18n } from "@/lib/i18n";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 
@@ -44,7 +44,7 @@ const FINDING_STATUSES: FindingStatus[] = [
 ];
 
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN");
+  return new Date(ts).toLocaleString(getActiveLocale());
 }
 
 // FieldRow is one label/value line in the right-hand status panel.

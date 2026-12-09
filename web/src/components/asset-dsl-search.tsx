@@ -1,13 +1,12 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import { SearchIcon } from "lucide-react";
 
 import { Input } from "@/components/ui/input";
 import { isImeComposing } from "@/lib/chat-send-mode";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 // ── DSL autocomplete ──────────────────────────────────────────────────────────

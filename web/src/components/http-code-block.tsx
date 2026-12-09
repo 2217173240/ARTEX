@@ -1,6 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
 import * as React from "react";
 
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
@@ -8,8 +7,9 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn, copyText } from "@/lib/utils";
 import { packetLines, selectedPacketText } from "@/lib/http-packet-selection";
+import { useI18n } from "@/lib/i18n";
+import { cn, copyText } from "@/lib/utils";
 
 function statusTone(status: number) {
   if (status >= 500) return "text-red-500";
@@ -136,7 +136,12 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
     const largeBody = bodyChars > MAX_HIGHLIGHT_BODY_CHARS;
     const bodyFormat =
       separator >= 0 && !largeBody
-        ? detectBodyFormat(sourceLines.slice(separator + 1).map((item) => item.text).join("\n"))
+        ? detectBodyFormat(
+            sourceLines
+              .slice(separator + 1)
+              .map((item) => item.text)
+              .join("\n"),
+          )
         : "plain";
 
     return sourceLines.map((item, index) => {

@@ -1,18 +1,17 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
+
 import {
-  RadioIcon,
-  SearchIcon,
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  Loader2Icon,
-  XIcon,
-  Trash2Icon,
   CopyIcon,
-  CheckIcon,
+  Loader2Icon,
+  RadioIcon,
+  SearchIcon,
+  Trash2Icon,
+  XIcon,
 } from "lucide-react";
 
 import {
@@ -25,20 +24,20 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-
-import { Card } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
-import type { LLMRecordItem, LLMRecordDetail, LLMTask } from "@/lib/types";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
+import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN", {
+  return new Date(ts).toLocaleString(getActiveLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -169,7 +168,9 @@ export default function LLMRecordsPage() {
       .then((s) => {
         if (alive) setRecEnabled(!!s.llm_record);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Keep current toggle state if settings fetch fails.
+      });
     return () => {
       alive = false;
     };
@@ -195,12 +196,14 @@ export default function LLMRecordsPage() {
   }, [session]);
 
   // Reset page on filter change.
+  const filterKey = `${sessionQ}|${model}|${size}|${pickedTask}`;
   React.useEffect(() => {
-    setPage(0);
-  }, [sessionQ, model, size, pickedTask]);
+    if (filterKey.length >= 0) setPage(0);
+  }, [filterKey]);
 
   // Load list.
   React.useEffect(() => {
+    const tick = reloadTick;
     let alive = true;
     setLoading(true);
     api
@@ -212,18 +215,22 @@ export default function LLMRecordsPage() {
         size,
       })
       .then((r) => {
-        if (!alive) return;
+        if (!alive || tick < 0) return;
         setRecords(r.records ?? []);
         setTotal(r.total ?? 0);
       })
-      .catch(() => {})
+      .catch(() => {
+        // Keep last rendered LLM records snapshot on transient error.
+      })
       .finally(() => alive && setLoading(false));
     api
       .llmTasks()
       .then((r) => {
         if (alive) setTasks(r.tasks ?? []);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Keep last rendered task filter list on transient error.
+      });
     return () => {
       alive = false;
     };
@@ -242,7 +249,9 @@ export default function LLMRecordsPage() {
         setPage(0);
         setReloadTick((t) => t + 1);
       })
-      .catch(() => {})
+      .catch(() => {
+        // Deletion failure leaves dialog state intact for retry.
+      })
       .finally(() => setDeleting(false));
   };
 
@@ -260,7 +269,9 @@ export default function LLMRecordsPage() {
       .then((d) => {
         if (alive) setDetail(d);
       })
-      .catch(() => {})
+      .catch(() => {
+        // Detail view remains empty on transient fetch failure.
+      })
       .finally(() => {
         if (alive) setDetailLoading(false);
       });

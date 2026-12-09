@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
 
 import {
@@ -42,9 +40,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import { useI18n } from "@/lib/i18n";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
@@ -326,8 +326,8 @@ function AddTaskAssetsSheet({
             value={scopeText}
             onValueChange={setScopeText}
             parsed={parsedScope}
-            label="测试资产与范围"
-            description="每行一条，自动识别域名、IP、CIDR、ICP 备案和关键词。"
+            label={uiText("测试资产与范围")}
+            description={uiText("每行一条，自动识别域名、IP、CIDR、ICP 备案和关键词。")}
           />
         </div>
         <SheetFooter>
@@ -424,12 +424,18 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       }
     };
     // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
-    const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(), 10_000);
+    let stopPoll: (() => void) | null = null;
+    const debounce = setTimeout(
+      () => {
+        if (!active) return;
+        stopPoll = startVisibilityPoll(load, 10_000);
+      },
+      dsl ? 400 : 0,
+    );
     return () => {
       active = false;
       clearTimeout(debounce);
-      clearInterval(timer);
+      stopPoll?.();
     };
   }, [page, query, refreshKey, size, tab, taskId]);
 

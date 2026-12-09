@@ -10,8 +10,8 @@ import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle }
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { useI18n } from "@/lib/i18n";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 
 export function BasicAuthCard() {
   const { t } = useI18n();
@@ -109,7 +109,9 @@ export function BasicAuthCard() {
               <FieldDescription>{t("与 ARTEX 登录密码独立。公网访问请使用 HTTPS。")}</FieldDescription>
             </Field>
             <FieldDescription>
-              {t("保存不会中断当前浏览器访问。可用无痕窗口检查验证弹窗；浏览器可能缓存凭据。关闭后保留账号密码，便于再次开启。")}
+              {t(
+                "保存不会中断当前浏览器访问。可用无痕窗口检查验证弹窗；浏览器可能缓存凭据。关闭后保留账号密码，便于再次开启。",
+              )}
             </FieldDescription>
             {error ? (
               <p role="alert" className="text-destructive text-sm">

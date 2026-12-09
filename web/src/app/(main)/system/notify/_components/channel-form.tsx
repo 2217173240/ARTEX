@@ -145,11 +145,15 @@ export function FilterSummary({ filter }: { filter: NotificationFilter }) {
   if (filter.min_severity) {
     parts.push(SEVERITY_OPTIONS.find((o) => o.value === filter.min_severity)?.label ?? filter.min_severity);
   }
-  if (filter.vulnclass_include?.length) parts.push(`类型含 ${filter.vulnclass_include.length} 词`);
-  if (filter.vulnclass_exclude?.length) parts.push(`排除 ${filter.vulnclass_exclude.length} 词`);
-  if (filter.task_ids?.length) parts.push(`${filter.task_ids.length} 个任务`);
-  if (filter.asset_ids?.length) parts.push(`${filter.asset_ids.length} 个资产`);
-  if (filter.on_status_change) parts.push("含状态变更");
+  if (filter.vulnclass_include?.length) {
+    parts.push(uiText("类型含 {v0} 词", { v0: filter.vulnclass_include.length }));
+  }
+  if (filter.vulnclass_exclude?.length) {
+    parts.push(uiText("排除 {v0} 词", { v0: filter.vulnclass_exclude.length }));
+  }
+  if (filter.task_ids?.length) parts.push(uiText("{v0} 个任务", { v0: filter.task_ids.length }));
+  if (filter.asset_ids?.length) parts.push(uiText("{v0} 个资产", { v0: filter.asset_ids.length }));
+  if (filter.on_status_change) parts.push(uiText("含状态变更"));
   if (parts.length === 0) {
     return <p className="text-muted-foreground text-sm">{uiText("全部漏洞")}</p>;
   }

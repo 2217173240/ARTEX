@@ -145,6 +145,20 @@ function pageHarness(view = "asset", { deferAssetTree = false, storage = new Map
     },
     "@/lib/status": { statusMeta: () => ({ label: "status" }) },
     "@/lib/utils": { cn: (...values) => values.filter(Boolean).join(" ") },
+    "@/lib/visibility-poll": {
+      startVisibilityPoll: (fn, delay, options) => {
+        if (options?.immediate !== false) void fn();
+        const id = schedule(
+          () => {
+            if (options?.isPaused?.()) return;
+            void fn();
+          },
+          delay,
+          true,
+        );
+        return () => timers.delete(id);
+      },
+    },
     sonner: { toast: { error: (message) => toasts.push(message), success: () => undefined } },
     "./_components/asset-tree": { AssetTree: "AssetTree", assetPathOf: () => [] },
     "./_components/findings-table": {

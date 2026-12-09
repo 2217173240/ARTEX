@@ -1,7 +1,5 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
@@ -12,6 +10,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
@@ -22,9 +21,7 @@ import { ThemeSwitcher } from "./sidebar/theme-switcher";
 import { UpdateBadge } from "./update-badge";
 
 const titleRoutes = sidebarItems
-  .flatMap((group) =>
-    group.items.flatMap((item) => (item.subItems ? item.subItems : [item])),
-  )
+  .flatMap((group) => group.items.flatMap((item) => (item.subItems ? item.subItems : [item])))
   .map((item) => ({ title: item.title, url: item.url }))
   .sort((a, b) => b.url.length - a.url.length);
 

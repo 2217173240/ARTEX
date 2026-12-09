@@ -1,0 +1,6 @@
+{
+  "description": "Explicit size ceilings (~10% headroom above measured clean non-mock static export baseline) enforced by web/scripts/audit-static-export.mjs.",
+  "maxTotalOutBytes": 10625000,
+  "maxTotalJsBytes": 6370000,
+  "maxSingleJsChunkBytes": 1545000
+}

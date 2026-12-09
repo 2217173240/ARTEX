@@ -129,6 +129,8 @@ function tableHarness(items = [finding()]) {
       useI18n: () => ({
         t: translateUI,
       }),
+      getActiveLocale: () => "zh-CN",
+      tActive: translateUI,
     },
     react: React,
     "react/jsx-runtime": { jsx, jsxs: jsx },

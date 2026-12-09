@@ -1,8 +1,9 @@
+import ts from "typescript";
+
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import ts from "typescript";
 
 const english = JSON.parse(fs.readFileSync(new URL("./i18n/en.json", import.meta.url), "utf8"));
 function authHarness(pageName, values = {}, callbackName = "handleSubmit") {
@@ -20,16 +21,34 @@ function authHarness(pageName, values = {}, callbackName = "handleSubmit") {
   assert.ok(errorRenderer, "actual error renderer must distinguish UI keys from server messages");
   let error = null;
   let locale = "zh-CN";
-  const translate = (key) => locale === "en" ? english[key] ?? key : key;
-  const handler = vm.runInNewContext(`${ts.transpileModule(submit.getText(tree), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText}\n${callbackName}`, {
-    agreed: false, password: "abc", confirm: "different", setupToken: "test-only-setup-token",
-    setError: (value) => { error = value; }, setLoading: () => {}, setChecking: () => {}, setSetupToken: () => {},
-    api: { initPassword: async () => {} }, auth: { signedIn: async () => {} }, router: { replace: () => {} },
-    t: translate, uiText: translate, Error, ...values,
-  });
+  const translate = (key) => (locale === "en" ? (english[key] ?? key) : key);
+  const handler = vm.runInNewContext(
+    `${ts.transpileModule(submit.getText(tree), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText}\n${callbackName}`,
+    {
+      agreed: false,
+      password: "abc",
+      confirm: "different",
+      setupToken: "test-only-setup-token",
+      setError: (value) => {
+        error = value;
+      },
+      setLoading: () => undefined,
+      setChecking: () => undefined,
+      setSetupToken: () => undefined,
+      api: { initPassword: async () => undefined },
+      auth: { signedIn: async () => undefined },
+      router: { replace: () => undefined },
+      t: translate,
+      uiText: translate,
+      Error,
+      ...values,
+    },
+  );
   return {
-    submit: () => handler({ preventDefault() {} }),
-    setLocale: (next) => { locale = next; },
+    submit: () => handler({ preventDefault: () => undefined }),
+    setLocale: (next) => {
+      locale = next;
+    },
     renderError: () => vm.runInNewContext(errorRenderer.getText(tree), { error, t: translate, uiText: translate }),
   };
 }
@@ -53,8 +72,15 @@ for (const [page, key, values] of [
 
 test("setup server error stays verbatim even when it matches a translated UI key", async () => {
   const message = "密码长度至少 8 位";
-  const harness = authHarness("setup", { password: "abcdefgh", confirm: "abcdefgh",
-    api: { initPassword: async () => { throw new Error(message); } } });
+  const harness = authHarness("setup", {
+    password: "abcdefgh",
+    confirm: "abcdefgh",
+    api: {
+      initPassword: async () => {
+        throw new Error(message);
+      },
+    },
+  });
   await harness.submit();
   assert.equal(harness.renderError(), message);
   harness.setLocale("en");
@@ -64,14 +90,35 @@ test("setup server error stays verbatim even when it matches a translated UI key
 test("setup submits its ownership token and clears it only after success", async () => {
   const calls = [];
   const harness = authHarness("setup", {
-    password: "password-for-fixture", confirm: "password-for-fixture", setupToken: "  fixture-owner-token  ",
-    api: { initPassword: async (...args) => { calls.push(args); } },
-    setSetupToken: (value) => { calls.push(["clear", value]); },
-    auth: { signedIn: async () => { calls.push(["session"]); } },
-    router: { replace: (path) => { calls.push(["navigate", path]); } },
+    password: "password-for-fixture",
+    confirm: "password-for-fixture",
+    setupToken: "  fixture-owner-token  ",
+    api: {
+      initPassword: async (...args) => {
+        calls.push(args);
+      },
+    },
+    setSetupToken: (value) => {
+      calls.push(["clear", value]);
+    },
+    auth: {
+      signedIn: async () => {
+        calls.push(["session"]);
+      },
+    },
+    router: {
+      replace: (path) => {
+        calls.push(["navigate", path]);
+      },
+    },
   });
   await harness.submit();
-  assert.deepEqual(calls, [["password-for-fixture", "fixture-owner-token"], ["clear", ""], ["session"], ["navigate", "/function/tasks"]]);
+  assert.deepEqual(calls, [
+    ["password-for-fixture", "fixture-owner-token"],
+    ["clear", ""],
+    ["session"],
+    ["navigate", "/function/tasks"],
+  ]);
 });
 
 test("setup rejects four astral characters as fewer than eight password characters", async () => {
@@ -80,10 +127,19 @@ test("setup rejects four astral characters as fewer than eight password characte
   assert.equal(harness.renderError(), "密码长度至少 8 位");
 });
 
-
 test("login startup failure follows locale hydration after the request failed", async () => {
   const key = "无法连接到后端服务";
-  const harness = authHarness("login", { auth: { loadSession: async () => { throw new Error("backend unavailable"); } } }, "checkSession");
+  const harness = authHarness(
+    "login",
+    {
+      auth: {
+        loadSession: async () => {
+          throw new Error("backend unavailable");
+        },
+      },
+    },
+    "checkSession",
+  );
   await harness.submit();
   assert.equal(harness.renderError(), key);
   harness.setLocale("en");

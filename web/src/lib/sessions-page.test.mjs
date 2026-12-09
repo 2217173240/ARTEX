@@ -2,83 +2,27 @@ import ts from "typescript";
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 
-// Run the production declarations, list effects, and pagination callback in a
-// small hook harness. AST selection avoids importing this tab's unrelated UI
-// and transcript logic while keeping the asynchronous business logic intact.
-const source = readFileSync(
-  process.env.SESSIONS_PAGE_SOURCE ??
-    new URL("../app/(main)/function/tasks/detail/_tabs/sessions-tab.tsx", import.meta.url),
-  "utf8",
-);
-const ast = ts.createSourceFile("sessions-tab.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const component = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "SessionsTab");
-assert.ok(component?.body, "SessionsTab must exist");
+const libDir = path.dirname(fileURLToPath(import.meta.url));
 
-function hasIdentifier(node, name) {
-  if (ts.isIdentifier(node) && node.text === name) return true;
-  return ts.forEachChild(node, (child) => hasIdentifier(child, name)) ?? false;
+function loadTS(filename, context = {}) {
+  const module = { exports: {} };
+  const output = ts.transpileModule(readFileSync(filename, "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  runInNewContext(output, {
+    module,
+    exports: module.exports,
+    ...context,
+  });
+  return module.exports;
 }
 
-function declaredNames(node) {
-  if (ts.isIdentifier(node)) return [node.text];
-  if (ts.isArrayBindingPattern(node) || ts.isObjectBindingPattern(node)) {
-    return node.elements.flatMap((element) => (ts.isBindingElement(element) ? declaredNames(element.name) : []));
-  }
-  return [];
-}
-
-const declarations = new Set([
-  "intents",
-  "intentAssets",
-  "olderIntents",
-  "firstIntentsHasMore",
-  "olderIntentsHasMore",
-  "hasLoadedOlderIntentsPage",
-  "loadingOlderIntents",
-  "olderIntentsRequestRef",
-  "firstIntentsRef",
-  "loadOlderIntents",
-]);
-const selected = component.body.statements.filter((node) => {
-  if (ts.isVariableStatement(node)) {
-    return node.declarationList.declarations.some((declaration) =>
-      declaredNames(declaration.name).some((name) => declarations.has(name)),
-    );
-  }
-  if (ts.isIfStatement(node)) return hasIdentifier(node, "olderIntentsRequestRef");
-  if (!ts.isExpressionStatement(node) || !ts.isCallExpression(node.expression)) return false;
-  const callee = node.expression.expression;
-  return (
-    ts.isPropertyAccessExpression(callee) &&
-    ts.isIdentifier(callee.expression) &&
-    callee.expression.text === "React" &&
-    callee.name.text === "useEffect" &&
-    (hasIdentifier(node, "firstIntentsRef") || hasIdentifier(node, "taskIntentAssets"))
-  );
-});
-for (const name of declarations) {
-  assert.ok(
-    selected.some(
-      (node) =>
-        ts.isVariableStatement(node) &&
-        node.declarationList.declarations.some((declaration) => declaredNames(declaration.name).includes(name)),
-    ),
-    `missing production declaration: ${name}`,
-  );
-}
-assert.ok(selected.some((node) => ts.isExpressionStatement(node) && hasIdentifier(node, "firstIntentsRef")));
-const compiled = ts.transpileModule(
-  `function SessionsHarness({ taskId }) {
-    ${selected.map((node) => node.getText(ast)).join("\n")}
-    return { intents, olderIntents, firstIntentsHasMore, olderIntentsHasMore, hasLoadedOlderIntentsPage,
-      loadingOlderIntents, loadOlderIntents };
-  }
-  module.exports = SessionsHarness;`,
-  { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
-).outputText;
+const sessionIntentsLib = loadTS(path.join(libDir, "session-intents.ts"));
 
 function deferred() {
   let resolve;
@@ -93,7 +37,8 @@ function deferred() {
 const sameDeps = (before, after) =>
   before && after && before.length === after.length && before.every((value, index) => Object.is(value, after[index]));
 
-function sessionsHarness(initialTaskId = "A") {
+// Exercises the real exported `useSessionIntents` hook directly — no AST slicing.
+function sessionIntentsHarness(initialTaskId = "A") {
   const hooks = [];
   const effects = new Map();
   const timers = new Map();
@@ -128,6 +73,11 @@ function sessionsHarness(initialTaskId = "A") {
       if (!hooks[index]) hooks[index] = { current: initial };
       return hooks[index];
     },
+    useMemo(factory, deps) {
+      const index = nextHook++;
+      if (!sameDeps(hooks[index]?.deps, deps)) hooks[index] = { deps, value: factory() };
+      return hooks[index].value;
+    },
     useCallback(callback, deps) {
       const index = nextHook++;
       if (!sameDeps(hooks[index]?.deps, deps)) hooks[index] = { deps, value: callback };
@@ -145,6 +95,7 @@ function sessionsHarness(initialTaskId = "A") {
       });
     },
   };
+
   const api = {
     taskIntentAssets: async () => [],
     intentsPage(requestTaskId, beforeID, limit) {
@@ -153,11 +104,9 @@ function sessionsHarness(initialTaskId = "A") {
       return request.promise;
     },
   };
-  const module = { exports: {} };
-  runInNewContext(compiled, {
-    React,
-    api,
-    module,
+
+  const visibilityPoll = loadTS(path.join(libDir, "visibility-poll.ts"), {
+    document: { hidden: false, addEventListener: () => undefined, removeEventListener: () => undefined },
     setInterval(callback, delay) {
       const id = ++nextTimer;
       timers.set(id, { callback, delay });
@@ -166,12 +115,24 @@ function sessionsHarness(initialTaskId = "A") {
     clearInterval: (id) => timers.delete(id),
   });
 
+  const hookMod = loadTS(path.join(libDir, "../hooks/use-session-intents.ts"), {
+    require: (name) =>
+      ({
+        react: React,
+        "@/lib/api": { api },
+        "@/lib/session-intents": sessionIntentsLib,
+        "@/lib/visibility-poll": visibilityPoll,
+      })[name],
+  });
+
+  const runSessionIntents = hookMod.useSessionIntents;
+
   async function flush({ commitEffects = true } = {}) {
     for (let turn = 0; turn < 20; turn++) {
       if (mounted && dirty) {
         dirty = false;
         nextHook = 0;
-        view = module.exports({ taskId });
+        view = runSessionIntents(taskId);
       }
       if (mounted && commitEffects) {
         const pending = [...effects.values()];
@@ -180,15 +141,13 @@ function sessionsHarness(initialTaskId = "A") {
       }
       await Promise.resolve();
       if (!dirty && (!commitEffects || effects.size === 0)) {
-        // Settle then/catch/finally chains even when a stale callback makes no
-        // state change. This also exposes every setter called after unmount.
         await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
         if (!dirty) return;
       }
     }
-    assert.fail("sessions page failed to settle");
+    assert.fail("useSessionIntents failed to settle");
   }
 
   return {
@@ -220,14 +179,49 @@ function sessionsHarness(initialTaskId = "A") {
   };
 }
 
-const intent = (id) => ({ id: String(id) });
+const intent = (id, state = "open") => ({ id: String(id), state });
 
 async function loadedTask() {
-  const page = sessionsHarness();
+  const page = sessionIntentsHarness();
   await page.flush();
   await page.resolve(0, [intent(100)], true);
   return page;
 }
+
+test("pure session-intents helpers merge displaced first-page intents, deduplicate, and patch state", () => {
+  const displaced = sessionIntentsLib.findDisplacedFirstPageIntents(
+    [intent(105), intent(100), intent(95)],
+    [intent(110), intent(105)],
+    true,
+  );
+  assert.deepEqual(
+    Array.from(displaced, (n) => n.id),
+    ["100", "95"],
+  );
+
+  const mergedOlder = sessionIntentsLib.mergeDisplacedOlderIntents([intent(95, "old"), intent(80)], displaced);
+  assert.deepEqual(
+    Array.from(mergedOlder, (n) => n.id),
+    ["95", "80", "100"],
+  );
+
+  const descending = sessionIntentsLib.mergeIntentsDescending(
+    [intent(100, "running")],
+    [intent(100, "open"), intent(90)],
+  );
+  assert.deepEqual(
+    Array.from(descending, (n) => `${n.id}:${n.state}`),
+    ["100:running", "90:open"],
+  );
+
+  const patched = sessionIntentsLib.patchIntentRows([intent(100, "open"), intent(90, "open")], "100", "paused");
+  assert.equal(patched[0].state, "paused");
+  const removed = sessionIntentsLib.patchIntentRows(patched, "100");
+  assert.deepEqual(
+    Array.from(removed, (n) => n.id),
+    ["90"],
+  );
+});
 
 test("older pagination uses the oldest loaded ID and suppresses same-tick duplicate clicks", async () => {
   const page = await loadedTask();

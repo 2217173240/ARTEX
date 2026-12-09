@@ -120,10 +120,10 @@ export const fontVars = (Object.values(fontRegistry) as Array<(typeof fontRegist
   .map((f) => f.font.variable)
   .join(" ");
 
-export const fontOptions = (Object.entries(fontRegistry) as [FontKey, { label: string; font: { variable: string } }][]).map(
-  ([key, f]) => ({
-    key,
-    label: f.label,
-    variable: f.font.variable,
-  }),
-);
+export const fontOptions = (
+  Object.entries(fontRegistry) as [FontKey, { label: string; font: { variable: string } }][]
+).map(([key, f]) => ({
+  key,
+  label: f.label,
+  variable: f.font.variable,
+}));

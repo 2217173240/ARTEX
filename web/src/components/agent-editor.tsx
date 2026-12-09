@@ -1,9 +1,7 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-
 import * as React from "react";
-import { toast } from "sonner";
+
 import {
   EyeIcon,
   GitCompareIcon,
@@ -14,17 +12,12 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
-import { Button } from "@/components/ui/button";
+import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
-import { Textarea } from "@/components/ui/textarea";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Switch } from "@/components/ui/switch";
-import { Separator } from "@/components/ui/separator";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Dialog,
   DialogContent,
@@ -33,10 +26,16 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Markdown } from "@/components/markdown";
 import { api } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import type {
   Agent,
   AgentDetail,
@@ -48,6 +47,7 @@ import type {
   SkillItem,
   Tool,
 } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 // Traffic tools are host tools gated by the global 流量捕获 switch: bindable, but
 // only usable when capture is on. Keep this list in sync with traffic.SeedToolMetas.
@@ -95,19 +95,27 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     api
       .mcpServers()
       .then(setMcp)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last MCP list on transient error.
+      });
     api
       .skills()
       .then(setSkills)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last skills list on transient error.
+      });
     api
       .tools()
       .then(setTools)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last tools list on transient error.
+      });
     api
       .settings()
       .then(setSettings)
-      .catch(() => {});
+      .catch(() => {
+        // Keep last settings snapshot on transient error.
+      });
   }, []);
   // global gates: traffic tools need 流量捕获, web search needs the master switch.
   const captureOn = !!settings?.traffic_capture;
@@ -252,18 +260,18 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   function toggleMcp(id: number) {
     const on = mcpVisible.includes(id);
     const name = mcp.find((m) => m.id === id)?.name ?? String(id);
-    applyVis(
+    void applyVis(
       on ? mcpVisible.filter((x) => x !== id) : [...mcpVisible, id],
       skillVisible,
-      `${on ? uiText("已取消") : uiText("已开启")} MCP「${name}」可见`,
+      on ? uiText("已取消 MCP「{v0}」可见", { v0: name }) : uiText("已开启 MCP「{v0}」可见", { v0: name }),
     );
   }
   function toggleSkill(name: string) {
     const on = skillVisible.includes(name);
-    applyVis(
+    void applyVis(
       mcpVisible,
       on ? skillVisible.filter((x) => x !== name) : [...skillVisible, name],
-      `${on ? uiText("已取消") : uiText("已开启")} Skill「${name}」可见`,
+      on ? uiText("已取消 Skill「{v0}」可见", { v0: name }) : uiText("已开启 Skill「{v0}」可见", { v0: name }),
     );
   }
   async function toggleTool(t: Tool) {
@@ -286,7 +294,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       api
         .tools()
         .then(setTools)
-        .catch(() => {});
+        .catch(() => {
+          // Keep current tools list on fallback reload error.
+        });
     }
   }
 
@@ -515,7 +525,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   <span className="text-muted-foreground truncate flex-1">{ver.note}</span>
                   {ver.ts && (
                     <span className="text-muted-foreground/60 shrink-0 tabular-nums">
-                      {new Date(ver.ts).toLocaleDateString("zh-CN", {
+                      {new Date(ver.ts).toLocaleDateString(getActiveLocale(), {
                         month: "2-digit",
                         day: "2-digit",
                         hour: "2-digit",
@@ -572,7 +582,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   {viewVer?.note || uiText("（无备注）")}
                   {viewVer?.ts && (
                     <span className="ml-2 text-muted-foreground/60">
-                      {new Date(viewVer.ts).toLocaleString("zh-CN")}
+                      {new Date(viewVer.ts).toLocaleString(getActiveLocale())}
                     </span>
                   )}
                 </DialogDescription>
@@ -776,13 +786,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       <TabsContent value="mcp" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         <p className="text-muted-foreground mb-3 text-xs">{uiText("勾选此 Agent 可见的 MCP 服务器。")}</p>
         <div className="grid gap-2">
-          {mcp.map((m) => (
-            <label key={m.id} className="flex items-center gap-2 rounded-md border p-2 text-sm">
-              <Checkbox checked={mcpVisible.includes(m.id)} onCheckedChange={() => toggleMcp(m.id)} />
-              {m.name}
-              <span className="text-muted-foreground ml-auto text-xs">{m.transport}</span>
-            </label>
-          ))}
+          {mcp.map((m) => {
+            const cbId = `agent-mcp-${m.id}`;
+            return (
+              <label key={m.id} htmlFor={cbId} className="flex items-center gap-2 rounded-md border p-2 text-sm">
+                <Checkbox id={cbId} checked={mcpVisible.includes(m.id)} onCheckedChange={() => toggleMcp(m.id)} />
+                {m.name}
+                <span className="text-muted-foreground ml-auto text-xs">{m.transport}</span>
+              </label>
+            );
+          })}
           {mcp.length === 0 && <span className="text-muted-foreground text-xs">{uiText("（暂无 MCP）")}</span>}
         </div>
       </TabsContent>
@@ -791,13 +804,22 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       <TabsContent value="skill" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         <p className="text-muted-foreground mb-3 text-xs">{uiText("勾选此 Agent 可见的 Skill。")}</p>
         <div className="grid gap-2">
-          {skills.map((s) => (
-            <label key={s.name} className="flex items-center gap-2 rounded-md border p-2 text-sm">
-              <Checkbox checked={skillVisible.includes(s.name)} onCheckedChange={() => toggleSkill(s.name)} />
-              <span className="font-mono text-xs">{s.name}</span>
-              {s.description && <span className="text-muted-foreground ml-auto truncate text-xs">{s.description}</span>}
-            </label>
-          ))}
+          {skills.map((s) => {
+            const cbId = `agent-skill-${s.name}`;
+            return (
+              <label key={s.name} htmlFor={cbId} className="flex items-center gap-2 rounded-md border p-2 text-sm">
+                <Checkbox
+                  id={cbId}
+                  checked={skillVisible.includes(s.name)}
+                  onCheckedChange={() => toggleSkill(s.name)}
+                />
+                <span className="font-mono text-xs">{s.name}</span>
+                {s.description && (
+                  <span className="text-muted-foreground ml-auto truncate text-xs">{s.description}</span>
+                )}
+              </label>
+            );
+          })}
           {skills.length === 0 && <span className="text-muted-foreground text-xs">{uiText("（暂无 Skill）")}</span>}
         </div>
       </TabsContent>
@@ -809,15 +831,18 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
           {tools.map((t) => {
             const isTraffic = TRAFFIC_TOOL_KEYS.has(t.key);
             const gated = isTraffic && !captureOn; // traffic tools need 流量捕获 on
+            const cbId = `agent-tool-${t.key}`;
             return (
               <label
                 key={t.key}
+                htmlFor={cbId}
                 className={cn("flex items-center gap-2 rounded-md border p-2 text-sm", gated && "opacity-60")}
               >
                 <Checkbox
+                  id={cbId}
                   checked={t.agents.includes(agentKey)}
                   disabled={gated}
-                  onCheckedChange={() => toggleTool(t)}
+                  onCheckedChange={() => void toggleTool(t)}
                 />
                 <span className="font-mono text-xs">{t.key}</span>
                 {isTraffic && (
@@ -1093,11 +1118,11 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
   function condLabel(t: AgentTrigger): string {
     const parts: string[] = [];
-    if (t.interval_sec > 0) parts.push(`每 ${t.interval_sec}s`);
+    if (t.interval_sec > 0) parts.push(uiText("每 {v0}s", { v0: t.interval_sec }));
     if (t.on_finding) parts.push(uiText("发现 finding"));
     if (t.on_goal_met) parts.push(uiText("目标达成"));
     if (t.on_task_timeout) parts.push(uiText("任务超时"));
-    if (t.on_tool_call) parts.push(`工具调用(${t.tool_names.length})`);
+    if (t.on_tool_call) parts.push(uiText("工具调用({v0})", { v0: t.tool_names.length }));
     if (t.on_task_create) parts.push(uiText("任务创建"));
     return parts.join(" · ") || uiText("（无条件）");
   }
@@ -1123,7 +1148,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               onValueChange={(v) => {
                 const rm = v as "serial" | "parallel";
                 setRunMode(rm);
-                saveBehavior({ trigger_run_mode: rm });
+                void saveBehavior({ trigger_run_mode: rm });
               }}
             >
               <SelectTrigger size="sm" className="h-8 w-40">
@@ -1144,7 +1169,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               onValueChange={(v) => {
                 const mm = v as "by_task" | "all" | "none";
                 setMergeMode(mm);
-                saveBehavior({ trigger_merge_mode: mm });
+                void saveBehavior({ trigger_merge_mode: mm });
               }}
             >
               <SelectTrigger size="sm" className="h-8 w-44">
@@ -1173,7 +1198,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 onBlur={() => {
                   const n = Math.max(0, Math.floor(Number(maxParallel) || 0));
                   setMaxParallel(String(n));
-                  saveBehavior({ trigger_max_parallel: n });
+                  void saveBehavior({ trigger_max_parallel: n });
                 }}
               />
             </div>
@@ -1200,8 +1225,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 定时 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onInterval} onCheckedChange={(v) => setOnInterval(!!v)} /> {uiText("定时触发")}
+          <label htmlFor="tr-on-interval" className="flex items-center gap-2 text-sm">
+            <Checkbox id="tr-on-interval" checked={onInterval} onCheckedChange={(v) => setOnInterval(!!v)} />{" "}
+            {uiText("定时触发")}
           </label>
           {onInterval && (
             <div className="grid gap-1.5">
@@ -1232,8 +1258,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* finding */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onFinding} onCheckedChange={(v) => setOnFinding(!!v)} /> {uiText("发现 finding 时触发")}
+          <label htmlFor="tr-on-finding" className="flex items-center gap-2 text-sm">
+            <Checkbox id="tr-on-finding" checked={onFinding} onCheckedChange={(v) => setOnFinding(!!v)} />{" "}
+            {uiText("发现 finding 时触发")}
           </label>
           {onFinding && (
             <Textarea
@@ -1248,8 +1275,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 目标达成 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onGoalMet} onCheckedChange={(v) => setOnGoalMet(!!v)} /> {uiText("目标达成时触发")}
+          <label htmlFor="tr-on-goal" className="flex items-center gap-2 text-sm">
+            <Checkbox id="tr-on-goal" checked={onGoalMet} onCheckedChange={(v) => setOnGoalMet(!!v)} />{" "}
+            {uiText("目标达成时触发")}
           </label>
           {onGoalMet && (
             <Textarea
@@ -1264,8 +1292,8 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 任务超时 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onTaskTimeout} onCheckedChange={(v) => setOnTaskTimeout(!!v)} />{" "}
+          <label htmlFor="tr-on-timeout" className="flex items-center gap-2 text-sm">
+            <Checkbox id="tr-on-timeout" checked={onTaskTimeout} onCheckedChange={(v) => setOnTaskTimeout(!!v)} />{" "}
             {uiText("任务超时时触发")}
           </label>
           {onTaskTimeout && (
@@ -1281,8 +1309,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 工具调用 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onToolCall} onCheckedChange={(v) => setOnToolCall(!!v)} /> {uiText("工具调用时触发")}
+          <label htmlFor="tr-on-tool" className="flex items-center gap-2 text-sm">
+            <Checkbox id="tr-on-tool" checked={onToolCall} onCheckedChange={(v) => setOnToolCall(!!v)} />{" "}
+            {uiText("工具调用时触发")}
           </label>
           {onToolCall && (
             <div className="grid gap-1.5">
@@ -1296,21 +1325,25 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                   <span className="text-muted-foreground text-xs">{uiText("（工具列表为空）")}</span>
                 )}
                 <div className="grid gap-1">
-                  {tools.map((tool) => (
-                    <label key={tool.key} className="flex items-start gap-2 text-xs">
-                      <Checkbox
-                        className="mt-0.5"
-                        checked={toolNames.includes(tool.key)}
-                        onCheckedChange={() => toggleTool(tool.key)}
-                      />
-                      <span className="min-w-0">
-                        <span className="font-medium">{tool.key}</span>
-                        {tool.description && (
-                          <span className="text-muted-foreground line-clamp-1"> {tool.description}</span>
-                        )}
-                      </span>
-                    </label>
-                  ))}
+                  {tools.map((tool) => {
+                    const cbId = `tr-tool-${tool.key}`;
+                    return (
+                      <label key={tool.key} htmlFor={cbId} className="flex items-start gap-2 text-xs">
+                        <Checkbox
+                          id={cbId}
+                          className="mt-0.5"
+                          checked={toolNames.includes(tool.key)}
+                          onCheckedChange={() => toggleTool(tool.key)}
+                        />
+                        <span className="min-w-0">
+                          <span className="font-medium">{tool.key}</span>
+                          {tool.description && (
+                            <span className="text-muted-foreground line-clamp-1"> {tool.description}</span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
               <Textarea
@@ -1326,8 +1359,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 任务创建 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onTaskCreate} onCheckedChange={(v) => setOnTaskCreate(!!v)} /> {uiText("任务创建时触发")}
+          <label htmlFor="tr-on-create" className="flex items-center gap-2 text-sm">
+            <Checkbox id="tr-on-create" checked={onTaskCreate} onCheckedChange={(v) => setOnTaskCreate(!!v)} />{" "}
+            {uiText("任务创建时触发")}
           </label>
           {onTaskCreate && (
             <Textarea

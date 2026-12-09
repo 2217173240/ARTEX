@@ -98,7 +98,7 @@ export function companyScopeRuleError(rule: CompanyScopeRule): string {
   const value = rule.value.trim();
   if (!value) return "请填写范围值";
   if (Array.from(value).length > MAX_COMPANY_SCOPE_VALUE_LENGTH) {
-    return `最多 ${MAX_COMPANY_SCOPE_VALUE_LENGTH} 个字符`;
+    return "最多 255 个字符";
   }
   if (rule.kind === "domain") {
     if (/\s/.test(value)) return "请输入不含空格的有效域名或 URL";
@@ -138,7 +138,7 @@ export function classifyCompanyScopeLine(
 ): CompanyScopeTextIssue {
   const value = raw.trim();
   if (Array.from(value).length > MAX_COMPANY_SCOPE_VALUE_LENGTH) {
-    return { line, error: `最多 ${MAX_COMPANY_SCOPE_VALUE_LENGTH} 个字符` };
+    return { line, error: "最多 255 个字符" };
   }
   if (preservedRule) {
     const rule = { kind: preservedRule.kind, value };

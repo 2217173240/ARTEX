@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { toast } from "sonner";
 
-import { sseUrl } from "@/lib/api";
+import { openEventStream } from "@/lib/event-stream";
 import { isBtwCommand, type SideExchange, type SideHistory, sideAPI } from "@/lib/side-questions";
 import { nextSideStreamLive, type SideQuestionStreamEvent } from "@/lib/side-questions-poll";
 import { startVisibilityPoll } from "@/lib/visibility-poll";
@@ -140,42 +140,45 @@ export function useSideQuestions(parent: string | null) {
       streamLiveRef.current = nextSideStreamLive(streamLiveRef.current, event);
     };
     setStreamLive({ type: "cleanup" });
-    const stream = new EventSource(sseUrl(`/api/side-questions/${runningID}/events`), { withCredentials: true });
-    stream.addEventListener("open", () => {
-      if (version !== epoch.current) return;
-      setStreamLive({ type: "open" });
-    });
-    stream.addEventListener("snapshot", (event) => {
-      if (version !== epoch.current) return;
-      try {
-        const item = JSON.parse((event as MessageEvent).data) as SideExchange;
-        if (item.id !== runningID) return;
-        setStreamLive({ type: "snapshot", status: item.status });
-        setItems((old) => merge(old, [item]));
-        restoreFailedDraft([item]);
-        if (item.status !== "running") {
+    const stream = openEventStream(`/api/side-questions/${runningID}/events`, {
+      onOpen: () => {
+        if (version !== epoch.current) return;
+        setStreamLive({ type: "open" });
+      },
+      events: {
+        snapshot: (event) => {
+          if (version !== epoch.current) return;
+          try {
+            const item = JSON.parse(event.data) as SideExchange;
+            if (item.id !== runningID) return;
+            setStreamLive({ type: "snapshot", status: item.status });
+            setItems((old) => merge(old, [item]));
+            restoreFailedDraft([item]);
+            if (item.status !== "running") {
+              stream.close();
+            }
+          } catch {
+            setError("旁路数据解析失败，请重新打开面板");
+          }
+        },
+        cleared: () => {
           stream.close();
+          if (version !== epoch.current) return;
+          setStreamLive({ type: "cleared" });
+          setItems([]);
+        },
+      },
+      onError: (_event, source) => {
+        if (version !== epoch.current) {
+          stream.close();
+          return;
         }
-      } catch {
-        setError("旁路数据解析失败，请重新打开面板");
-      }
-    });
-    stream.addEventListener("cleared", () => {
-      stream.close();
-      if (version !== epoch.current) return;
-      setStreamLive({ type: "cleared" });
-      setItems([]);
-    });
-    stream.addEventListener("error", () => {
-      if (version !== epoch.current) {
-        stream.close();
-        return;
-      }
-      setStreamLive({ type: "error" });
-      if (stream.readyState === EventSource.CLOSED) {
-        stream.close();
-        if (openRef.current) void load();
-      }
+        setStreamLive({ type: "error" });
+        if (source.readyState === EventSource.CLOSED) {
+          stream.close();
+          if (openRef.current) void load();
+        }
+      },
     });
     return () => {
       if (version === epoch.current) {
