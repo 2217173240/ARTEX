@@ -3,22 +3,13 @@ package db
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 )
 
 func openNotesArchiveFixture(t *testing.T) *DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN fixture")
-	}
-	d, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openTestDB(t)
 	for _, ensure := range []func() error{d.EnsureLLMRecordsTable, d.EnsureLLMUsageTable} {
 		if err := ensure(); err != nil {
 			t.Fatal(err)

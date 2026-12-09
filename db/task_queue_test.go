@@ -2,15 +2,10 @@ package db
 
 import (
 	"testing"
-	"time"
 )
 
 func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 
 	task, err := d.CreateTask("queue metadata", "keep first-run mode", nil, 0, 0)
 	if err != nil {
@@ -21,6 +16,9 @@ func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 	if err := d.Enqueue(task.ID, "bootstrap"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.Exec(`UPDATE tasks SET queued_at = queued_at - interval '1 day' WHERE id=$1`, task.ID); err != nil {
+		t.Fatal(err)
+	}
 	first, err := d.GetTask(task.ID)
 	if err != nil || first == nil || first.QueuedAt == nil {
 		t.Fatalf("first enqueue: task=%+v err=%v", first, err)
@@ -28,7 +26,6 @@ func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 
 	// A follow-up/rerun can try to admit an already queued task as resume. The
 	// original bootstrap mode and FIFO timestamp must remain authoritative.
-	time.Sleep(time.Millisecond)
 	if err := d.Enqueue(task.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +49,6 @@ func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 	if err != nil || paused == nil || paused.Queued || paused.QueueMode != "bootstrap" {
 		t.Fatalf("paused queue metadata: task=%+v err=%v", paused, err)
 	}
-	time.Sleep(time.Millisecond)
 	if err := d.Enqueue(task.ID, "bootstrap"); err != nil {
 		t.Fatal(err)
 	}

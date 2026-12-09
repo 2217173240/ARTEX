@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
 	"reflect"
 	"strconv"
 	"testing"
@@ -12,15 +11,7 @@ import (
 
 func outcomeTestDB(t *testing.T) *DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" || dsn == "invalid" {
-		t.Skip("requires isolated ARTEX_PG_DSN fixture")
-	}
-	d, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openTestDB(t)
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}

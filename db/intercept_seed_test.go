@@ -208,11 +208,7 @@ func TestWidenedBuiltinDenySpellings(t *testing.T) {
 }
 
 func TestSeedDefaultInterceptRulesV5RewritesUntouchedOnly(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer d.Close()
+	d := openTestDB(t)
 	// Simulate an untouched V4 row and an operator-customized row.
 	if _, err := d.Exec(`DELETE FROM settings WHERE key = 'intercept_default_rules_v5'`); err != nil {
 		t.Fatal(err)

@@ -2,47 +2,13 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"net/url"
-	"os"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
 )
 
-func isolatedFindingNotesDB(t *testing.T) *DB {
-	t.Helper()
-	raw := os.Getenv("ARTEX_NOTES_TEST_ADMIN_DSN")
-	if raw == "" {
-		t.Skip("ARTEX_NOTES_TEST_ADMIN_DSN required for isolated finding notes integration database")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, err := sql.Open("pgx", raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := "artex_r9_notes_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err = admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`); admin.Close() })
-	u.Path = "/" + name
-	d, err := Open(u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
-	return d
-}
-
 func TestFindingNotesValidationPaginationAndContext(t *testing.T) {
-	d := isolatedFindingNotesDB(t)
+	d, _ := openIsolatedTestDB(t, "finding_notes")
 	ctx := context.Background()
 	task, err := d.CreateTask("notes source", "local fixture", nil, 0, 0)
 	if err != nil {
@@ -135,7 +101,7 @@ func TestFindingNotesValidationPaginationAndContext(t *testing.T) {
 }
 
 func TestFindingManualReviewHistoryAndAtomicRollback(t *testing.T) {
-	d := isolatedFindingNotesDB(t)
+	d, _ := openIsolatedTestDB(t, "finding_notes")
 	ctx := context.Background()
 	f, err := d.AddFinding(0, 0, "TEST", "manual", "high", "summary", "immutable", "worker", nil)
 	if err != nil {

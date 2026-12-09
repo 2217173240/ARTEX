@@ -3,20 +3,11 @@ package db
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"testing"
 )
 
-func useUsageFixtureDSN(t *testing.T) {
-	t.Helper()
-	if os.Getenv("ARTEX_LEDGER_TEST_DSN") == "" {
-		t.Setenv("ARTEX_LEDGER_TEST_DSN", os.Getenv("ARTEX_PG_DSN"))
-	}
-}
-
 // 此测试显式写入数据库输入值，不代表模型消耗。
 func TestLLMUsageSessionMigrationAndDiagnostics(t *testing.T) {
-	useUsageFixtureDSN(t)
 	d := ledgerQueryTestDB(t)
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
@@ -67,7 +58,6 @@ func TestLLMUsageSessionMigrationAndDiagnostics(t *testing.T) {
 }
 
 func TestLLMUsageArchiveNullableSessionCompatibility(t *testing.T) {
-	useUsageFixtureDSN(t)
 	d := ledgerQueryTestDB(t)
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)

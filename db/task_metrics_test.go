@@ -2,19 +2,11 @@ package db
 
 import (
 	"fmt"
-	"os"
 	"testing"
 )
 
 func TestTaskMetricsScopedMatchesBatch(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN fixture")
-	}
-	d, err := Open(os.Getenv("ARTEX_PG_DSN"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d := openTestDB(t)
 	task, err := d.CreateTask("metric fixture", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

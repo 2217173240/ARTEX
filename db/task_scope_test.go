@@ -55,7 +55,6 @@ func TestAddAgentScopeCIDRFloor(t *testing.T) {
 
 	t.Run("allows valid lab and standard CIDRs", func(t *testing.T) {
 		d, assets, _ := testSetup(t)
-		t.Cleanup(func() { _ = d.Close() })
 
 		task, err := d.CreateTask("cidr floor valid", "goal", nil, 0, 0)
 		if err != nil {
@@ -87,7 +86,6 @@ func TestAddAgentScopeCIDRFloor(t *testing.T) {
 
 func TestTaskScopeIPLiteralDomainConsistency(t *testing.T) {
 	d, assets, _ := testSetup(t)
-	t.Cleanup(func() { _ = d.Close() })
 
 	task, err := d.CreateTask("ip-literal domain scope consistency", "goal", nil, 0, 0)
 	if err != nil {

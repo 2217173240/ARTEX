@@ -9,20 +9,6 @@ import (
 	"github.com/Autumn-27/artex/notify"
 )
 
-// 本文件的用例都会真连 PostgreSQL（无库时跳过）。这些 SQL 用到了
-// FOR UPDATE SKIP LOCKED、make_interval、JSONB、多行 IN(...) 占位符拼接，
-// 都是「编译通过但可能运行时报错」的写法，必须实跑才算验证过。
-
-func notifyTestDB(t *testing.T) *DB {
-	t.Helper()
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	t.Cleanup(func() { d.Close() })
-	return d
-}
-
 // newTestChannel 建一个渠道，测试结束自动删除。
 func newTestChannel(t *testing.T, d *DB, kind, mode string, filter string) *NotificationChannel {
 	t.Helper()
@@ -60,7 +46,7 @@ func addTestEvent(t *testing.T, d *DB, kind string, findingID int64, snap notify
 }
 
 func TestNotificationAssetNamesResolvesAndPreservesOrder(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	// 三类资产各有各的展示口径：域名、IP、URL。
@@ -108,7 +94,7 @@ func TestNotificationAssetNamesResolvesAndPreservesOrder(t *testing.T) {
 // 回滚能自动撤销 DDL，无需手工清理。断言只需要「事务还活着」，
 // 不需要真的提交。
 func TestRecordNotificationEventTxUnwindsOnFailure(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	// 防御性清理：若历史运行留下过这个约束，先摘掉。
@@ -149,7 +135,7 @@ func TestRecordNotificationEventTxUnwindsOnFailure(t *testing.T) {
 }
 
 func TestFanOutRoutesEventsByFilter(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	all := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
@@ -203,7 +189,7 @@ func TestFanOutRoutesEventsByFilter(t *testing.T) {
 // TestFanOutMarksEventsWithNoMatchingChannel 覆盖「事件没命中任何渠道」的情况。
 // 这类事件必须照样被标记为已分派，否则它会永远留在待分派集合里、每个 tick 重扫。
 func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	pick := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["绝不匹配的类型"]}`)
 	_ = pick
@@ -226,7 +212,7 @@ func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 }
 
 func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	realtime := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
@@ -279,7 +265,7 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 // TestClaimExpiredLeaseRecovers 覆盖崩溃自愈：进程在投递途中挂掉会留下 sending
 // 行，租约到期后必须能被重新领起来，否则这条投递永远卡住。
 func TestClaimExpiredLeaseRecovers(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 4001, notify.Snapshot{Severity: "high"})
@@ -307,7 +293,7 @@ func TestClaimExpiredLeaseRecovers(t *testing.T) {
 }
 
 func TestClaimSkipsDisabledChannel(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 5001, notify.Snapshot{Severity: "high"})
@@ -335,7 +321,7 @@ func TestClaimSkipsDisabledChannel(t *testing.T) {
 }
 
 func TestDigestBatchDueAndStableBatchID(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	for i := 0; i < 3; i++ {
@@ -413,7 +399,7 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 }
 
 func TestDeliveryStateTransitions(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 7001, notify.Snapshot{Severity: "high"})
@@ -473,7 +459,7 @@ func TestDeliveryStateTransitions(t *testing.T) {
 }
 
 func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	for i := 0; i < 5; i++ {
@@ -520,7 +506,7 @@ func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 }
 
 func TestSetFindingStatusWithNotifyOnlyEmitsOnRealChange(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	tk, err := d.CreateTask("通知状态变更测试", "目标", nil, 0, 0)
@@ -601,7 +587,7 @@ func TestSetFindingStatusWithNotifyOnlyEmitsOnRealChange(t *testing.T) {
 }
 
 func TestNotificationStatsSnapshot(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 9001, notify.Snapshot{Severity: "high"})
@@ -626,7 +612,7 @@ func TestNotificationStatsSnapshot(t *testing.T) {
 }
 
 func TestNotificationChannelCRUDRoundTrip(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	ch := &NotificationChannel{
@@ -704,7 +690,7 @@ func TestNotificationChannelCRUDRoundTrip(t *testing.T) {
 // 而且没有任何提示。「未指定」与「显式 0」的区别只有请求体能表达，
 // 所以默认值在 server 层填（见 notifyCreateChannel），db 层只管存。
 func TestSaveNotificationChannelKeepsExplicitZeroRate(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	// 显式 0（不限流）：必须原样存下来。
@@ -741,7 +727,7 @@ func TestSaveNotificationChannelKeepsExplicitZeroRate(t *testing.T) {
 // TestDeleteChannelCascadesDeliveries 锁住外键行为：渠道删除后其投递历史一并消失
 // （配置都没了，历史无从解读），但事件本身要留下——它可能还被别的渠道引用。
 func TestDeleteChannelCascadesDeliveries(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	ev := addTestEvent(t, d, notify.EventFindingCreated, 9101, notify.Snapshot{Severity: "high"})
@@ -778,7 +764,7 @@ func TestDeleteChannelCascadesDeliveries(t *testing.T) {
 // 汇总渠道此前完全绕过令牌桶——allow 被 takeTokens 扣掉却没人用，
 // rate_per_min 对 digest 模式毫无作用。现在 limit 也参与约束。
 func TestClaimDigestBatchHonorsCallerLimit(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	for i := 0; i < 10; i++ {
@@ -808,7 +794,7 @@ func TestClaimDigestBatchHonorsCallerLimit(t *testing.T) {
 //
 // 这条用例锁住「所有改状态的路径都要登记状态变更事件」。
 func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
-	d := notifyTestDB(t)
+	d := openTestDB(t)
 	ctx := context.Background()
 
 	tk, err := d.CreateTask("复测推送测试", "目标", nil, 0, 0)

@@ -15,11 +15,7 @@ import (
 
 func sideFixture(t *testing.T) (*DB, sidequestion.Snapshot) {
 	t.Helper()
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := openTestDB(t)
 	c, err := d.CreateConversation("mainagent", "side persistence", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -320,11 +316,7 @@ func TestSideClearLateWritersAndDeletedParent(t *testing.T) {
 func TestSideTaskArchiveVersions(t *testing.T) {
 	for version := TaskArchiveLegacyFormatVersion; version <= TaskArchiveFormatVersion; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			d, err := Open(testDSN(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer d.Close()
+			d := openTestDB(t)
 			if err := d.EnsureLLMRecordsTable(); err != nil {
 				t.Fatal(err)
 			}

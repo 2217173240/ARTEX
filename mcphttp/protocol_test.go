@@ -18,11 +18,11 @@ func TestNegotiatedProtocol(t *testing.T) {
 		legacy bool
 		want   string
 	}{
-		{`{"protocolVersion":"2025-06-18"}`, false, "2025-06-18"},
+		{`{"protocolVersion":"` + ProtocolVersion + `"}`, false, ProtocolVersion},
 		{`{"protocolVersion":"2025-03-26"}`, false, "2025-03-26"},
-		{`{"protocolVersion":"2024-11-05"}`, true, "2024-11-05"},
-		{`{"protocolVersion":"2025-06-18"}`, true, ""},
-		{`{"protocolVersion":"2024-11-05"}`, false, ""},
+		{`{"protocolVersion":"` + LegacySSEProtocolVersion + `"}`, true, LegacySSEProtocolVersion},
+		{`{"protocolVersion":"` + ProtocolVersion + `"}`, true, ""},
+		{`{"protocolVersion":"` + LegacySSEProtocolVersion + `"}`, false, ""},
 		{`{"protocolVersion":"2025-11-25"}`, false, ""},
 		{`{"protocolVersion":123}`, false, ""},
 		{`{"protocolVersion":null}`, false, ""},
@@ -61,7 +61,7 @@ func TestStreamableClientHostOverrideAcrossSession(t *testing.T) {
 		switch method {
 		case "initialize":
 			w.Header().Set("Mcp-Session-Id", "session-1")
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"t","version":"0"}}}`, req.ID)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"`+ProtocolVersion+`","capabilities":{},"serverInfo":{"name":"t","version":"0"}}}`, req.ID)
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
@@ -205,7 +205,7 @@ func TestProtocolHeadersOverrideCustomHeaders(t *testing.T) {
 		switch req.Method {
 		case "initialize":
 			w.Header().Set("Mcp-Session-Id", "server-session-1")
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}`, req.ID)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"`+ProtocolVersion+`","capabilities":{}}}`, req.ID)
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
@@ -245,7 +245,7 @@ func TestProtocolHeadersOverrideCustomHeaders(t *testing.T) {
 		}
 	}
 	for _, s := range seen[1:] {
-		if s.sessionID != "server-session-1" || s.proto != "2025-06-18" || s.custom != "kept" {
+		if s.sessionID != "server-session-1" || s.proto != ProtocolVersion || s.custom != "kept" {
 			t.Fatalf("post-init protocol headers wrong: %+v", s)
 		}
 	}
@@ -333,7 +333,7 @@ func TestLegacySSEHeadersAndMalformedEnvelope(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 			switch req.Method {
 			case "initialize":
-				emit(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}`, req.ID))
+				emit(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"`+LegacySSEProtocolVersion+`","capabilities":{}}}`, req.ID))
 			case "tools/list":
 				// Deliberately missing "jsonrpc": "2.0" — must fail immediately rather than hanging.
 				emit(fmt.Sprintf(`{"id":%d,"result":{"tools":[]}}`, req.ID))
@@ -367,7 +367,7 @@ func TestLegacySSEHeadersAndMalformedEnvelope(t *testing.T) {
 		t.Fatalf("legacy initialize headers wrong: %+v", sawHeaders[0])
 	}
 	for _, h := range sawHeaders[1:] {
-		if h.contentType != "application/json" || h.proto != "2024-11-05" || h.custom != "kept" {
+		if h.contentType != "application/json" || h.proto != LegacySSEProtocolVersion || h.custom != "kept" {
 			t.Fatalf("legacy post-init headers wrong: %+v", h)
 		}
 	}
