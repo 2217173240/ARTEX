@@ -5,20 +5,10 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
-
-	"github.com/Autumn-27/artex/db"
 )
 
 func TestConversationMessagesBoundedPages(t *testing.T) {
-	dsn, _, err := db.DSN()
-	if err != nil {
-		t.Skip("test postgres not configured")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pg.Close()
+	pg := openServerTestDB(t)
 	c, err := pg.CreateConversation("mainagent", "message page bounds", nil)
 	if err != nil {
 		t.Fatal(err)

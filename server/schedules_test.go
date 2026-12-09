@@ -3,13 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -18,6 +14,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testpg"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -68,47 +65,14 @@ func TestCalendarValidation(t *testing.T) {
 	}
 }
 
-// Calendar integration uses a disposable database rather than the developer's
-// configured database. Set ARTEX_CALENDAR_TEST_ADMIN_DSN to use another fixture.
 func calendarFixture(t *testing.T) (*Manager, *Server) {
 	t.Helper()
-	adminDSN := os.Getenv("ARTEX_CALENDAR_TEST_ADMIN_DSN")
-	if adminDSN == "" {
-		t.Skip("ARTEX_CALENDAR_TEST_ADMIN_DSN is not set")
-	}
-	parsed, err := url.Parse(adminDSN)
-	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
-		t.Fatal("calendar admin DSN must be a PostgreSQL URL")
-	}
-	admin, err := sql.Open("pgx", adminDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = admin.Ping(); err != nil {
-		admin.Close()
-		t.Fatalf("isolated calendar postgres unavailable: %v", err)
-	}
-	name := fmt.Sprintf("artex_r9_calendar_%d", time.Now().UnixNano())
-	if _, err = admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	parsed.Path = "/" + name
-	parsed.RawPath = ""
-	t.Setenv("ARTEX_PG_DSN", parsed.String())
+	t.Setenv(testpg.EnvDSN, testpg.CreateTempDB(t, "calendar"))
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
-		admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`)
-		admin.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		m.Close()
-		if _, err := admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`); err != nil {
-			t.Error(err)
-		}
-		admin.Close()
-	})
+	t.Cleanup(func() { m.Close() })
 	s := newAdmissionTestServer(m, func(*Task) bool { return false })
 	oldAugment, oldResolve, oldPrompt := agent.ToolAugment, agent.ToolResolve, agent.PromptOverride
 	agent.ToolAugment = nil
@@ -495,8 +459,7 @@ func TestCalendarRunNowBootstrapSingleFlightAndCanceledRestart(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		unblockFirst()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		waitForCondition(t, 3*time.Second, "bootstrap to drain", func() bool {
 			busy := false
 			s.engine.bootstrapping.Range(func(_, _ any) bool { busy = true; return false })
 			for _, task := range m.List() {
@@ -504,12 +467,8 @@ func TestCalendarRunNowBootstrapSingleFlightAndCanceledRestart(t *testing.T) {
 					busy = true
 				}
 			}
-			if !busy {
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-		t.Error("bootstrap did not drain")
+			return !busy
+		})
 	})
 	task, err := m.CreateTask("bootstrap", "goal", nil, 0, 0)
 	if err != nil {
@@ -639,16 +598,11 @@ func TestCalendarCanceledBootstrapResumesPersistedGoals(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		release()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		waitForCondition(t, 3*time.Second, "persisted-goal bootstrap to drain", func() bool {
 			_, busy := s.engine.bootstrapping.Load(task.ID)
-			if !busy && s.engine.inflightCount(task.ID) == 0 {
-				s.engine.StopTask(task.ID)
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-		t.Error("persisted-goal bootstrap did not drain")
+			return !busy && s.engine.inflightCount(task.ID) == 0
+		})
+		s.engine.StopTask(task.ID)
 	})
 	item := db.TaskSchedule{Name: "future", Enabled: true, Type: "once", RunDate: time.Now().AddDate(0, 0, 2).Format("2006-01-02"), StartTime: "09:00", EndTime: "17:00", TaskIDs: []string{task.ID}}
 	w := calendarRequest(s, s.createSchedule, "", "POST", item)

@@ -2,15 +2,14 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testpg"
 )
 
 func TestTaskOutcomeValidationAndPartialAvailability(t *testing.T) {
@@ -34,13 +33,7 @@ func TestTaskOutcomeValidationAndPartialAvailability(t *testing.T) {
 }
 
 func TestTaskOutcomeAPIAndDatabaseFailure(t *testing.T) {
-	if dsn := os.Getenv("ARTEX_PG_DSN"); dsn == "" || dsn == "invalid" {
-		t.Skip("requires isolated ARTEX_PG_DSN fixture")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { _ = m.Close() })
 	task, err := m.CreateTask("outcome API fixture", "goal", nil, 0, 0)
 	if err != nil {
@@ -91,13 +84,7 @@ func TestTaskOutcomeAPIAndDatabaseFailure(t *testing.T) {
 		t.Fatalf("invalid task status=%d", w.Code)
 	}
 	// 使用真实已关闭连接验证数据库故障只返回固定公开错误。
-	faultDB, err := sql.Open("pgx", os.Getenv("ARTEX_PG_DSN"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := faultDB.PingContext(ctx); err != nil {
-		t.Fatal(err)
-	}
+	faultDB := testpg.OpenSQL(t, testpg.RequireDSN(t))
 	if err := faultDB.Close(); err != nil {
 		t.Fatal(err)
 	}

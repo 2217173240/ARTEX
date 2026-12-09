@@ -43,10 +43,7 @@ func restoreConcurrencySetting(t *testing.T, m *Manager) func() {
 }
 
 func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 
 	oldEnabled, oldLimit := m.ConcurrencyLimit()
@@ -85,10 +82,7 @@ func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
 }
 
 func TestAdmissionDoesNotOverwriteConcurrentTerminalStatus(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
 	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {
@@ -122,10 +116,7 @@ func TestAdmissionDoesNotOverwriteConcurrentTerminalStatus(t *testing.T) {
 }
 
 func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 
 	oldEnabled, oldLimit := m.ConcurrencyLimit()
@@ -165,10 +156,7 @@ func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
 }
 
 func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
 	if err := m.SetConcurrency(true, 1); err != nil {
@@ -213,10 +201,7 @@ func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
 }
 
 func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
 	if err := m.SetConcurrency(true, 1); err != nil {
@@ -299,10 +284,7 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 }
 
 func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
 	if err := m.SetConcurrency(true, 1); err != nil {
@@ -338,7 +320,13 @@ func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 	if !task.Paused || task.Queued || task.QueuedAt != 0 {
 		t.Fatalf("pause did not leave queue: %+v", task)
 	}
-	time.Sleep(2 * time.Millisecond)
+	waitForCondition(t, time.Second, "database clock past first queue timestamp", func() bool {
+		var now time.Time
+		if err := m.pg.QueryRow("SELECT clock_timestamp()").Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		return now.UnixNano() > firstQueuedAt
+	})
 	second, err := s.applyTaskControl(task, "resume")
 	if err != nil || !second.Queued {
 		t.Fatalf("second resume: result=%+v task=%+v err=%v", second, task, err)
@@ -349,10 +337,7 @@ func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 }
 
 func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
 	if err := m.SetConcurrency(true, 2); err != nil {
@@ -396,10 +381,7 @@ func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
 }
 
 func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
 	if err := m.SetConcurrency(true, 1); err != nil {
@@ -435,10 +417,7 @@ func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
 }
 
 func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
 	if err := m.SetConcurrency(true, 1); err != nil {
@@ -489,10 +468,7 @@ func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
 }
 
 func TestRerunAdmissionFailureRestoresIntentState(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	task, err := m.CreateTask("failed rerun admission", "restore intent", nil, 0, 0)
 	if err != nil {
@@ -533,10 +509,7 @@ func TestRerunAdmissionFailureRestoresIntentState(t *testing.T) {
 }
 
 func TestTaskLLMResolutionRejectsInvalidExplicitProfile(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{
@@ -574,10 +547,7 @@ func TestTaskLLMResolutionRejectsInvalidExplicitProfile(t *testing.T) {
 // An Agent binding outranks the task's LLM chain; roles left unbound keep using
 // the chain, so binding one role does not move the others off it.
 func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 
 	stamp := time.Now().UnixNano()
@@ -641,10 +611,7 @@ func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 }
 
 func TestTaskLLMResolutionReportsDatabaseFailure(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	task, err := m.CreateTask("resolution storage failure", "return server error", nil, 0, 0)
 	if err != nil {
@@ -686,10 +653,7 @@ func TestTokenStatsWithoutTaskReturnsStableShape(t *testing.T) {
 }
 
 func TestBatchControlLimitCountsDeduplicatedIDs(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	s := newAdmissionTestServer(m, nil)
 
@@ -760,10 +724,7 @@ func TestBatchControlLimitCountsDeduplicatedIDs(t *testing.T) {
 }
 
 func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	task, err := m.CreateTask("orchestrated pause", "persist queued pause", nil, 0, 0)
 	if err != nil {
@@ -796,10 +757,7 @@ func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {
 }
 
 func TestPauseTaskToolUsesOrchestratorCancellationCause(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	task, err := m.CreateTask("orchestrated pause cause", "keep audit reason", nil, 0, 0)
 	if err != nil {

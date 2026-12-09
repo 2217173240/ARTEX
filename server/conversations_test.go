@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,10 +31,7 @@ func TestStartTriggeredRunNilGuards(t *testing.T) {
 }
 
 func TestStartTriggeredRunProfileBoundWithoutGlobalChatAgent(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
+	pg := openServerTestDB(t)
 	oldAugment, oldResolve, oldPrompt := agent.ToolAugment, agent.ToolResolve, agent.PromptOverride
 	agent.ToolAugment = nil
 	agent.ToolResolve = nil
@@ -44,10 +40,6 @@ func TestStartTriggeredRunProfileBoundWithoutGlobalChatAgent(t *testing.T) {
 		agent.ToolAugment, agent.ToolResolve, agent.PromptOverride = oldAugment, oldResolve, oldPrompt
 	})
 
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		ctx:             ctx,

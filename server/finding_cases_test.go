@@ -18,15 +18,7 @@ import (
 
 func testCaseServer(t *testing.T) (*Server, int64, []int64) {
 	t.Helper()
-	dsn, _, err := db.DSN()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pg.Close() })
+	pg := openServerTestDB(t)
 	task, err := pg.CreateTask("case server", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -12,13 +11,7 @@ import (
 )
 
 func TestWorkerSettingsResizeActivePool(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	p := newWorkerPool(ctx, 1, func(ctx context.Context, _ int, _ *workerPool) { <-ctx.Done() })
@@ -46,13 +39,7 @@ func TestWorkerSettingsResizeActivePool(t *testing.T) {
 }
 
 func TestWorkerPoolFailedReadPreservesCapacity(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	if err := m.SetWorkers(4); err != nil {
 		t.Fatal(err)
@@ -226,13 +213,7 @@ func TestWorkerPoolCloseCancelsAndJoinsWithoutParentCancel(t *testing.T) {
 }
 
 func TestWorkerSettingsResizeRealIdleTaskLifecycle(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	if err := m.SetWorkers(1); err != nil {
 		t.Fatal(err)

@@ -11,12 +11,9 @@ import (
 
 // TestMgmtAPI exercises the PostgreSQL-backed management API through the real mux.
 func TestMgmtAPI(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("database unavailable (%v) — skipping management API test", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	if m.pg == nil {
-		t.Skip("postgres unavailable — skipping management API test")
+		t.Fatal("missing database in test manager")
 	}
 	// New starts background loops (including notification delivery) on this context.
 	// Leaving them running on an open DB causes TestNotify* races in the same package run.

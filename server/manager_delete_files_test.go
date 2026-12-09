@@ -13,10 +13,7 @@ import (
 )
 
 func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	task, err := m.CreateTask("seed ownership", "seed ownership", nil, 0, 0)
 	if err != nil {
@@ -172,10 +169,7 @@ func TestStageTaskFilesRollbackReportsRestoreFailure(t *testing.T) {
 
 func TestManagerDeleteTaskRestoresFilesAndTrafficWhenPostgresDeleteFails(t *testing.T) {
 	dataDir := t.TempDir()
-	m, err := NewManager(dataDir, "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, dataDir)
 	t.Cleanup(func() { _ = m.Close() })
 
 	task, err := m.CreateTask("delete rollback", "delete rollback", nil, 0, 0)

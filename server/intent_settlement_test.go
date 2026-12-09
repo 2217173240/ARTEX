@@ -14,13 +14,7 @@ import (
 
 func settlementFixture(t *testing.T) (*Engine, *Task, intentSettlement) {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		if os.Getenv("ARTEX_PG_DSN") != "" {
-			t.Fatalf("configured PostgreSQL unavailable: %v", err)
-		}
-		t.Skipf("PostgreSQL not configured: %v", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	task, err := m.CreateTask("settlement fixture", "fixture", nil, 0, 0)
 	if err != nil {
@@ -206,18 +200,14 @@ func TestSettlementCorruptJournalBlocksAllExecutionAdmission(t *testing.T) {
 	if err := writeSettlement(path, r); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, recovering := e.recovering.Load(task.ID); !recovering {
-			node, _ = task.Store.GetNode(r.IntentID)
-			if node.State != "done" {
-				t.Fatal(node.State)
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitForCondition(t, 8*time.Second, "journal recovery", func() bool {
+		_, recovering := e.recovering.Load(task.ID)
+		return !recovering
+	})
+	node, err := task.Store.GetNode(r.IntentID)
+	if err != nil || node == nil || node.State != "done" {
+		t.Fatalf("recovered node = %+v, err = %v", node, err)
 	}
-	t.Fatal("recovery did not unblock after journal repair")
 }
 
 func TestSettlementRecoveryWaitsForPreviouslyAdmittedWriter(t *testing.T) {
@@ -232,20 +222,21 @@ func TestSettlementRecoveryWaitsForPreviouslyAdmittedWriter(t *testing.T) {
 	defer cancel()
 	e.Run(ctx, task)
 	t.Cleanup(func() { e.StopTask(task.ID) })
-	time.Sleep(30 * time.Millisecond)
+	if _, recovering := e.recovering.Load(task.ID); !recovering {
+		t.Fatal("recovery did not register the admission barrier")
+	}
 	node, _ := task.Store.GetNode(r.IntentID)
 	if node.State != "running" {
 		t.Fatal("recovery raced an admitted writer")
 	}
 	e.decInflight(task.ID)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if node, _ := task.Store.GetNode(r.IntentID); node != nil && node.State == "done" {
-			return
+	waitForCondition(t, 5*time.Second, "intent settlement after writer drain", func() bool {
+		node, err := task.Store.GetNode(r.IntentID)
+		if err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("recovery did not settle intent to done after writer drained")
+		return node != nil && node.State == "done"
+	})
 }
 
 func TestSettlementRetriesActualPostgresWriteFailure(t *testing.T) {

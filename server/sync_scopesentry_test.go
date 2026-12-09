@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,39 +18,7 @@ import (
 // All requests go to this local MCP fixture, never to a configured provider.
 func ssTestMCP(t *testing.T, call func(string, map[string]any) (string, error)) string {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID     int    `json:"id"`
-			Method string `json:"method"`
-			Params struct {
-				Name      string         `json:"name"`
-				Arguments map[string]any `json:"arguments"`
-			} `json:"params"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		var result any = map[string]any{}
-		switch req.Method {
-		case "initialize":
-			result = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "serverInfo": map[string]any{"name": "fixture", "version": "1"}}
-		case "tools/call":
-			value, err := call(req.Params.Name, req.Params.Arguments)
-			result = map[string]any{"content": []any{map[string]any{"type": "text", "text": value}}, "isError": err != nil}
-			if err != nil {
-				result = map[string]any{"content": []any{map[string]any{"type": "text", "text": err.Error()}}, "isError": true}
-			}
-		}
-		if req.ID == 0 {
-			w.WriteHeader(202)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
+	return mcpTestFixture{call: call}.serve(t).URL
 }
 
 func ssTestClient(t *testing.T, call func(string, map[string]any) (string, error)) *mcphttp.Client {
@@ -384,13 +350,7 @@ func TestSSSyncDeadlineStopsBeforeStart(t *testing.T) {
 
 // This route test requires an explicitly provided, fresh fixture database.
 func TestSSSyncRouteIsolatedDatabase(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	defer m.Close()
 	host := fmt.Sprintf("sync-route-%d.example.test", time.Now().UnixNano())
 	defer func() { _, _ = m.pg.Exec(`DELETE FROM assets WHERE type='subdomain' AND domain=$1`, host) }()

@@ -10,13 +10,10 @@ import (
 // TestEventTriggerRecordsLastFire verifies that event-driven triggers
 // (on_finding, etc.) record last_fire via fireEvent just like interval triggers.
 func TestEventTriggerRecordsLastFire(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("database unavailable (%v) — skipping trigger test", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { _ = m.Close() })
 	if m.pg == nil {
-		t.Skip("postgres unavailable — skipping trigger test")
+		t.Fatal("missing database in test manager")
 	}
 	task, err := m.CreateTask("trigger last fire", "goal", nil, 0, 0)
 	if err != nil {

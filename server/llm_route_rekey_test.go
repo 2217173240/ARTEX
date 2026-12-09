@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
@@ -15,13 +14,7 @@ import (
 )
 
 func TestProfileRouteChangeNeedsKeyForEveryFormat(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		if os.Getenv("ARTEX_PG_DSN") != "" {
-			t.Fatalf("configured PostgreSQL unavailable: %v", err)
-		}
-		t.Skipf("PostgreSQL not configured: %v", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -88,13 +81,7 @@ func TestProfileRouteChangeNeedsKeyForEveryFormat(t *testing.T) {
 }
 
 func TestLegacySetLLMRouteChangeNeedsKey(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		if os.Getenv("ARTEX_PG_DSN") != "" {
-			t.Fatalf("configured PostgreSQL unavailable: %v", err)
-		}
-		t.Skipf("PostgreSQL not configured: %v", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

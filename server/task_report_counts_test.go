@@ -2,54 +2,21 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
 
 func reportCountsServer(t *testing.T) (*Server, *Task, func(string, bool) (int, string)) {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("report_counts_%d", time.Now().UnixNano())
-	if _, err := admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`); err != nil {
-			t.Errorf("drop fixture database: %v", err)
-		}
-		admin.Close()
-	})
-	u.Path = "/" + name
-	pg, err := db.Open(u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pg.Close() })
+	pg := openIsolatedServerTestDB(t, "report_counts")
 	source, err := pg.CreateTask("source report fixture", "source", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

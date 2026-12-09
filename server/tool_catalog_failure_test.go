@@ -8,6 +8,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testpg"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -27,20 +28,9 @@ func wireFixtureToolAssembly(t *testing.T, pg *db.DB) {
 // catalog connection fails. All four production runners have nil providers:
 // reaching model execution would panic instead of satisfying this assertion.
 func TestToolCatalogFailureStopsRunners(t *testing.T) {
-	dsn, _, err := db.DSN()
-	if err != nil {
-		t.Skip("postgres not configured")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pg.Close() })
-	catalog, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { catalog.Close() })
+	dsn := testpg.RequireDSN(t)
+	pg := openServerDBAt(t, dsn)
+	catalog := openServerDBAt(t, dsn)
 	oldAugment, oldResolve, oldPolicy := agent.ToolAugment, agent.ToolResolve, agent.FindingTrafficBindingEnabled
 	t.Cleanup(func() {
 		agent.ToolAugment, agent.ToolResolve, agent.FindingTrafficBindingEnabled = oldAugment, oldResolve, oldPolicy

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -433,13 +432,7 @@ func TestBasicAuthCORS(t *testing.T) {
 }
 
 func TestBasicAuthPostgresLoginFlow(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable: %v", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { _ = m.Close() })
 	for _, key := range []string{basicAuthKey, authPassKey} {
 		old, exists, err := m.pg.GetSetting(key)

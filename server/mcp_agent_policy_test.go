@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,18 +18,7 @@ import (
 
 func mcpPolicyServer(t *testing.T) *Server {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_MCP_TEST_DSN")
-	if dsn == "" {
-		dsn = os.Getenv("ARTEX_PG_DSN")
-	}
-	if dsn == "" {
-		t.Skip("explicit isolated ARTEX_MCP_TEST_DSN required")
-	}
-	pg, err := db.Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pg.Close() })
+	pg := openIsolatedServerTestDB(t, "mcp")
 	return &Server{m: &Manager{pg: pg}}
 }
 func TestAgentMCPAllTransportsRequireApproval(t *testing.T) {
@@ -87,34 +75,13 @@ func TestAgentMCPAllTransportsRequireApproval(t *testing.T) {
 func TestMCPLiveClientRevocationAndScopeSentry(t *testing.T) {
 	s := mcpPolicyServer(t)
 	var calls atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			w.WriteHeader(405)
-			return
-		}
-		var req struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-		}
-		json.NewDecoder(r.Body).Decode(&req)
-		if len(req.ID) == 0 {
-			w.WriteHeader(202)
-			return
-		}
-		var result any
-		switch req.Method {
-		case "initialize":
-			result = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "serverInfo": map[string]any{"name": "fixture", "version": "1"}}
-		case "tools/list":
-			result = map[string]any{"tools": []any{map[string]any{"name": "echo", "description": "fixture", "inputSchema": map[string]any{"type": "object"}}}}
-		case "tools/call":
+	target := mcpTestFixture{
+		toolNames: []string{"echo"},
+		call: func(string, map[string]any) (string, error) {
 			calls.Add(1)
-			result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "ok"}}}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-	}))
-	defer target.Close()
+			return "ok", nil
+		},
+	}.serve(t)
 	m := &db.MCPServer{Name: fmt.Sprintf("r19-live-%d", time.Now().UnixNano()), Transport: "http", URL: target.URL}
 	s.m.pg.SaveMCP(m)
 	t.Cleanup(func() { s.m.pg.DeleteMCP(m.ID) })

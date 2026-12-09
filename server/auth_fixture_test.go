@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
@@ -10,7 +9,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -104,15 +102,6 @@ func (r *authFixtureRows) Next(values []driver.Value) error {
 	}
 	values[0], r.present = r.value, false
 	return nil
-}
-
-func newAuthMemoryServer(t *testing.T) (*Server, *authFixtureStore) {
-	t.Helper()
-	store := &authFixtureStore{values: map[string]string{}}
-	conn := sql.OpenDB(authFixtureConnector{store})
-	t.Cleanup(func() { conn.Close() })
-	key := []byte("test-only-auth-base-key-32-characters")
-	return &Server{m: &Manager{pg: &db.DB{DB: conn}}, jwtKey: key, setupToken: deriveSetupToken(key)}, store
 }
 
 func signAdminJWTForTest(t *testing.T, s *Server) (string, error) {

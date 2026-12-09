@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync"
 	"testing"
 
@@ -19,16 +18,10 @@ import (
 // unsupported_parameter, so a profile set to max_completion_tokens used to fail
 // the connection test with a 400 while conversations with it worked.
 func TestLLMTestHonorsMaxTokensField(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("explicit isolated ARTEX_PG_DSN required")
-	}
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() { m.Close() })
 	if m.pg == nil {
-		t.Skip("PostgreSQL unavailable")
+		t.Fatal("missing database in test manager")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

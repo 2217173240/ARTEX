@@ -3,6 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +51,33 @@ print(p['unicode'])`, map[string]any{"value": "fixture", "unicode": "参数-é"}
 	}
 }
 
+// The descendant holds its inherited pipes until the test releases it or its
+// process tree is terminated. Closing the socket makes termination observable.
+func pythonChildSocket(t *testing.T) (code string, accept func() *net.TCPConn) {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	code = fmt.Sprintf("import socket; s=socket.create_connection(('127.0.0.1', %d), 15); s.sendall(s.recv(1)); s.close()", listener.Addr().(*net.TCPAddr).Port)
+	return code, func() *net.TCPConn {
+		t.Helper()
+		if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := listener.AcceptTCP()
+		if err != nil {
+			t.Fatalf("wait for descendant: %v", err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+}
+
 func TestPythonLifecycleTree(t *testing.T) {
 	p := pythonFixture(t)
 	for _, timeout := range []bool{false, true} {
@@ -56,12 +87,10 @@ func TestPythonLifecycleTree(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			heartbeat := filepath.Join(dir, "heartbeat")
-			child := `import time,pathlib; p=pathlib.Path('heartbeat'); [(p.write_text(str(i)),time.sleep(.03)) for i in range(200)]`
-			code := `import subprocess,time
-subprocess.Popen([` + pythonStringLiteral(p) + `, '-c', ` + pythonStringLiteral(child) + `])
+			child, accept := pythonChildSocket(t)
+			code := `import subprocess
 print('started',flush=True)
-time.sleep(10)`
+subprocess.run([` + pythonStringLiteral(p) + `, '-c', ` + pythonStringLiteral(child) + `])`
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			limit := time.Second * 10
@@ -70,16 +99,7 @@ time.sleep(10)`
 			}
 			done := make(chan string, 1)
 			go func() { body, _ := execPython(ctx, p, "tree", code, nil, dir, nil, limit); done <- body }()
-			deadline := time.Now().Add(time.Second * 5)
-			for {
-				if _, err := os.Stat(heartbeat); err == nil {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("child did not start")
-				}
-				time.Sleep(time.Millisecond * 10)
-			}
+			conn := accept()
 			start := time.Now()
 			if !timeout {
 				cancel()
@@ -98,11 +118,9 @@ time.sleep(10)`
 			if time.Since(start) > time.Second*3 {
 				t.Fatal("unbounded cancellation")
 			}
-			before, _ := os.ReadFile(heartbeat)
-			time.Sleep(time.Millisecond * 150)
-			after, _ := os.ReadFile(heartbeat)
-			if string(before) != string(after) {
-				t.Fatalf("descendant survived: %q -> %q", before, after)
+			var buf [1]byte
+			if n, err := conn.Read(buf[:]); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("descendant socket after termination: read %d bytes, err %v", n, err)
 			}
 		})
 	}
@@ -126,8 +144,9 @@ func TestPythonLifecycleNormalInheritedPipeBound(t *testing.T) {
 	p := pythonFixture(t)
 	// Descendants of a normally completed script retain the existing background
 	// operation semantics. They must not hold the output collector indefinitely.
+	child, accept := pythonChildSocket(t)
 	code := `import subprocess
-subprocess.Popen([` + pythonStringLiteral(p) + `,'-c','import time; time.sleep(2)'])
+subprocess.Popen([` + pythonStringLiteral(p) + `, '-c', ` + pythonStringLiteral(child) + `])
 print('parent finished',flush=True)`
 	start := time.Now()
 	body, err := execPython(context.Background(), p, "pipe", code, nil, t.TempDir(), nil, time.Second*5)
@@ -138,9 +157,13 @@ print('parent finished',flush=True)`
 	if elapsed > time.Millisecond*1800 {
 		t.Fatalf("output waited for background child: %s", elapsed)
 	}
-	// The bounded synthetic child exits naturally; wait before fixture teardown.
-	if remaining := time.Millisecond*2200 - elapsed; remaining > 0 {
-		time.Sleep(remaining)
+	conn := accept()
+	if _, err := conn.Write([]byte{'x'}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(conn)
+	if err != nil || string(data) != "x" {
+		t.Fatalf("background child after parent exit: reply %q, err %v", data, err)
 	}
 }
 

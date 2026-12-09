@@ -13,8 +13,7 @@ import (
 	"testing"
 )
 
-// TestAllMCPMutationsEvictPool encodes the invariant caught in Wave 1/Carbon review:
-// every non-creation server function that persists or deletes an MCP server record
+// Every non-creation server function that persists or deletes an MCP server record
 // must evict any pooled client via defaultMCPPool.evict so changed/disabled configs
 // do not leave stale stdio subprocesses or HTTP sessions open.
 func TestAllMCPMutationsEvictPool(t *testing.T) {
@@ -80,8 +79,7 @@ func TestAllMCPMutationsEvictPool(t *testing.T) {
 	}
 }
 
-// TestNoHardcodedDisabledThinkingInCompletions encodes the invariant from Wave 0/Wave 1:
-// auxiliary LLM callers (judge, summarizer, sidequestion) must inherit the profile's
+// Auxiliary LLM callers (judge, summarizer, sidequestion) must inherit the profile's
 // thinking mode rather than hardcoding Thinking: "disabled", which triggers HTTP 400
 // on models that forbid disabling thinking.
 func TestNoHardcodedDisabledThinkingInCompletions(t *testing.T) {
@@ -127,8 +125,7 @@ func TestNoHardcodedDisabledThinkingInCompletions(t *testing.T) {
 	}
 }
 
-// TestSQLRowsCheckedForErr encodes the Round 59/61 structural gate: every
-// sql.Rows iteration loop (for r.Next() with r.Scan) across all root-module
+// Every sql.Rows iteration loop (for r.Next() with r.Scan) across all root-module
 // backend Go packages (including evidence, db, server, traffic, agent, report,
 // etc.) must check r.Err() so mid-stream scan/driver truncation cannot silently
 // look like EOF.
@@ -296,7 +293,6 @@ func TestRemoteMCPLogErrorsQuoted(t *testing.T) {
 	}
 }
 
-// TestNotifySSRFDelegatesToHTTPSecurity encodes the Round 60 structural gate:
 // notify's dial guard and literal-IP validation must delegate to shared
 // internal/httpsecurity.CheckDialAddress instead of drifting with a duplicate
 // IP allow/block implementation that omits Azure/Alibaba/NAT64 checks or
@@ -400,8 +396,7 @@ func TestJWTVerifyEnforcesValidMethods(t *testing.T) {
 	}
 }
 
-// TestServerJSONDecodeBoundsBody encodes the Round 61 structural gate: every
-// JSON request-body decoder in server/ must bound r.Body with http.MaxBytesReader
+// Every JSON request-body decoder in server/ must bound r.Body with http.MaxBytesReader
 // (directly or via the bounded decode(w, r, v) helper), preventing unbounded
 // memory allocation on malformed or oversized payloads.
 func TestServerJSONDecodeBoundsBody(t *testing.T) {
@@ -545,8 +540,7 @@ func TestDecodeBoundsOversizedJSONBody(t *testing.T) {
 	}
 }
 
-// TestLLMRuntimePathsUseSafeTransport encodes the Round 62 structural gate:
-// every production caller in server/ that constructs an LLM provider via
+// Every production caller in server/ that constructs an LLM provider via
 // NewProvider or NewProviderWithRequestLimiter must pass a config produced by
 // guardModelConfig so runtime completions and profile validation inherit dial-time
 // SSRF controls.
@@ -603,7 +597,7 @@ func TestLLMRuntimePathsUseSafeTransport(t *testing.T) {
 	}
 }
 
-// TestAssetDSLUsesUTF8RuneDecoding encodes Round 63 lesson: db/asset_dsl.go must
+// db/asset_dsl.go must
 // decode UTF-8 runes rather than casting single bytes into unicode.IsSpace,
 // which corrupts multi-byte CJK/UTF-8 tokens whose trailing byte equals 0x85/0xA0.
 func TestAssetDSLUsesUTF8RuneDecoding(t *testing.T) {
@@ -646,7 +640,7 @@ func TestAssetDSLUsesUTF8RuneDecoding(t *testing.T) {
 	}
 }
 
-// TestProxySaveAndTestPathsValidateURL encodes Round 63 lesson: custom HTTP tools
+// Custom HTTP tools
 // and WebSearch settings/probe paths must validate explicit proxy URLs upfront
 // via traffic.ValidateProxyURL rather than allowing broken URLs to fail late or
 // silently fall back to direct egress.
@@ -703,7 +697,7 @@ func TestProxySaveAndTestPathsValidateURL(t *testing.T) {
 	}
 }
 
-// TestExecPythonSetsSafePath encodes the Round 64 lesson: execPython runs inside
+// execPython runs inside
 // an agent-writable workspace and must enforce PYTHONSAFEPATH=1 plus -P safe-path
 // probing so workspace/.tools modules cannot shadow Python stdlib imports.
 func TestExecPythonSetsSafePath(t *testing.T) {
@@ -742,8 +736,7 @@ func TestExecPythonSetsSafePath(t *testing.T) {
 	}
 }
 
-// TestWindowsPythonBootstrapPreservesSafePath encodes the Round 64 cross-platform
-// lesson: Windows pythonCombinedOutput must resolve the script from the last
+// On Windows, pythonCombinedOutput must resolve the script from the last
 // argument (preserving leading flags like -P) and must not unconditionally
 // overwrite sys.path[0] when Python safe_path is active.
 func TestWindowsPythonBootstrapPreservesSafePath(t *testing.T) {
@@ -764,7 +757,6 @@ func TestWindowsPythonBootstrapPreservesSafePath(t *testing.T) {
 	}
 }
 
-// TestAssetAndScopeStoreCanonicalNetworks encodes Round 65 lessons (#1130/#1126):
 // db/assets.go IP upserts must canonicalize req.IP via canonicalAssetIP before
 // writing text/cidr columns, and db/task_scope.go AddAgentScope must store
 // ipnet.String() instead of unnormalized CIDR input with host bits or v4-mapped IPv6.
@@ -844,8 +836,7 @@ func TestAssetAndScopeStoreCanonicalNetworks(t *testing.T) {
 	}
 }
 
-// TestNotifyRenderersUseWithSeverityHelper encodes Round 65 lesson (#1113):
-// item/title renderers in notify/ must go through withSeverity / withSeverityEscaped
+// Item and title renderers in notify/ must go through withSeverity / withSeverityEscaped
 // (or explicit empty check in htmlItem) so empty severities drop separators and
 // free-text severities are escaped in Markdown channels.
 func TestNotifyRenderersUseWithSeverityHelper(t *testing.T) {
@@ -880,7 +871,6 @@ func TestNotifyRenderersUseWithSeverityHelper(t *testing.T) {
 	}
 }
 
-// TestTrafficGetPreservesSpilledBlobPointer encodes Round 65 lesson (#1124):
 // traffic_get must clip via clipRaw rather than raw clip so spilled @blob sha256
 // pointers survive preview truncation.
 func TestTrafficGetPreservesSpilledBlobPointer(t *testing.T) {
@@ -921,7 +911,6 @@ func TestTrafficGetPreservesSpilledBlobPointer(t *testing.T) {
 	}
 }
 
-// TestChatUploadUsesResolvedTaskID encodes Round 66 lesson (gabrielbaez#6):
 // chatUpload must pass the resolved canonical t.ID (never the raw "active" alias)
 // to beginTaskOperation / decInflight so delete barriers and inflight counters align.
 func TestChatUploadUsesResolvedTaskID(t *testing.T) {
@@ -983,8 +972,7 @@ func TestChatUploadUsesResolvedTaskID(t *testing.T) {
 	}
 }
 
-// TestSchedulerCallsStartTriggeredRunOnlyViaFireEvent encodes Round 66 lesson
-// (RuoJi6#250): all scheduler trigger paths must dispatch via fireEvent so
+// All scheduler trigger paths must dispatch via fireEvent so
 // TouchTriggerFire updates last_fire for event triggers as well as intervals.
 func TestSchedulerCallsStartTriggeredRunOnlyViaFireEvent(t *testing.T) {
 	t.Parallel()
@@ -1036,8 +1024,7 @@ func TestSchedulerCallsStartTriggeredRunOnlyViaFireEvent(t *testing.T) {
 	}
 }
 
-// TestSelfupdateDownloadChecksContextAfterCopy encodes Round 66 Route 1 lesson
-// (PR #97 macos-15-intel TestStageCancellationCleanup race): download() must check
+// download() must check
 // ctx.Err() after io.Copy before checking a.Size completeness so a clean EOF
 // delivered concurrently with cancellation surfaces ctx.Err().
 func TestSelfupdateDownloadChecksContextAfterCopy(t *testing.T) {

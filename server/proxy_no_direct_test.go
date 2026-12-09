@@ -37,10 +37,7 @@ func TestHTTPToolProxyValidationRejectsInvalidURLAndPreservesSecrets(t *testing.
 }
 
 func TestProxySaveTestAndInterceptToggleEndpoints(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := newServerTestManager(t, t.TempDir())
 	t.Cleanup(func() {
 		empty := ""
 		_ = m.SetWebSearch(false, defaultWebSearchBackend, nil, nil, &empty)

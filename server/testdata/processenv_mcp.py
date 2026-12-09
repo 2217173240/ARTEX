@@ -22,7 +22,7 @@ for line in sys.stdin:
     else:
         if req["method"] == "initialize":
             result = {
-                "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                "protocolVersion": sys.argv[2], "capabilities": {"tools": {}},
                 "serverInfo": {"name": "env-local", "version": "1"},
             }
         elif req["method"] == "tools/list":
