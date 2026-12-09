@@ -131,10 +131,12 @@ jobs:
       - name: Patched Norma dependency regression tests
         working-directory: third_party/norma
         run: go test -race -count=1 ./...
-      - name: Concurrency race soak (mcphttp and selfupdate)
+      - name: Concurrency race soak (mcphttp, selfupdate, and server)
         env:
           ARTEX_CONFIG: /dev/null
-        run: go test -race -count=3 ./mcphttp ./selfupdate
+        run: |
+          go test -race -count=3 ./mcphttp ./selfupdate
+          go test -race -count=3 -run '^(TestReleaseCache|TestNoRawSQLOutsideStorage|TestAllOutboundHTTPUsesSafeTransport|TestAllHTTPBodyReadsBounded|TestNoInFunctionRegexpMustCompile|TestNoBareServerCtxReads|TestAllResolveTaskCallersUseCanonicalID|TestAllMCPMutationsEvictPool|TestTaskDeleteBarrier|TestServerShutdown)' ./server
       - name: Static harvest regression tests
         run: python3 -m unittest discover -s skills/api-recon/scripts -p 'test_harvest_static.py'
       - name: CI helper regression tests

@@ -30,7 +30,7 @@ Encode every invariant at the **highest deterministic layer** possible:
 
 ## 4. Product Agent Harness Unhobbling & Evaluator Discipline
 
-- **Subtract before adding**: Remove micromanagement prompts, contradictory rules, deprecated/discouraged tool descriptions, and weak-model reminders whenever frontier models or Go validators handle them cleanly.
+- **Subtract scaffolding, preserve pentest prompts**: Remove weak-model runtime scaffolding, default-on nudges, and redundant harness wrappers whenever frontier models or Go validators handle them cleanly; keep pentest prompt templates, `skills/**`, and domain tool surfaces untouched unless explicitly requested.
 - **Fail-closed sessions & typed errors**: `third_party/norma/agentcore.NewSession` defaults to an empty toolset (`Tools == nil` never grants default tools); provider failures cross package boundaries as structured `*llm.APIError` rather than scraped `err.Error()` regexes.
 - **Generator–Evaluator separation**: Do not let the generating agent unilaterally certify `verified` findings or `goal_met` completion; enforce quantitative validators and isolated evaluation (`agent/evaluator.go` / `agent/retester.go`).
 - **Paired ablation evals**: Every harness addition or subtraction must be verified by deterministic paired tests (prompt budgets, contradiction absence, error classification, evaluator gating).

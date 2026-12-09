@@ -248,6 +248,17 @@ func (e *toolCatalogError) Error() string {
 }
 func (e *toolCatalogError) Unwrap() error { return e.cause }
 
+// optionalToolSchemaMergeFields lists newly introduced optional tool schema
+// properties that must be backfilled into existing/upgraded PostgreSQL tool
+// rows (ON CONFLICT DO NOTHING preserves user edits, so new optional inputs
+// must be merged explicitly).
+var optionalToolSchemaMergeFields = map[string][]string{
+	"record_fact":    {"observation_ids", "conclusion_kind", "context_key", "audit_id", "activity_ids"},
+	"report_finding": {"activity_ids"},
+	"prove_goal":     {"requirements"},
+	"goal_met":       {"requirements"},
+}
+
 // wireTools seeds the built-in tool catalog (idempotent, first-insert only so page
 // edits survive restart) and wires the DB tools table into the agent runtime: at
 // tool-assembly time each built-in tool is filtered by its agent binding / enabled
@@ -264,17 +275,19 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		if err := pg.SeedTool(s.Key, s.Desc, schema, agents); err != nil {
 			log.Printf("[tools] seed %s 失败: %v", s.Key, err)
 		}
-		if s.Key == "record_fact" {
+		if fields, ok := optionalToolSchemaMergeFields[s.Key]; ok {
 			// 仅补齐新增可选字段；已有字段、提示、绑定与停用选择继续保留。
 			properties, _ := s.Schema["properties"].(map[string]any)
-			added := make(map[string]any, 4)
-			for _, key := range []string{"observation_ids", "conclusion_kind", "context_key", "audit_id"} {
+			added := make(map[string]any, len(fields))
+			for _, key := range fields {
 				if property, ok := properties[key]; ok {
 					added[key] = property
 				}
 			}
-			if err := pg.MergeToolSchemaProperties(s.Key, added); err != nil {
-				log.Printf("[tools] merge optional evidence fields: %v", err)
+			if len(added) > 0 {
+				if err := pg.MergeToolSchemaProperties(s.Key, added); err != nil {
+					log.Printf("[tools] merge optional fields for %s: %v", s.Key, err)
+				}
 			}
 		}
 	}

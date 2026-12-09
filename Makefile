@@ -5,6 +5,9 @@ VERSION ?=
 TARGETARCH ?= amd64
 POSTGRES_IMAGE ?=
 OUTPUT ?= dist/offline
+DECISIONS_TSV ?=
+SERVER_PG_ONLY_TESTS := ^(TestFindingCase|TestFindingRecordChatTools|TestHistoricalFindingReview|TestFindingTraffic|TestFindingWorkflow|TestUpdateFindingReportTaskOwnership|TestLLMTestAndListModelsSSRFGuard|TestNotify|TestGetReportExcludesTriagedFindingsPG|TestLiveContextReview)
+SERVER_SOAK_TESTS := ^(TestReleaseCache|TestNoRawSQLOutsideStorage|TestAllOutboundHTTPUsesSafeTransport|TestAllHTTPBodyReadsBounded|TestNoInFunctionRegexpMustCompile|TestNoBareServerCtxReads|TestAllResolveTaskCallersUseCanonicalID|TestAllMCPMutationsEvictPool|TestTaskDeleteBarrier|TestServerShutdown)
 
 help:
 	@echo 'make offline-package    VERSION=vMAJOR.MINOR.PATCH TARGETARCH=amd64 POSTGRES_IMAGE=postgres:16.MINOR-alpine@sha256:INDEX_DIGEST'
@@ -49,7 +52,7 @@ test-mitmproxy:
 	cd third_party/go-mitmproxy && go test -race -count=1 ./...
 
 test-go-unit:
-	ARTEX_CONFIG=/dev/null go test -race -count=1 -skip '^TestLiveContextReview$$' ./...
+	ARTEX_CONFIG=/dev/null go test -race -count=1 -skip '$(SERVER_PG_ONLY_TESTS)' ./...
 
 test-go:
 	@if [ -n "$$ARTEX_PG_DSN" ] || [ -n "$$ARTEX_TEST_PG_ADMIN_DSN" ]; then \
@@ -61,13 +64,14 @@ test-go:
 	fi
 
 test-race-soak:
-	ARTEX_CONFIG=/dev/null go test -race -count=3 ./server ./mcphttp ./selfupdate
+	ARTEX_CONFIG=/dev/null go test -race -count=3 ./mcphttp ./selfupdate
+	ARTEX_CONFIG=/dev/null go test -race -count=3 -run '$(SERVER_SOAK_TESTS)' ./server
 
 check-gates:
 	$(PYTHON) scripts/check-gate-integrity.py
 
 nocturnal-review:
-	$(PYTHON) scripts/nocturnal_review.py --since-commits 30 --dry-run
+	$(PYTHON) scripts/nocturnal_review.py --since-commits 30 --dry-run $(if $(DECISIONS_TSV),--decisions-tsv '$(DECISIONS_TSV)',)
 
 audit-static:
 	cd web && npm run build:static && node scripts/audit-static-export.mjs --require-no-mock

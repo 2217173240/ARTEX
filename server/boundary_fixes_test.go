@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/selfupdate"
 )
 
@@ -175,5 +176,39 @@ func TestServerLifecycleCtxNilSafe(t *testing.T) {
 	srv := &Server{ctx: ctx}
 	if srv.lifecycleCtx() != ctx {
 		t.Fatal("srv.lifecycleCtx() did not return configured ctx")
+	}
+}
+
+func TestOptionalToolSchemaMergeFieldsCoverNewHarnessProperties(t *testing.T) {
+	t.Parallel()
+	seeds := map[string]map[string]any{}
+	for _, s := range agent.BuiltinToolSeeds() {
+		props, _ := s.Schema["properties"].(map[string]any)
+		seeds[s.Key] = props
+	}
+	want := map[string][]string{
+		"record_fact":    {"observation_ids", "conclusion_kind", "context_key", "audit_id", "activity_ids"},
+		"report_finding": {"activity_ids"},
+		"prove_goal":     {"requirements"},
+		"goal_met":       {"requirements"},
+	}
+	for toolKey, fields := range want {
+		gotFields := optionalToolSchemaMergeFields[toolKey]
+		gotSet := make(map[string]bool, len(gotFields))
+		for _, f := range gotFields {
+			gotSet[f] = true
+		}
+		seedProps, ok := seeds[toolKey]
+		if !ok {
+			t.Fatalf("BuiltinToolSeeds missing %q", toolKey)
+		}
+		for _, f := range fields {
+			if !gotSet[f] {
+				t.Errorf("optionalToolSchemaMergeFields[%q] missing %q (upgraded DBs would strip it)", toolKey, f)
+			}
+			if _, ok := seedProps[f]; !ok {
+				t.Errorf("BuiltinToolSeeds[%q].properties missing %q", toolKey, f)
+			}
+		}
 	}
 }

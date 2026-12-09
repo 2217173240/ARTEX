@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/harness"
 )
 
 func TestWorkerTraceModeInference(t *testing.T) {
@@ -55,6 +56,16 @@ func TestWorkerTracePreservesPromptToolSurface(t *testing.T) {
 		if !legacy[tool.Name()] {
 			t.Errorf("exported legacy accessor returned %s", tool.Name())
 		}
+	}
+	// Runtime hints/triggers must never reference unregistered worker_trace.
+	if got := truncOutput(strings.Repeat("x", 40), 10); strings.Contains(got, "worker_trace") || !strings.Contains(got, "get_worker_output") {
+		t.Errorf("truncOutput referenced wrong trace tool: %q", got)
+	}
+	if got := renderTriggers((&w3MockDB{}).open(t).Exploration(9), []TriggerEvent{{Kind: "finding", IntentID: 1, Detail: "demo"}}); strings.Contains(got, "worker_trace") || !strings.Contains(got, "get_worker_output") {
+		t.Errorf("renderTriggers referenced wrong trace tool: %q", got)
+	}
+	if got := reasonHint[harness.ReasonModelError]; strings.Contains(strings.ReplaceAll(got, "get_worker_trace", ""), "worker_trace") || !strings.Contains(got, "get_worker_trace") {
+		t.Errorf("reasonHint[ReasonModelError] referenced wrong trace tool: %q", got)
 	}
 }
 

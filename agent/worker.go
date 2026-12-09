@@ -299,7 +299,7 @@ func buildWorkerSystemPrompt(staticSys, constraints string, def DeferredInfo, ru
 	if intentAssetsJSON != "" {
 		system = append(system, "本意图 asset_ids 对应的目标资产：\n"+WrapUntrustedData("intent_assets", intentAssetsJSON))
 	}
-	system = append(system, "开始执行上面这条意图：围绕它完成探测与写回（assets / fact / finding），联想到的跨意图线索写进 fact 交规划者，完成后停止返回。")
+	system = append(system, "开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。")
 	return system, boundary
 }
 
@@ -324,7 +324,7 @@ func intentAssetIDs(intent *db.Node) []int64 {
 }
 
 func renderIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n【你领到的意图（本次执行范围）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
+	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's

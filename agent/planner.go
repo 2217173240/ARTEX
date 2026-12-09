@@ -177,7 +177,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			}
 		}
 	}
-	b.WriteString("\n（完整细节可 node_detail / worker_trace / list_findings 再查。）")
+	b.WriteString("\n（完整细节可 node_detail / get_worker_output / list_findings 再查。）")
 	return b.String()
 }
 
@@ -212,7 +212,7 @@ func intentSummary(ts *db.ExplorationStore, id int64) string {
 }
 
 // workerOutput returns the finished worker's conclusion for an intent — the last
-// 'result' (else 'text') activity's full detail, truncated. Same source worker_trace(mode=output) uses.
+// 'result' (else 'text') activity's full detail, truncated. Same source get_worker_output uses.
 func workerOutput(ts *db.ExplorationStore, id int64) string {
 	acts, _, err := ts.ActivityList(&id, 0, 1000)
 	if err != nil {
@@ -237,13 +237,13 @@ func workerOutput(ts *db.ExplorationStore, id int64) string {
 }
 
 // truncOutput caps a worker-output blob so the trigger context doesn't bloat the
-// system prompt every round; full text is one worker_trace call away.
+// system prompt every round; full text is one get_worker_output call away.
 func truncOutput(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
 		return s
 	}
-	return string(r[:n]) + " …（已截断，完整见 worker_trace）"
+	return string(r[:n]) + " …（已截断，完整见 get_worker_output）"
 }
 
 // renderGraphOverview folds the independently queried graph_overview into the

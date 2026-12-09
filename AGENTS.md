@@ -4,9 +4,9 @@
 
 ARTEX evolves on two coupled planes governed by **Anthropic Unhobbling + Magpie Dual-Loop Constraint Engineering + pstack Principles**:
 
-1. **Product Agent Harness (`agent/`, `third_party/norma/`, `skills/`, `llmpool/`) — Anthropic Unhobbling**:
-   - Subtract weak-model micromanagement, contradictory prompts, bloated narrow tools, and redundant compaction crutches before adding new layers.
-   - Separate Generator from Evaluator; encode safety, IDs, and errors in Go types and validators rather than soft prompt reminders.
+1. **Product Agent Harness (`agent/`, `third_party/norma/`, `skills/`, `llmpool/`) — Anthropic Unhobbling (Code & Scaffolding)**:
+   - Subtract weak-model runtime scaffolding, opt-in nudges, and redundant harness layers while keeping pentest prompt templates, `skills/**`, and domain tool surfaces intact unless operator-directed.
+   - Separate Generator from Evaluator; encode safety, IDs, and errors in Go types and validators rather than fragile runtime workarounds.
 2. **Engineering Environment (`server/`, `db/`, `web/`, `scripts/`, `.github/`) — Magpie Dual-Loop**:
    - **Fast PR Loop (4-layer inverted pyramid)**: L1 Types & Boundaries → L2 Package-Wide AST/Lint → L3 Real PG/Race/Browser E2E → L4 Minimal Prose.
    - **Slow Evolution Loop**: Run `make nocturnal-review` to cluster recurring rework in `LESSONS.md` (`Seen-N×`). Promote `Seen >= 3×` across distinct dates into `docs/code-standards.md` + deterministic gates + paired eval fixtures, then **ablate** redundant prose.

@@ -49,7 +49,7 @@ var reasonHint = map[harness.TerminalReason]string{
 	ReasonUnproductiveNoop:          "模型只输出了思考、既没调用任何工具也没给出正文，整轮没有产出；多次催促仍未动手，意图标记为 exhausted，供规划者换方向而不是当作已覆盖",
 	harness.ReasonMaxTurns:          "达到步数上限(MaxTurns)：SDK 已进入收尾阶段，实际写回以工具回执为准；意图会标记为 exhausted，供规划者换方向继续，而不是作为失败处理",
 	harness.ReasonTimeout:           "达到单次运行的墙钟预算(MaxDuration)：到点会打断在跑的工具并进入收尾阶段，实际写回以工具回执为准；意图会标记为 exhausted",
-	harness.ReasonModelError:        "模型或 API 调用失败（网络、鉴权、限流、供应商 5xx 等），意图标记为 blocked；此前已启动的工具可能已产生效果，查其执行过程（worker_trace）确认结果后再决定重派或换法",
+	harness.ReasonModelError:        "模型或 API 调用失败（网络、鉴权、限流、供应商 5xx 等），意图标记为 blocked；此前已启动的工具可能已产生效果，查其执行过程（get_worker_trace）确认结果后再决定重派或换法",
 	harness.ReasonBlockingLimit:     "上下文长度达到硬上限，请求在发出前被拦截；应收窄意图粒度或压缩工具返回",
 	harness.ReasonPromptTooLong:     "提示词过长且上下文压缩重试已经用尽，无法继续执行",
 	harness.ReasonImageError:        "当前模型不支持本轮多模态内容；请切换支持视觉的模型或避免工具返回图片",
