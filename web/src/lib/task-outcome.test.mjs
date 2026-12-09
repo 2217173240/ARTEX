@@ -1,17 +1,6 @@
-import ts from "typescript";
-
+import { outcomeAvailable, outcomeDuration } from "./task-outcome.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
-
-const source = readFileSync(new URL("./task-outcome.ts", import.meta.url), "utf8");
-const module = { exports: {} };
-runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
-  module,
-  exports: module.exports,
-});
-const { outcomeAvailable, outcomeDuration } = module.exports;
 
 test("legacy archive preserves known finding totals while keeping unavailable dimensions unknown", () => {
   const outcome = {

@@ -13,23 +13,20 @@ import { useI18n } from "@/lib/i18n";
 import { copyText } from "@/lib/utils";
 
 export function ReportTab({ taskId }: { taskId: string }) {
-  // A different task must never render or copy the previous task's report.
-  return <TaskReport key={taskId} taskId={taskId} />;
+  const [attempt, setAttempt] = React.useState(0);
+  return <TaskReport key={`${taskId}:${attempt}`} taskId={taskId} retry={() => setAttempt((current) => current + 1)} />;
 }
 
 type ReportState = { status: "loading" | "error" } | { status: "ready"; text: string };
 
-function TaskReport({ taskId }: { taskId: string }) {
+function TaskReport({ taskId, retry }: { taskId: string; retry: () => void }) {
   const { t: uiText } = useI18n();
   const [state, setState] = React.useState<ReportState>({ status: "loading" });
-  const [attempt, setAttempt] = React.useState(0);
   const [copied, setCopied] = React.useState(false);
   const report = state.status === "ready" ? state.text : "";
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: attempt intentionally restarts the request after an explicit retry.
   React.useEffect(() => {
     let active = true;
-    setState({ status: "loading" });
     api
       .report(taskId)
       .then((text) => {
@@ -41,12 +38,7 @@ function TaskReport({ taskId }: { taskId: string }) {
     return () => {
       active = false;
     };
-  }, [taskId, attempt]);
-
-  function retry() {
-    setState({ status: "loading" });
-    setAttempt((current) => current + 1);
-  }
+  }, [taskId]);
 
   async function copy() {
     if (!report) return;

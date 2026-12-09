@@ -1,192 +1,79 @@
-import ts from "typescript";
+import { act, createElement, Suspense, useLayoutEffect } from "react";
 
+import { mount } from "../../test/render.mjs";
+import { loadWebModule } from "../../test/web-module.mjs";
+import * as sessionIntentsLib from "./session-intents.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 
-const libDir = path.dirname(fileURLToPath(import.meta.url));
+const { useSessionIntents } = loadWebModule("../hooks/use-session-intents.ts", import.meta.url);
+const { api } = loadWebModule("./api.ts", import.meta.url);
 
-function loadTS(filename, context = {}) {
-  const module = { exports: {} };
-  const output = ts.transpileModule(readFileSync(filename, "utf8"), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText;
-  runInNewContext(output, {
-    module,
-    exports: module.exports,
-    ...context,
-  });
-  return module.exports;
-}
-
-const sessionIntentsLib = loadTS(path.join(libDir, "session-intents.ts"));
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
-
-const sameDeps = (before, after) =>
-  before && after && before.length === after.length && before.every((value, index) => Object.is(value, after[index]));
-
-// Exercises the real exported `useSessionIntents` hook directly — no AST slicing.
-function sessionIntentsHarness(initialTaskId = "A") {
-  const hooks = [];
-  const effects = new Map();
-  const timers = new Map();
+async function loadedTask(t, trackUnmount = false) {
+  const { render } = mount(t);
   const requests = [];
   const writesAfterUnmount = [];
-  let taskId = initialTaskId;
-  let nextHook = 0;
-  let nextTimer = 0;
-  let dirty = true;
-  let mounted = true;
   let view;
-
-  const React = {
-    useState(initial) {
-      const index = nextHook++;
-      if (!hooks[index]) hooks[index] = { value: typeof initial === "function" ? initial() : initial };
-      const set = (update) => {
-        if (!mounted) {
-          writesAfterUnmount.push(index);
-          return;
-        }
-        const value = typeof update === "function" ? update(hooks[index].value) : update;
-        if (!Object.is(value, hooks[index].value)) {
-          hooks[index].value = value;
-          dirty = true;
-        }
-      };
-      return [hooks[index].value, set];
-    },
-    useRef(initial) {
-      const index = nextHook++;
-      if (!hooks[index]) hooks[index] = { current: initial };
-      return hooks[index];
-    },
-    useMemo(factory, deps) {
-      const index = nextHook++;
-      if (!sameDeps(hooks[index]?.deps, deps)) hooks[index] = { deps, value: factory() };
-      return hooks[index].value;
-    },
-    useCallback(callback, deps) {
-      const index = nextHook++;
-      if (!sameDeps(hooks[index]?.deps, deps)) hooks[index] = { deps, value: callback };
-      return hooks[index].value;
-    },
-    useEffect(callback, deps) {
-      const index = nextHook++;
-      if (sameDeps(hooks[index]?.deps, deps)) {
-        effects.delete(index);
-        return;
-      }
-      effects.set(index, () => {
-        hooks[index]?.cleanup?.();
-        hooks[index] = { deps, cleanup: callback() };
-      });
-    },
-  };
-
-  const api = {
-    taskIntentAssets: async () => [],
-    intentsPage(requestTaskId, beforeID, limit) {
-      const request = { taskId: requestTaskId, beforeID, limit, ...deferred() };
-      requests.push(request);
-      return request.promise;
-    },
-  };
-
-  const visibilityPoll = loadTS(path.join(libDir, "visibility-poll.ts"), {
-    document: { hidden: false, addEventListener: () => undefined, removeEventListener: () => undefined },
-    setInterval(callback, delay) {
-      const id = ++nextTimer;
-      timers.set(id, { callback, delay });
-      return id;
-    },
-    clearInterval: (id) => timers.delete(id),
+  let taskId = "A";
+  let unmounted = false;
+  const pendingNavigation = Promise.withResolvers();
+  t.mock.method(api, "taskIntentAssets", async () => []);
+  t.mock.method(api, "intentsPage", (taskId, beforeID, limit) => {
+    const request = { taskId, beforeID, limit, ...Promise.withResolvers() };
+    requests.push(request);
+    return request.promise;
   });
 
-  const hookMod = loadTS(path.join(libDir, "../hooks/use-session-intents.ts"), {
-    require: (name) =>
-      ({
-        react: React,
-        "@/lib/api": { api },
-        "@/lib/session-intents": sessionIntentsLib,
-        "@/lib/visibility-poll": visibilityPoll,
-      })[name],
-  });
-
-  const runSessionIntents = hookMod.useSessionIntents;
-
-  async function flush({ commitEffects = true } = {}) {
-    for (let turn = 0; turn < 20; turn++) {
-      if (mounted && dirty) {
-        dirty = false;
-        nextHook = 0;
-        view = runSessionIntents(taskId);
-      }
-      if (mounted && commitEffects) {
-        const pending = [...effects.values()];
-        effects.clear();
-        for (const effect of pending) effect();
-      }
-      await Promise.resolve();
-      if (!dirty && (!commitEffects || effects.size === 0)) {
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        if (!dirty) return;
-      }
-    }
-    assert.fail("useSessionIntents failed to settle");
+  if (trackUnmount) {
+    // React intentionally ignores post-unmount writes. Observe the actual dispatches as well as the rendered result.
+    const react = loadWebModule("react", import.meta.url);
+    const useState = react.useState;
+    t.mock.method(react, "useState", (initial) => {
+      const [value, dispatch] = useState(initial);
+      return [
+        value,
+        (update) => {
+          if (unmounted) writesAfterUnmount.push(update);
+          dispatch(update);
+        },
+      ];
+    });
   }
 
+  function Probe({ id, suspend }) {
+    const next = useSessionIntents(id);
+    useLayoutEffect(() => {
+      view = next;
+    });
+    if (suspend) throw pendingNavigation.promise;
+    return null;
+  }
+  const draw = (suspend = false) =>
+    render(createElement(Suspense, { fallback: null }, createElement(Probe, { id: taskId, suspend })));
+  const resolve = (index, items, hasMore) => act(async () => requests[index].resolve({ items, hasMore }));
+  await draw();
+  await resolve(0, [intent(100)], true);
   return {
     requests,
     writesAfterUnmount,
-    flush,
+    resolve,
     state: () => view,
-    olderIDs: () => Array.from(view.olderIntents, (intent) => intent.id),
-    loadOlder: () => view.loadOlderIntents(),
-    async changeTask(next, options) {
-      taskId = next;
-      dirty = true;
-      await flush(options);
+    olderIDs: () => view.olderIntents.map((row) => row.id),
+    loadOlder: () => act(() => view.loadOlderIntents()),
+    reject: (index) => act(async () => requests[index].reject(new Error("offline"))),
+    async changeTask(id, suspend = false) {
+      taskId = id;
+      await draw(suspend);
     },
-    async resolve(index, items = [], hasMore = false, options) {
-      requests[index].resolve({ items, hasMore });
-      await flush(options);
-    },
-    async reject(index) {
-      requests[index].reject(new Error("controlled failure"));
-      await flush();
-    },
-    unmount() {
-      mounted = false;
-      dirty = false;
-      effects.clear();
-      for (const hook of hooks) hook?.cleanup?.();
+    finishNavigation: () => draw(),
+    async unmount() {
+      await render(null);
+      unmounted = true;
     },
   };
 }
 
 const intent = (id, state = "open") => ({ id: String(id), state });
-
-async function loadedTask() {
-  const page = sessionIntentsHarness();
-  await page.flush();
-  await page.resolve(0, [intent(100)], true);
-  return page;
-}
 
 test("pure session-intents helpers merge displaced first-page intents, deduplicate, and patch state", () => {
   const displaced = sessionIntentsLib.findDisplacedFirstPageIntents(
@@ -223,11 +110,10 @@ test("pure session-intents helpers merge displaced first-page intents, deduplica
   );
 });
 
-test("older pagination uses the oldest loaded ID and suppresses same-tick duplicate clicks", async () => {
-  const page = await loadedTask();
+test("older pagination uses the oldest loaded ID and suppresses same-tick duplicate clicks", async (t) => {
+  const page = await loadedTask(t);
   page.loadOlder();
   page.loadOlder();
-  await page.flush();
   assert.equal(page.requests.length, 2);
   assert.equal(page.requests[1].taskId, "A");
   assert.equal(page.requests[1].beforeID, 100);
@@ -242,10 +128,9 @@ test("older pagination uses the oldest loaded ID and suppresses same-tick duplic
   assert.equal(page.requests[2].beforeID, 99);
 });
 
-test("delayed older results from A do not appear after navigation to B", async () => {
-  const page = await loadedTask();
+test("delayed older results from A do not appear after navigation to B", async (t) => {
+  const page = await loadedTask(t);
   page.loadOlder();
-  await page.flush();
   await page.changeTask("B");
   await page.resolve(2, [intent(200)], true);
   await page.resolve(1, [intent(99)], true);
@@ -255,28 +140,26 @@ test("delayed older results from A do not appear after navigation to B", async (
   assert.equal(page.state().loadingOlderIntents, false);
 });
 
-test("task navigation invalidates A before the replacement list effect runs", async () => {
-  const page = await loadedTask();
+test("task navigation invalidates A before the replacement list effect runs", async (t) => {
+  const page = await loadedTask(t);
   page.loadOlder();
-  await page.flush();
-  await page.changeTask("B", { commitEffects: false });
-  await page.resolve(1, [intent(99)], true, { commitEffects: false });
+  await page.changeTask("B", true);
+  assert.equal(page.requests.length, 2);
+  await page.resolve(1, [intent(99)], true);
   assert.deepEqual(page.olderIDs(), []);
   assert.equal(page.state().hasLoadedOlderIntentsPage, false);
   assert.equal(page.state().olderIntentsHasMore, false);
-  await page.flush();
+  await page.finishNavigation();
   assert.equal(page.requests[2].taskId, "B");
 });
 
-test("A to B to A does not revive the first A pagination request", async () => {
-  const page = await loadedTask();
+test("A to B to A does not revive the first A pagination request", async (t) => {
+  const page = await loadedTask(t);
   page.loadOlder();
-  await page.flush();
   await page.changeTask("B");
   await page.changeTask("A");
   await page.resolve(3, [intent(300)], true);
   page.loadOlder();
-  await page.flush();
   assert.equal(page.requests.length, 5);
   await page.resolve(1, [intent(99)], true);
   assert.deepEqual(page.olderIDs(), []);
@@ -286,23 +169,20 @@ test("A to B to A does not revive the first A pagination request", async () => {
   assert.equal(page.state().loadingOlderIntents, false);
 });
 
-test("unmount prevents pending older results and finally from calling state setters", async () => {
-  const page = await loadedTask();
+test("unmount prevents pending older results and finally from calling state setters", async (t) => {
+  const page = await loadedTask(t, true);
   page.loadOlder();
-  await page.flush();
-  page.unmount();
+  await page.unmount();
   await page.resolve(1, [intent(99)], true);
   assert.deepEqual(page.writesAfterUnmount, []);
 });
 
-test("an old A finally cannot clear B's loading flag or unlock its pending request", async () => {
-  const page = await loadedTask();
+test("an old A finally cannot clear B's loading flag or unlock its pending request", async (t) => {
+  const page = await loadedTask(t);
   page.loadOlder();
-  await page.flush();
   await page.changeTask("B");
   await page.resolve(2, [intent(200)], true);
   page.loadOlder();
-  await page.flush();
   assert.equal(page.requests.length, 4);
   await page.reject(1);
   assert.equal(page.state().loadingOlderIntents, true);
@@ -313,16 +193,14 @@ test("an old A finally cannot clear B's loading flag or unlock its pending reque
   assert.equal(page.state().loadingOlderIntents, false);
 });
 
-test("a rejected older page releases the lock so the same page can be retried", async () => {
-  const page = await loadedTask();
+test("a rejected older page releases the lock so the same page can be retried", async (t) => {
+  const page = await loadedTask(t);
   page.loadOlder();
-  await page.flush();
   await page.reject(1);
   assert.deepEqual(page.olderIDs(), []);
   assert.equal(page.state().hasLoadedOlderIntentsPage, false);
   assert.equal(page.state().loadingOlderIntents, false);
   page.loadOlder();
-  await page.flush();
   assert.equal(page.requests.length, 3);
   assert.equal(page.requests[2].beforeID, 100);
   await page.resolve(2, [intent(99)], false);

@@ -1,31 +1,8 @@
-import ts from "typescript";
-
+import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 
-const libDir = path.dirname(fileURLToPath(import.meta.url));
-
-function loadEventStream(FakeEventSource, sseUrlImpl = (p) => `https://example.test${p}`) {
-  const filename = path.join(libDir, "event-stream.ts");
-  const output = ts.transpileModule(readFileSync(filename, "utf8"), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText;
-  const module = { exports: {} };
-  runInNewContext(output, {
-    module,
-    exports: module.exports,
-    EventSource: FakeEventSource,
-    require: (name) => {
-      if (name === "@/lib/api") return { sseUrl: sseUrlImpl };
-      throw new Error(`unexpected require: ${name}`);
-    },
-  });
-  return module.exports;
-}
+const { openEventStream } = loadWebModule("./event-stream.ts", import.meta.url);
 
 class MockEventSource {
   static CONNECTING = 0;
@@ -51,8 +28,15 @@ class MockEventSource {
   }
 }
 
-test("openEventStream attaches credentials, routes lifecycle and named events, and closes idempotently", () => {
-  const { openEventStream } = loadEventStream(MockEventSource);
+test("openEventStream attaches credentials, routes lifecycle and named events, and closes idempotently", (t) => {
+  const previous = process.env.NEXT_PUBLIC_SSE_BASE;
+  process.env.NEXT_PUBLIC_SSE_BASE = "https://example.test";
+  globalThis.EventSource = MockEventSource;
+  t.after(() => {
+    delete globalThis.EventSource;
+    if (previous === undefined) delete process.env.NEXT_PUBLIC_SSE_BASE;
+    else process.env.NEXT_PUBLIC_SSE_BASE = previous;
+  });
   const seen = [];
   const handle = openEventStream("/api/logs/stream?since=0", {
     onOpen: () => seen.push("open"),

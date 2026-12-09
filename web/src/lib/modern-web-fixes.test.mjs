@@ -1,44 +1,19 @@
-import ts from "typescript";
+import "../../test/dom.mjs";
 
+import postcss from "postcss";
+
+import { loadWebModule } from "../../test/web-module.mjs";
+import * as mdUrl from "./markdown-url.ts";
+import * as utils from "./utils.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 
-const libDir = path.dirname(fileURLToPath(import.meta.url));
-const srcDir = path.resolve(libDir, "..");
-
-function loadTS(absPath, context = {}) {
-  const output = ts.transpileModule(readFileSync(absPath, "utf8"), {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.CommonJS,
-      jsx: ts.JsxEmit.ReactJSX,
-      esModuleInterop: true,
-    },
-  }).outputText;
-  const module = { exports: {} };
-  runInNewContext(output, {
-    module,
-    exports: module.exports,
-    ...context,
-  });
-  return module.exports;
-}
+const sendMode = loadWebModule("./chat-send-mode.ts", import.meta.url);
+const i18n = loadWebModule("./i18n/index.tsx", import.meta.url);
+const enDict = loadWebModule("./i18n/en.json", import.meta.url);
 
 test("CJK IME composition guards block premature Enter submission across standard and Safari WebKit events", () => {
-  const sendMode = loadTS(path.join(libDir, "chat-send-mode.ts"), {
-    require: (name) => {
-      if (name === "react") return { useSyncExternalStore: () => "enter" };
-      if (name === "@/lib/local-storage.client") {
-        return { getLocalStorageValue: () => null, setLocalStorageValue: () => undefined };
-      }
-      throw new Error(`unexpected require: ${name}`);
-    },
-  });
-
   const keyEvent = (overrides = {}) => ({
     key: "Enter",
     shiftKey: false,
@@ -78,14 +53,6 @@ test("CJK IME composition guards block premature Enter submission across standar
 });
 
 test("preventDismissUnlessOverlayClick permits direct overlay clicks and blocks accidental inner/popover dismissal", () => {
-  const utils = loadTS(path.join(libDir, "utils.ts"), {
-    require: (name) => {
-      if (name === "clsx") return { clsx: (...a) => a.join(" ") };
-      if (name === "tailwind-merge") return { twMerge: (s) => s };
-      throw new Error(`unexpected require: ${name}`);
-    },
-  });
-
   const makeOutsideEvent = (targetSlot) => {
     let prevented = false;
     return {
@@ -122,64 +89,31 @@ test("preventDismissUnlessOverlayClick permits direct overlay clicks and blocks 
   assert.equal(mismatchedOverlay.prevented, true);
 });
 
-test("copyText restores prior keyboard focus with preventScroll on HTTP fallback without navigator.clipboard", async () => {
-  const focusCalls = [];
-  const previousFocus = {
-    focus(opts) {
-      focusCalls.push(opts);
-    },
+test("copyText restores prior keyboard focus with preventScroll on HTTP fallback without navigator.clipboard", async (t) => {
+  const button = document.createElement("button");
+  document.body.appendChild(button);
+  button.focus();
+  const focus = t.mock.method(button, "focus");
+  let textarea;
+  document.execCommand = (command) => {
+    assert.equal(command, "copy");
+    textarea = document.activeElement;
+    assert.equal(textarea.tagName, "TEXTAREA");
+    assert.equal(textarea.value, "clipboard fixture");
+    return true;
   };
-  let appended = null;
-  let removed = false;
-  const fakeTextarea = {
-    value: "",
-    style: {},
-    setAttribute: () => undefined,
-    focus: () => undefined,
-    select: () => undefined,
-    setSelectionRange: () => undefined,
-    remove() {
-      removed = true;
-    },
-  };
-  const fakeDocument = {
-    activeElement: previousFocus,
-    addEventListener: () => undefined,
-    body: {
-      appendChild(el) {
-        appended = el;
-      },
-    },
-    createElement() {
-      return fakeTextarea;
-    },
-    execCommand(cmd) {
-      return cmd === "copy";
-    },
-  };
-
-  const utils = loadTS(path.join(libDir, "utils.ts"), {
-    document: fakeDocument,
-    navigator: {},
-    HTMLElement: Object,
-    require: (name) => {
-      if (name === "clsx") return { clsx: (...a) => a.join(" ") };
-      if (name === "tailwind-merge") return { twMerge: (s) => s };
-      throw new Error(`unexpected require: ${name}`);
-    },
+  t.after(() => {
+    delete document.execCommand;
+    button.remove();
   });
-
-  const ok = await utils.copyText("secret-poc-payload");
-  assert.equal(ok, true);
-  assert.equal(appended, fakeTextarea);
-  assert.equal(fakeTextarea.value, "secret-poc-payload");
-  assert.equal(removed, true);
-  assert.equal(focusCalls.length, 1);
-  assert.equal(focusCalls[0]?.preventScroll, true);
+  assert.equal(await utils.copyText("clipboard fixture"), true);
+  assert.equal(textarea.isConnected, false);
+  assert.equal(document.activeElement, button);
+  assert.equal(focus.mock.callCount(), 1);
+  assert.deepEqual(focus.mock.calls[0].arguments, [{ preventScroll: true }]);
 });
 
 test("markdown URL sanitizers allow explicit http/https and same-origin API images while blocking unsafe schemes", () => {
-  const mdUrl = loadTS(path.join(libDir, "markdown-url.ts"), { URL });
   const origin = "https://artex.local";
 
   assert.equal(mdUrl.httpHref("https://example.com/a?x=1"), "https://example.com/a?x=1");
@@ -193,43 +127,28 @@ test("markdown URL sanitizers allow explicit http/https and same-origin API imag
 });
 
 test("i18n English dictionary contains zero CJK characters and active locale helper responds to document.lang", () => {
-  const enDict = JSON.parse(readFileSync(path.join(libDir, "i18n/en.json"), "utf8"));
   const leaked = Object.entries(enDict).filter(([, value]) => /[\u4e00-\u9fff]/.test(String(value)));
   assert.deepEqual(leaked, [], `en.json must not contain CJK values: ${leaked.map(([k]) => k).join(", ")}`);
 
-  const fakeDoc = { documentElement: { lang: "en" } };
-  const i18n = loadTS(path.join(libDir, "i18n/index.tsx"), {
-    document: fakeDoc,
-    require: (name) => {
-      if (name === "react") {
-        return {
-          createContext: (v) => ({ Provider: () => null, _v: v }),
-          useCallback: (f) => f,
-          useContext: (c) => c._v,
-          useEffect: () => undefined,
-          useMemo: (f) => f(),
-          useState: (v) => [v, () => undefined],
-        };
-      }
-      if (name === "react/jsx-runtime") return { jsx: () => null, jsxs: () => null };
-      if (name === "./en.json") return enDict;
-      throw new Error(`unexpected require: ${name}`);
-    },
-  });
-
+  document.documentElement.lang = "en";
   assert.equal(i18n.getActiveLocale(), "en");
   assert.equal(i18n.tActive("待领意图"), enDict["待领意图"]);
   assert.doesNotMatch(i18n.tActive("待领意图"), /[\u4e00-\u9fff]/);
-  fakeDoc.documentElement.lang = "zh-CN";
+  document.documentElement.lang = "zh-CN";
   assert.equal(i18n.getActiveLocale(), "zh-CN");
   assert.equal(i18n.tActive("待领意图"), "待领意图");
 });
 
 test("globals.css declares color-scheme, reduced-motion, React Flow light scheme, and no orphaned print-root rule", () => {
-  const css = readFileSync(path.join(srcDir, "app/globals.css"), "utf8");
-  assert.doesNotMatch(css, /body > \*:not\(\[data-print-root\]\)/);
-  assert.match(css, /color-scheme:\s*light/);
-  assert.match(css, /color-scheme:\s*dark/);
-  assert.match(css, /prefers-reduced-motion:\s*reduce/);
-  assert.match(css, /:root:not\(\.dark\)\s+\.react-flow\s*\{[^}]*color-scheme:\s*light;/);
+  const css = postcss.parse(readFileSync(new URL("../app/globals.css", import.meta.url), "utf8"));
+  const schemes = new Map();
+  css.walkDecls("color-scheme", (decl) => schemes.set(decl.parent.selector, decl.value));
+  assert.equal(schemes.get(":root"), "light");
+  assert.equal(schemes.get(".dark"), "dark");
+  assert.equal(schemes.get(":root:not(.dark) .react-flow"), "light");
+  css.walkRules((rule) => assert.doesNotMatch(rule.selector, /body > \*:not\(\[data-print-root\]\)/));
+  const reducedMotion = css.nodes.find(
+    (node) => node.type === "atrule" && node.params === "(prefers-reduced-motion: reduce)",
+  );
+  assert.ok(reducedMotion?.nodes.some((rule) => rule.selector === ".animate-spin"));
 });

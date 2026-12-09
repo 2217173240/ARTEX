@@ -1296,7 +1296,7 @@ func (t *ToolSet) openCriticalIntents() []int64 {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。目标含量化条件时写进 requirements，系统用实测值核对，未满足则拒绝。",
+	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
 		obj(map[string]any{
 			"goal_id":      idp("目标节点 id"),
 			"evidence_id":  idp("证明它的发现/事实节点 id"),
@@ -1679,7 +1679,7 @@ func (t *ToolSet) qualifyFromActivities(ctx context.Context, it factItem, intent
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。要让结论可溯源，用 activity_ids 直接引用本意图已保存的工具结果，系统会核验来源归属并完成资格审计；旧的 observation_ids + audit_id 流程仍兼容。用于记录指纹/枚举等探索结果。\n"+
+	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。结构化证据先record_observation，再audit_fact_validity，最后使用完全相同的summary/detail/conclusion_kind/context_key/observation_ids和audit_id记录结论。observation类型须满足来源资格；不足时保存inconclusive。资格仅核查来源，不确认业务语义；旧调用标legacy_unchecked。用于记录指纹/枚举等探索结果。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★省略 facts 使用单条模式。提供 facts 时必须是非空数组，顶层仅可提供 intent_id 默认值，不能混入任何单条事实字段（包括 null/空值）；各条可覆盖 intent_id。返回 ids 数组，与 facts 等长同序，失败项为 0，errors 按索引说明。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+

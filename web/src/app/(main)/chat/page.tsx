@@ -52,9 +52,10 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { useConversationAttachments, useDraftUpload } from "@/hooks/use-chat-upload";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
-import { ApiError, api, conversationTailRetryDelay } from "@/lib/api";
+import { api, conversationTailRetryDelay } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { isImeComposing, shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
@@ -400,7 +401,7 @@ function DraftChat({
   const [llmProfileId, setLlmProfileId] = React.useState<number | null>(null);
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
-  const [uploading, setUploading] = React.useState(false);
+  const { uploading, pickFiles } = useDraftUpload({ agentKey, llmProfileId, input, sending, onEdit, onStarted });
 
   // default the agent to Auto once agents load.
   React.useEffect(() => {
@@ -421,31 +422,6 @@ function DraftChat({
     } catch (e) {
       toast.error(uiText("发送失败：") + (e as Error).message);
       setSending(false);
-    }
-  }
-
-  // Attachments need a conversation to own the uploads dir (sessions/conv-<id>/),
-  // and a draft has none yet — so picking a file CREATES the conversation, uploads
-  // into it, then hands off to ChatView carrying the typed text + attachments (the
-  // user sends from there). Mirrors the task main-agent console's upload, adapted to
-  // the ChatGPT-style lazy-create flow.
-  async function pickFiles(files: File[]) {
-    if (files.length === 0 || !agentKey || uploading || sending) return;
-    onEdit();
-    setUploading(true);
-    let c: Conversation | undefined;
-    try {
-      c = await api.createConversation(agentKey, "", llmProfileId);
-      const r = await api.chatUpload("session", `conv-${c.id}`, files);
-      onStarted(c, { input, attachments: r.attachments });
-    } catch (e) {
-      toast.error(uiText("上传失败：") + (e as Error).message);
-      setUploading(false);
-      // Keep the created conversation for retry, while allowing a 401's login
-      // redirect to take precedence over the conversation handoff.
-      if (c && !(e instanceof ApiError && e.status === 401)) {
-        onStarted(c, { input, attachments: [] });
-      }
     }
   }
 
@@ -550,9 +526,10 @@ function ChatView({
   const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
-  // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
-  const [uploading, setUploading] = React.useState(false);
+  const { attachments, setAttachments, uploading, pickFiles } = useConversationAttachments(
+    conv.id,
+    initial?.attachments,
+  );
   const cursorRef = React.useRef(0); // newest loaded id — incremental-tail anchor
   const earliestRef = React.useRef(0); // earliest loaded id — reverse-pagination anchor
   const hasMoreRef = React.useRef(false); // older history remains above the loaded window
@@ -780,21 +757,6 @@ function ChatView({
       CR = cr + lcr;
     return { i: I, o: O, cr: CR, turns, any: I + O + CR > 0 };
   }, [messages]);
-
-  // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
-  // uploads/) and queues the returned metadata to send with the next message.
-  async function pickFiles(files: File[]) {
-    if (files.length === 0) return;
-    setUploading(true);
-    try {
-      const r = await api.chatUpload("session", `conv-${conv.id}`, files);
-      setAttachments((prev) => [...prev, ...r.attachments]);
-    } catch (e) {
-      toast.error(uiText("上传失败：") + (e as Error).message);
-    } finally {
-      setUploading(false);
-    }
-  }
 
   async function send() {
     const msg = input.trim();

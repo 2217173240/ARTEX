@@ -1,5 +1,7 @@
 import ts from "typescript";
 
+import * as helpers from "./approval-history.ts";
+import * as approvalQueue from "./approval-queue.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -29,8 +31,6 @@ function loadTS(filename, context = {}, cache = new Map()) {
   });
   return module.exports;
 }
-const helpers = loadTS(path.join(lib, "approval-history.ts"));
-const approvalQueue = loadTS(path.join(lib, "approval-queue.ts"));
 const { approvalFilterError, approvalDecisionSource } = helpers;
 const ids = (response) => Array.from(response.items, (row) => row.id);
 

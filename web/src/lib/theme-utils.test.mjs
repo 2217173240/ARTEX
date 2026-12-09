@@ -1,75 +1,53 @@
-import ts from "typescript";
-
+import "../../test/dom.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
+import { pathToFileURL } from "node:url";
 
-function harness() {
-  const source = readFileSync(
-    process.env.THEME_UTILS_SOURCE ?? new URL("./preferences/theme-utils.ts", import.meta.url),
-    "utf8",
-  );
+const { applyThemeMode } = await import(
+  process.env.THEME_UTILS_SOURCE ? pathToFileURL(process.env.THEME_UTILS_SOURCE) : "./preferences/theme-utils.ts"
+);
+
+function harness(t) {
   const frames = [];
-  const classes = new Set();
-  const attributes = {};
-  const root = {
-    style: {},
-    setAttribute: (key, value) => {
-      attributes[key] = value;
-    },
-    classList: {
-      add: (value) => classes.add(value),
-      remove: (value) => classes.delete(value),
-      toggle: (value, enabled) => (enabled ? classes.add(value) : classes.delete(value)),
-    },
-  };
-  const module = { exports: {} };
-  runInNewContext(
-    ts.transpileModule(source, {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    }).outputText,
-    {
-      exports: module.exports,
-      document: { documentElement: root },
-      window: { matchMedia: () => ({ matches: true }) },
-      requestAnimationFrame: (callback) => frames.push(callback),
-    },
-  );
+  const root = document.documentElement;
+  root.className = "";
+  t.mock.method(globalThis, "requestAnimationFrame", (callback) => frames.push(callback));
+  window.matchMedia = () => ({ matches: true });
+  t.after(() => {
+    delete window.matchMedia;
+  });
   return {
-    apply: module.exports.applyThemeMode,
-    classes,
-    attributes,
+    apply: applyThemeMode,
     root,
-    frame: () => {
+    frame() {
       for (const callback of frames.splice(0)) callback();
     },
   };
 }
 
-test("theme updates immediately and suppresses transitions through its first painted frame", () => {
-  const page = harness();
+test("theme updates immediately and suppresses transitions through its first painted frame", (t) => {
+  const page = harness(t);
   assert.equal(page.apply("dark"), "dark");
-  assert.equal(page.attributes["data-theme-mode"], "dark");
+  assert.equal(page.root.getAttribute("data-theme-mode"), "dark");
   assert.equal(page.root.style.colorScheme, "dark");
-  assert.ok(page.classes.has("dark"));
-  assert.ok(page.classes.has("disable-transitions"));
+  assert.ok(page.root.classList.contains("dark"));
+  assert.ok(page.root.classList.contains("disable-transitions"));
   page.frame();
-  assert.ok(page.classes.has("disable-transitions"));
+  assert.ok(page.root.classList.contains("disable-transitions"));
   page.frame();
-  assert.equal(page.classes.has("disable-transitions"), false);
+  assert.equal(page.root.classList.contains("disable-transitions"), false);
 });
 
-test("an older transition cleanup cannot uncover a newer theme before it paints", () => {
-  const page = harness();
+test("an older transition cleanup cannot uncover a newer theme before it paints", (t) => {
+  const page = harness(t);
   page.apply("dark");
   page.frame();
   page.apply("light");
   page.frame();
-  assert.equal(page.classes.has("dark"), false);
-  assert.ok(page.classes.has("disable-transitions"));
+  assert.equal(page.root.classList.contains("dark"), false);
+  assert.ok(page.root.classList.contains("disable-transitions"));
   page.frame();
-  assert.equal(page.classes.has("disable-transitions"), false);
+  assert.equal(page.root.classList.contains("disable-transitions"), false);
   assert.equal(page.apply("system"), "dark");
-  assert.equal(page.attributes["data-theme-mode"], "system");
+  assert.equal(page.root.getAttribute("data-theme-mode"), "system");
 });

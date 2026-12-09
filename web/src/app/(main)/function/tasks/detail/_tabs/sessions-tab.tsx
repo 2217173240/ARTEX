@@ -49,6 +49,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useSessionActivityFallback } from "@/hooks/use-session-activity-fallback";
 import { useSessionIntents } from "@/hooks/use-session-intents";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api } from "@/lib/api";
@@ -56,7 +57,16 @@ import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { type EventStreamHandle, openEventStream } from "@/lib/event-stream";
 import { tActive, useI18n } from "@/lib/i18n";
 import { MOCK } from "@/lib/mock/enabled";
-import { readActivityHistoryGap, startActivityFallback } from "@/lib/session-activity-fallback";
+import {
+  emptyState,
+  MAX_KEEP,
+  mergeBySeq,
+  PAGE,
+  type SessionState,
+  type SessionStore,
+  SYSTEM_SCAN_PAGE,
+  sessionKeyOf,
+} from "@/lib/session-history";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import { createFrameBatcher } from "@/lib/transcript-groups";
@@ -101,9 +111,6 @@ function fmtBytes(n: number): string {
 //   • History + SSE meet gap-free at snapshot_cursor and are merged by seq (dedup),
 //     so refresh / tab-switch / sleep / reconnect never drop the newest records.
 
-const PAGE = 200; // history page size
-const SYSTEM_SCAN_PAGE = 500; // generic activity pages scanned to recover sparse system audit events
-const MAX_KEEP = 4000; // per-session in-memory cap; older pages re-fetched on scroll-up
 const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
 const MAX_WORKER_MESSAGE_CHARS = 4000;
 
@@ -116,56 +123,6 @@ function newWorkerMessageRequestID(): string {
 
 function workerMessageCharCount(value: string): number {
   return Array.from(value).length;
-}
-
-// One session's lazily-loaded, reverse-paginated cache. `lastTs`/`unread` are kept
-// live even for sessions that were never opened, so the list shows liveness + unread
-// without holding their full history.
-type SessionState = {
-  items: Activity[];
-  loaded: boolean;
-  loading: boolean;
-  loadingMore: boolean;
-  hasMore: boolean; // older history remains above the loaded window
-  earliestSeq: number; // earliest loaded id — reverse-pagination anchor
-  unread: number;
-  lastTs: string; // most-recent activity time (drives live badge; updated even when unloaded)
-  error?: string;
-};
-type SessionStore = Record<string, SessionState>;
-
-function emptyState(): SessionState {
-  return {
-    items: [],
-    loaded: false,
-    loading: false,
-    loadingMore: false,
-    hasMore: false,
-    earliestSeq: 0,
-    unread: 0,
-    lastTs: "",
-  };
-}
-
-// sessionKeyOf routes an activity to its stable session key. worker="planner" covers
-// BOTH the Goal Agent's round-0 decomposition and the Planner (single Plan session).
-function sessionKeyOf(a: Activity): string {
-  if (a.worker === "system" || a.kind === "llm_switch" || a.kind === "llm_failover") return "system";
-  if (a.worker === "mainagent") return `main:${a.main_seg ?? 0}`; // one key per conversation segment
-  if (a.worker === "planner") return "plan";
-  if (a.intent_id) return `intent:${a.intent_id}`;
-  return "unknown";
-}
-
-// mergeBySeq unions two activity lists by seq (dedup) in ascending seq order. Every
-// data source — latest page, older page, SSE compensation, live tail — goes through
-// this, so history responses can never clobber live records received meanwhile.
-function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
-  if (!incoming.length) return current;
-  const bySeq = new Map<number, Activity>();
-  for (const a of current) bySeq.set(a.seq, a);
-  for (const a of incoming) bySeq.set(a.seq, a);
-  return [...bySeq.values()].sort((p, q) => p.seq - q.seq);
 }
 
 // statusIcon maps a session status to its icon. Worker terminal states are
@@ -1206,87 +1163,26 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
   // Keep the SSE dispatcher's notion of the active session current, and lazily load
   // + clear unread whenever the active session changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: cache updates must not reactivate the current session.
   React.useEffect(() => {
     activeKeyRef.current = activeKey;
-    const st = store[activeKey];
+    const st = storeRef.current[activeKey];
     if (!st || (!st.loaded && !st.loading)) {
       loadSession(activeKey);
     } else if (st.unread) {
       patchStore(activeKey, (s) => ({ ...s, unread: 0 }));
     }
-  }, [activeKey]);
+  }, [activeKey, loadSession, patchStore]);
 
-  // Invalidate during render too: a pending poll must not publish between a
-  // selection/task/recovery render and the old effect's cleanup.
-  const fallbackEnabled = !MOCK && !sseLive && !!activeState?.loaded && !active.inherited;
-  const fallbackScopeRef = React.useRef({ taskId, activeKey, enabled: fallbackEnabled });
-  if (
-    fallbackScopeRef.current.taskId !== taskId ||
-    fallbackScopeRef.current.activeKey !== activeKey ||
-    fallbackScopeRef.current.enabled !== fallbackEnabled
-  ) {
-    fallbackScopeRef.current = { taskId, activeKey, enabled: fallbackEnabled };
-  }
-  const fallbackScope = fallbackScopeRef.current;
-  React.useEffect(() => {
-    if (!fallbackScope.enabled) return;
-    const latestSeq = () => storeRef.current[activeKey]?.items.at(-1)?.seq ?? 0;
-    // System audit has no session-history endpoint. Scan the forward task feed,
-    // retaining its cursor even when a page contains no relevant system events.
-    let systemCursor = latestSeq();
-    return startActivityFallback({
-      isCurrent: () => fallbackScopeRef.current === fallbackScope,
-      read: async (isCurrent) => {
-        if (activeKey !== "system") {
-          return readActivityHistoryGap(
-            (before) => api.activityHistory(taskId, activeKey, before, PAGE),
-            latestSeq(),
-            isCurrent,
-          );
-        }
-        let cursor = systemCursor;
-        let items: Activity[] = [];
-        while (isCurrent()) {
-          const page = await api.activity(taskId, { since: cursor, limit: SYSTEM_SCAN_PAGE });
-          if (!isCurrent()) return undefined;
-          items = mergeBySeq(
-            items,
-            page.items.filter((item) => sessionKeyOf(item) === "system"),
-          );
-          if (page.items.length && page.cursor <= cursor) throw new Error("Activity cursor did not advance");
-          cursor = Math.max(cursor, page.cursor);
-          if (page.items.length < SYSTEM_SCAN_PAGE) {
-            systemCursor = cursor;
-            return items;
-          }
-        }
-        return undefined;
-      },
-      merge: (incoming) => {
-        patchStore(activeKey, (s) => {
-          if (fallbackScopeRef.current !== fallbackScope) return s;
-          const seen = new Set(s.items.map((item) => item.seq));
-          const fresh = incoming.filter((item) => !seen.has(item.seq));
-          if (!fresh.length) return s;
-          let items = mergeBySeq(s.items, fresh);
-          let hasMore = s.hasMore;
-          if (atBottomRef.current && items.length > MAX_KEEP) {
-            items = items.slice(-MAX_KEEP);
-            hasMore = true;
-          }
-          return {
-            ...s,
-            items,
-            hasMore,
-            earliestSeq: items[0]?.seq ?? s.earliestSeq,
-            lastTs: items.at(-1)?.ts ?? s.lastTs,
-            unread: 0,
-          };
-        });
-      },
-    });
-  }, [taskId, activeKey, fallbackScope, patchStore]);
+  useSessionActivityFallback({
+    taskId,
+    activeKey,
+    sseLive,
+    loaded: !!activeState?.loaded,
+    inherited: !!active.inherited,
+    storeRef,
+    atBottomRef,
+    patchStore,
+  });
 
   const focusKey = approvalFocus.state?.source?.session;
   const loadFocusPage = React.useCallback(

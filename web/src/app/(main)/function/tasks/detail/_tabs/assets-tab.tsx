@@ -38,6 +38,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useAssetListControls } from "@/hooks/use-asset-list-controls";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { useI18n } from "@/lib/i18n";
@@ -354,11 +355,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [total, setTotal] = React.useState(0);
   const [counts, setCounts] = React.useState<Record<string, number>>({});
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState<NewAssetType>("root_domain");
-  const [page, setPage] = React.useState(0);
-  const [size, setSize] = React.useState(50);
-  const [query, setQuery] = React.useState("");
   const [loading, setLoading] = React.useState(false);
+  const { tab, query, page, size, setPage, changeTab, changeQuery, changeSize } =
+    useAssetListControls<NewAssetType>("root_domain");
   const [dslError, setDslError] = React.useState("");
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [addOpen, setAddOpen] = React.useState(false);
@@ -367,23 +366,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const assetsRequestRef = React.useRef(0);
   const dslMode = query.trim() !== "";
 
-  React.useEffect(() => {
-    setPage(0);
-    setRows([]);
-    setLoaded(false);
-  }, []);
-
-  // Switching type tabs resets the search (DSL fields differ per type; matches
-  // the global asset view).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
-  React.useEffect(() => {
-    setQuery("");
+  function selectTab(next: string) {
+    if (next === tab) return;
+    changeTab(next as NewAssetType);
     setDslError("");
-  }, [tab]);
-
-  // Query / tab / page-size changes restart server pagination.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
-  React.useEffect(() => setPage(0), [tab, size, query]);
+  }
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
@@ -442,7 +429,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);
     if (page > maxPage) setPage(maxPage);
-  }, [page, size, total]);
+  }, [page, size, total, setPage]);
 
   const refresh = React.useCallback(() => {
     setLoaded(false);
@@ -476,13 +463,13 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     </Button>
   );
 
-  const commonCardProps = { loaded, onPage: setPage, onSize: setSize, page, size, total };
+  const commonCardProps = { loaded, onPage: setPage, onSize: changeSize, page, size, total };
   const totalAll = TABS.reduce((sum, item) => sum + (counts[item.key] ?? 0), 0);
 
   const searchBox = (
     <AssetDslSearch
       query={query}
-      onChange={setQuery}
+      onChange={changeQuery}
       loading={loading}
       error={dslError}
       count={dslMode ? total : undefined}
@@ -505,11 +492,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         </Button>
       </div>
 
-      <Tabs
-        value={tab}
-        onValueChange={(value) => setTab(value as NewAssetType)}
-        className="flex min-h-0 flex-1 flex-col gap-2"
-      >
+      <Tabs value={tab} onValueChange={selectTab} className="flex min-h-0 flex-1 flex-col gap-2">
         <div className="overflow-x-auto overflow-y-hidden">
           <TabsList className="w-max">
             {TABS.map((item) => (

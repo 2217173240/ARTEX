@@ -1,5 +1,7 @@
 import ts from "typescript";
 
+import * as approvalHistory from "./approval-history.ts";
+import * as approvalQueue from "./approval-queue.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -27,8 +29,6 @@ function loadTS(filename, context = {}, cache = new Map()) {
   return module.exports;
 }
 
-const approvalHistory = loadTS(path.join(libDir, "approval-history.ts"));
-const approvalQueue = loadTS(path.join(libDir, "approval-queue.ts"));
 const { approvalRemainingSeconds, isRowDeciding, addDecidingId, removeDecidingId } = approvalQueue;
 
 test("approvalRemainingSeconds computes active, approaching, expired, disabled, and invalid timestamps", () => {
