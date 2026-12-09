@@ -18,7 +18,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
 import { findingReportHref } from "@/lib/finding-navigation";
-import { useI18n } from "@/lib/i18n";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import type {
   Finding,
   FindingCase,
@@ -655,7 +655,7 @@ export function FindingCaseList({
                       ) : null}
                       {row.last_found_at ? (
                         <time dateTime={row.last_found_at}>
-                          {uiText("最近上报")} {new Date(row.last_found_at).toLocaleString()}
+                          {uiText("最近上报")} {new Date(row.last_found_at).toLocaleString(getActiveLocale())}
                         </time>
                       ) : null}
                     </div>

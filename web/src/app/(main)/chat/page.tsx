@@ -1148,7 +1148,7 @@ function AgentGroupHeader({
 let lastViewedConversation: { generation: string; id: number } | null = null;
 
 export default function ChatPage() {
-  const { t: uiText } = useI18n();
+  const { locale, t: uiText } = useI18n();
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
@@ -1352,8 +1352,8 @@ export default function ChatPage() {
     if (agentFilter !== null) keys.add(agentFilter);
     return [...keys]
       .map((key) => ({ key, name: agentByKey.get(key)?.name || key, count: counts.get(key) ?? 0 }))
-      .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
-  }, [convs, chatAgents, agentByKey, agentFilter]);
+      .sort((a, b) => a.name.localeCompare(b.name, locale));
+  }, [convs, chatAgents, agentByKey, agentFilter, locale]);
   const conversationCountLabel =
     agentFilter === null
       ? uiText("共 {v0} 个", { v0: convs.length })

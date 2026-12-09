@@ -122,7 +122,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { isArchiveRestoreMissingError } from "@/lib/archive-restore";
 import { isImeComposing } from "@/lib/chat-send-mode";
-import { tActive, useI18n } from "@/lib/i18n";
+import { getActiveLocale, tActive, useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -1763,7 +1763,7 @@ function archiveDate(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString();
+  return date.toLocaleString(getActiveLocale());
 }
 
 function ArchiveDeleteDialog({

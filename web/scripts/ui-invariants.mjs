@@ -57,18 +57,21 @@ async function loadPlaywright() {
 }
 
 function startStaticServer(rootDir) {
-  if (!existsSync(path.join(rootDir, "index.html"))) {
-    throw new Error(`Static export not found at ${rootDir}. Run 'npm run build:static' first or pass --url=...`);
+  const resolvedRoot = path.resolve(rootDir);
+  if (!existsSync(path.join(resolvedRoot, "index.html"))) {
+    throw new Error(`Static export not found at ${resolvedRoot}. Run 'npm run build:static' first or pass --url=...`);
   }
   const server = http.createServer((req, res) => {
     const reqPath = decodeURIComponent((req.url ?? "/").split("?")[0]);
     const candidates = [
-      path.join(rootDir, reqPath),
-      path.join(rootDir, reqPath, "index.html"),
-      path.join(rootDir, `${reqPath}.html`),
-      path.join(rootDir, "index.html"),
+      path.resolve(resolvedRoot, `.${reqPath}`),
+      path.resolve(resolvedRoot, `.${reqPath}`, "index.html"),
+      path.resolve(resolvedRoot, `.${reqPath}.html`),
+      path.resolve(resolvedRoot, "index.html"),
     ];
-    const target = candidates.find((p) => p.startsWith(rootDir) && existsSync(p) && statSync(p).isFile());
+    const target = candidates.find(
+      (p) => p.startsWith(resolvedRoot + path.sep) && existsSync(p) && statSync(p).isFile(),
+    );
     if (!target) {
       res.writeHead(404);
       res.end("Not found");
@@ -211,31 +214,46 @@ async function main() {
     { name: "mobile", width: 390, height: 844 },
   ];
   const locales = ["zh-CN", "en"];
+  const themes = ["light", "dark"];
 
   try {
-    for (const locale of locales) {
-      for (const vp of viewports) {
-        const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
-        await context.addInitScript((loc) => {
-          localStorage.setItem("artex-locale", loc);
-        }, locale);
-        const page = await context.newPage();
-        const pageErrors = [];
-        page.on("pageerror", (err) => pageErrors.push(err.message));
+    for (const theme of themes) {
+      for (const locale of locales) {
+        for (const vp of viewports) {
+          const context = await browser.newContext({
+            viewport: { width: vp.width, height: vp.height },
+            colorScheme: theme,
+          });
+          await context.addCookies([{ name: "theme_mode", value: theme, url: baseUrl }]);
+          await context.addInitScript(
+            ({ loc, themeMode }) => {
+              localStorage.setItem("artex-locale", loc);
+              localStorage.setItem("theme_mode", themeMode);
+            },
+            { loc: locale, themeMode: theme },
+          );
+          const page = await context.newPage();
+          const pageErrors = [];
+          page.on("pageerror", (err) => pageErrors.push(err.message));
 
-        for (const route of routes) {
-          pageErrors.length = 0;
-          await page.goto(`${baseUrl}${route}`, { waitUntil: "domcontentloaded", timeout: 20_000 });
-          await page.waitForTimeout(400);
-          const violations = await evaluateDomInvariants(page, { locale });
-          if (pageErrors.length > 0) {
-            violations.push({ type: "pageerror", errors: [...pageErrors] });
+          for (const route of routes) {
+            pageErrors.length = 0;
+            await page.goto(`${baseUrl}${route}`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+            await page.evaluate((themeMode) => {
+              document.documentElement.dataset.themeMode = themeMode;
+              document.documentElement.classList.toggle("dark", themeMode === "dark");
+            }, theme);
+            await page.waitForTimeout(400);
+            const violations = await evaluateDomInvariants(page, { locale });
+            if (pageErrors.length > 0) {
+              violations.push({ type: "pageerror", errors: [...pageErrors] });
+            }
+            if (violations.length > 0) {
+              failures.push({ route, theme, locale, viewport: vp.name, violations });
+            }
           }
-          if (violations.length > 0) {
-            failures.push({ route, locale, viewport: vp.name, violations });
-          }
+          await context.close();
         }
-        await context.close();
       }
     }
   } finally {
@@ -248,7 +266,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log(JSON.stringify({ status: "PASS", routes, locales, viewports: viewports.map((v) => v.name) }));
+  console.log(JSON.stringify({ status: "PASS", routes, themes, locales, viewports: viewports.map((v) => v.name) }));
 }
 
 main().catch((err) => {

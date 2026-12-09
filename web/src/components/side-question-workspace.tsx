@@ -59,7 +59,7 @@ function SidePanel({
   label: string;
   composerLayout: ComposerLayout;
 }) {
-  const { t: uiText } = useI18n();
+  const { locale, t: uiText } = useI18n();
   const sendMode = useChatSendMode();
   const inlineComposer = composerLayout === "inline";
   const [confirm, setConfirm] = useState(false);
@@ -104,7 +104,7 @@ function SidePanel({
           <>
             <p>{side.snapshot.model.model}</p>
             <p>
-              {uiText("上下文更新于")} {new Date(side.snapshot.captured_at).toLocaleString()}
+              {uiText("上下文更新于")} {new Date(side.snapshot.captured_at).toLocaleString(locale)}
             </p>
           </>
         ) : (
@@ -140,8 +140,8 @@ function SidePanel({
               <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
                 <Badge variant="secondary">{status[item.status]}</Badge>
                 <span className="truncate">{item.model.model}</span>
-                <time dateTime={item.snapshot_at} title={new Date(item.snapshot_at).toLocaleString()}>
-                  {uiText("上下文")} {new Date(item.snapshot_at).toLocaleTimeString()}
+                <time dateTime={item.snapshot_at} title={new Date(item.snapshot_at).toLocaleString(locale)}>
+                  {uiText("上下文")} {new Date(item.snapshot_at).toLocaleTimeString(locale)}
                 </time>
               </div>
               {item.context?.estimated_input_tokens != null && (

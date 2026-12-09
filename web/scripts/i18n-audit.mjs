@@ -58,6 +58,31 @@ function templateHasCjk(node) {
   return node.templateSpans.some((span) => CJK_RE.test(span.literal.text));
 }
 
+function extractHardcodedZhLocale(arg) {
+  if (!arg) return null;
+  if (ts.isStringLiteral(arg) && /^zh(-CN)?$/i.test(arg.text)) {
+    return arg.text;
+  }
+  if (ts.isArrayLiteralExpression(arg)) {
+    for (const el of arg.elements) {
+      if (ts.isStringLiteral(el) && /^zh(-CN)?$/i.test(el.text)) {
+        return el.text;
+      }
+    }
+  }
+  return null;
+}
+
+function isDateExpression(expr) {
+  if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === "Date") {
+    return true;
+  }
+  if (ts.isIdentifier(expr) && /(?:^date$|Date$)/.test(expr.text)) {
+    return true;
+  }
+  return false;
+}
+
 const missing = [];
 const untranslatedMarkup = [];
 const untranslatedJsxAttributes = [];
@@ -145,16 +170,37 @@ for (const filename of walk(root).filter(
       });
     }
 
-    // 5. Hardcoded .toLocale*("zh-CN") / localeCompare("zh-CN") / new Intl.*("zh-CN") calls
+    // 5. Hardcoded locale arguments (.toLocale*("zh-CN"), localeCompare(b, "zh-CN"),
+    //    new Intl.*("zh-CN"), array forms ["zh-CN"]), plus bare Date .toLocale*().
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const method = node.expression.name.text;
-      if ((method.startsWith("toLocale") || method === "localeCompare") && node.arguments.length > 0) {
-        const firstArg = node.arguments[0];
-        if (ts.isStringLiteral(firstArg) && /^zh(-CN)?$/i.test(firstArg.text)) {
+      if (method === "localeCompare") {
+        const zh = extractHardcodedZhLocale(node.arguments[1]);
+        if (zh) {
           hardcodedLocaleCalls.push({
             location: location(node),
             method,
-            locale: firstArg.text,
+            locale: zh,
+          });
+        }
+      } else if (method.startsWith("toLocale")) {
+        const zh = extractHardcodedZhLocale(node.arguments[0]);
+        if (zh) {
+          hardcodedLocaleCalls.push({
+            location: location(node),
+            method,
+            locale: zh,
+          });
+        } else if (
+          node.arguments.length === 0 &&
+          (method === "toLocaleDateString" ||
+            method === "toLocaleTimeString" ||
+            (method === "toLocaleString" && isDateExpression(node.expression.expression)))
+        ) {
+          hardcodedLocaleCalls.push({
+            location: location(node),
+            method,
+            locale: "(missing active locale argument)",
           });
         }
       }
@@ -167,12 +213,12 @@ for (const filename of walk(root).filter(
       node.arguments &&
       node.arguments.length > 0
     ) {
-      const firstArg = node.arguments[0];
-      if (ts.isStringLiteral(firstArg) && /^zh(-CN)?$/i.test(firstArg.text)) {
+      const zh = extractHardcodedZhLocale(node.arguments[0]);
+      if (zh) {
         hardcodedLocaleCalls.push({
           location: location(node),
           method: `Intl.${node.expression.name.text}`,
-          locale: firstArg.text,
+          locale: zh,
         });
       }
     }
