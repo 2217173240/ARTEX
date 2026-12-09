@@ -1,0 +1,20 @@
+round	date	upstream_repo	upstream_ref	author	license	scope	boundary_note
+R66	2026-12-09	BaaRai/ARTEX	PR#1182	AdrianSantamariaR	AGPL-3.0	mcphttp/client.go	Bind legacyRoundTrip POST postCtx to streamCtx via AfterFunc and drain responseCh on close; preserve setupCtx handshake.
+R66	2026-12-09	davidcristianpetrea/Goliath	8a8b2e57	David Petrea	AGPL-3.0	agent/compaction.go	Raise compactionMaxTokens to 16384 with 1x doubled-budget retry (32768) on max_tokens/empty body.
+R66	2026-12-09	gabrielbaez/ARTEX	PR#6	gabrielbaez	AGPL-3.0	server/chatupload.go	Use canonical resolved.ID after ResolveTask for delete barrier, inflight tracking, and upload dir; omit non-existent PlanQuietMode.
+R66	2026-12-09	RuoJi6/ARTEX	PR#250	black-hak	AGPL-3.0	server/scheduler.go	Route all 6 event trigger paths through fireEvent calling TouchTriggerFire and StartTriggeredRun; preserve Chinese messages.
+R66	2026-12-09	RuoJi6/ARTEX	PR#255	black-hak	AGPL-3.0	agent/worker.go	Inject WGETRC pointing to sibling wgetrc when valid real MITM CA file exists without CR/LF/NUL; skip synthetic paths.
+R66	2026-12-09	RuoJi6/ARTEX	PR#260	black-hak	AGPL-3.0	db/tasks.go;server/engine_timeout.go	Keep later explicit deadline_at via GREATEST in StampFirstRun and refreshDeadline periodically in deadlineCoordinator.
+R66	2026-12-09	BaaRai/ARTEX	PR#1146	Xyra77	AGPL-3.0	web/src/app/globals.css	Pin light-mode React Flow color-scheme via :root:not(.dark) .react-flow without affecting dark mode.
+R66	2026-12-09	BaaRai/ARTEX	PR#1169;PR#1181	P0LESTAR;raquel4112002	AGPL-3.0	web/src/app/(main)/system/mcp/page.tsx	Wrap narrow MCP card header with min-w-0 and CardAction; preserve enabled&&approved and DeleteConfirmation semantics.
+R66	2026-12-09	BaaRai/ARTEX;fiestorra/ARTEX	PR#1187;PR#1	sresarehumantoo;fiestorra	AGPL-3.0	web/src/app/(main)/function/findings/detail/page.tsx	Add grid-cols-1, min-w-0, vertical narrow FieldRow, and overflow-wrap:anywhere on finding detail view.
+R66	2026-12-09	IMRNES/Norma	ab72477c	BaaRai	Apache-2.0	third_party/norma/harness/query.go;streaming.go	Protect loop.toolCtx concurrent reads/writes with toolCtxMu RWMutex.
+R66	2026-12-09	zfdx123/Norma	5f31fed5	zfdx123	Apache-2.0	third_party/norma/tool/shell_session.go	Report TaskFailed for non-zero exit codes in both dispatchWaiter and monitorWaiter.
+R65	2026-12-08	BaaRai/ARTEX	PR#1130	chaitanya0305	AGPL-3.0	db/assets.go	Normalize asset IPs (lowercase IPv6 and ::ffff: mapped IPv4) and compute /24 C-segments from ip.To4().
+R65	2026-12-08	BaaRai/ARTEX	PR#1126	chaitanya0305	AGPL-3.0	db/task_scope.go	Canonicalize host CIDR (/32, /128) and ts.Net via ipnet.String() to align with PostgreSQL ::cidr.
+R65	2026-12-08	BaaRai/ARTEX	PR#1124	chaitanya0305	AGPL-3.0	traffic/traffic.go	Preserve trailing @blob sha256 pointer when clipping traffic_get previews via clipRaw and truncateUTF8.
+R65	2026-12-08	BaaRai/ARTEX	PR#1101	xz-dev	AGPL-3.0	agent/provider.go	Recognize quota-has-been-exhausted marker for task-level failover while keeping transient rate-limit exclusion.
+R65	2026-12-08	BaaRai/ARTEX	PR#1113	AdrianSantamariaR	AGPL-3.0	notify/notify.go;markdown.go;feishu.go;html.go;telegram.go	Omit empty severity prefixes, escape rich-text links, add info label; omit duplicate token-bucket refund.
+R65	2026-12-08	mkilijanek/ARTEX	PR#201	mkilijanek	AGPL-3.0	server/mgmt_test.go;notify_api_test.go	Cancel TestMgmtAPI background loops in t.Cleanup and poll TestNotifyStatusChangeDelivery within 10s.
+R65	2026-12-08	BaaRai/ARTEX	PR#1046	Xyra77	AGPL-3.0	go.mod;third_party/*/go.mod	Align Go security and driver dependencies across root, norma, and go-mitmproxy modules.
+R65	2026-12-08	BaaRai/ARTEX	PR#1093	renaesop	AGPL-3.0	web/src/app/(main)/system/{tools,llm,agents}/page.tsx	Clamp narrow SheetContent width via w-full! with sm:max-w-* breakpoints.

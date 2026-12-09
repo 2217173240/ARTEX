@@ -75,6 +75,16 @@ if [ -z "${CHROME_PATH:-}" ]; then
   fi
 fi
 
+if [ ! -x "$venv_py" ] || [ ! -f "$ui_audit" ]; then
+  echo "error: required bugx ui_audit.py tool is missing (expected executable BUGX_UI_PYTHON='$venv_py' and BUGX_UI_AUDIT='$ui_audit'); refusing to silently skip." >&2
+  exit 2
+fi
+
+if [ -z "${CHROME_PATH:-}" ] || [ ! -x "$CHROME_PATH" ]; then
+  echo "error: required Chrome/Chromium binary for Lighthouse is missing (set CHROME_PATH); refusing to silently skip." >&2
+  exit 2
+fi
+
 owned_out=0
 if [ -z "$out_dir" ]; then
   out_dir="$(mktemp -d "${TMPDIR:-/tmp}/artex-ui-audit.XXXXXX")"
@@ -84,9 +94,10 @@ mkdir -p "$out_dir/bugx-ui" "$out_dir/lighthouse"
 
 server_pid=""
 cleanup() {
+  set +e
   if [ -n "$server_pid" ] && kill -0 "$server_pid" 2>/dev/null; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
+    kill "$server_pid" 2>/dev/null
+    wait "$server_pid" 2>/dev/null
   fi
   if [ "$owned_out" -eq 1 ] && [ -d "$out_dir" ]; then
     python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$out_dir"
@@ -112,7 +123,9 @@ for _ in $(seq 1 40); do
 done
 if [ "$ready" -ne 1 ]; then
   echo "error: mock Next.js server failed to start on 127.0.0.1:$port" >&2
-  cat "$out_dir/next-server.log" >&2 || true
+  if [ -f "$out_dir/next-server.log" ]; then
+    cat "$out_dir/next-server.log" >&2
+  fi
   exit 1
 fi
 
@@ -137,102 +150,93 @@ for item in "${routes[@]}"; do
   expected_names+=("${item%%:*}")
 done
 
-run_bugx=0
-if [ -x "$venv_py" ] && [ -f "$ui_audit" ]; then
-  run_bugx=1
-  for item in "${routes[@]}"; do
-    name="${item%%:*}"
-    route="${item#*:}"
-    for scheme in light dark; do
-      mkdir -p "$out_dir/bugx-ui/$name/$scheme"
-      "$venv_py" "$ui_audit" --root "$repo_root" \
-        --url "http://127.0.0.1:$port$route" \
-        --out-dir "$out_dir/bugx-ui/$name/$scheme" \
-        --viewport "desktop=1440x900" \
-        --viewport "mobile=390x844" \
-        --color-scheme "$scheme" \
-        > "$out_dir/bugx-ui/$name.$scheme.stdout.json" 2> "$out_dir/bugx-ui/$name.$scheme.stderr.log" || true
-    done
+tool_failures=0
+
+for item in "${routes[@]}"; do
+  name="${item%%:*}"
+  route="${item#*:}"
+  for scheme in light dark; do
+    mkdir -p "$out_dir/bugx-ui/$name/$scheme"
+    if ! "$venv_py" "$ui_audit" --root "$repo_root" \
+      --url "http://127.0.0.1:$port$route" \
+      --out-dir "$out_dir/bugx-ui/$name/$scheme" \
+      --viewport "desktop=1440x900" \
+      --viewport "mobile=390x844" \
+      --color-scheme "$scheme" \
+      > "$out_dir/bugx-ui/$name.$scheme.stdout.json" 2> "$out_dir/bugx-ui/$name.$scheme.stderr.log"; then
+      echo "error: bugx ui_audit.py failed for route '$name' ($scheme)" >&2
+      tool_failures=$((tool_failures + 1))
+    fi
   done
-else
-  echo "[audit-ui-browser] SKIP bugx ui_audit.py (install Playwright in \$HOME/.bugx/venv or set BUGX_UI_PYTHON)" >&2
-fi
+done
 
-run_lh=0
-if [ -n "${CHROME_PATH:-}" ] && [ -x "$CHROME_PATH" ]; then
-  run_lh=1
-  for item in "${routes[@]}"; do
-    name="${item%%:*}"
-    route="${item#*:}"
-    CHROME_PATH="$CHROME_PATH" npx --yes lighthouse "http://127.0.0.1:$port$route" \
-      --preset=desktop \
-      --only-categories=performance,accessibility,best-practices \
-      --output=json \
-      --output-path="$out_dir/lighthouse/$name.json" \
-      --chrome-flags="--headless=new --no-sandbox --disable-gpu" \
-      --quiet 2> "$out_dir/lighthouse/$name.stderr.log" || true
-  done
-else
-  echo "[audit-ui-browser] SKIP Lighthouse (Chrome/Chromium binary not found; set CHROME_PATH)" >&2
-fi
+for item in "${routes[@]}"; do
+  name="${item%%:*}"
+  route="${item#*:}"
+  if ! CHROME_PATH="$CHROME_PATH" npx --yes lighthouse "http://127.0.0.1:$port$route" \
+    --preset=desktop \
+    --only-categories=performance,accessibility,best-practices \
+    --output=json \
+    --output-path="$out_dir/lighthouse/$name.json" \
+    --chrome-flags="--headless=new --no-sandbox --disable-gpu" \
+    --quiet 2> "$out_dir/lighthouse/$name.stderr.log"; then
+    echo "error: Lighthouse failed for route '$name'" >&2
+    tool_failures=$((tool_failures + 1))
+  fi
+done
 
-if [ "$run_bugx" -eq 0 ] && [ "$run_lh" -eq 0 ]; then
-  echo "error: neither bugx ui_audit.py nor Lighthouse could run" >&2
-  exit 2
-fi
-
-python3 - "$out_dir" "$run_bugx" "$run_lh" "$min_a11y" "$min_bp" "${expected_names[@]}" <<'PY'
+python3 - "$out_dir" "$tool_failures" "$min_a11y" "$min_bp" "${expected_names[@]}" <<'PY'
 import json, pathlib, sys
 out = pathlib.Path(sys.argv[1])
-run_bugx = sys.argv[2] == "1"
-run_lh = sys.argv[3] == "1"
-min_a11y = int(sys.argv[4])
-min_bp = int(sys.argv[5])
-expected = sys.argv[6:]
-failed = False
+tool_failures = int(sys.argv[2])
+min_a11y = int(sys.argv[3])
+min_bp = int(sys.argv[4])
+expected = sys.argv[5:]
+failed = tool_failures > 0
 
-if run_bugx:
-    print("=== bugx ui_audit.py (axe-core light+dark) ===")
-    for page in expected:
-        for scheme in ("light", "dark"):
-            m = out / "bugx-ui" / page / scheme / "manifest.json"
-            if not m.is_file():
-                print(f"  {page:12s} ({scheme:5s}) | MISSING manifest.json")
-                failed = True
-                continue
-            data = json.loads(m.read_text())
-            captures = data.get("captures") or []
-            if not captures:
-                print(f"  {page:12s} ({scheme:5s}) | EMPTY captures")
-                failed = True
-                continue
-            viols = 0
-            overflow = 0
-            for cap in captures:
-                insp = cap.get("inspection") or {}
-                overflow = max(overflow, int(insp.get("horizontal_overflow_px") or 0))
-                for v in (insp.get("axe") or {}).get("violations") or []:
-                    viols += len(v.get("targets") or [])
-            print(f"  {page:12s} ({scheme:5s}) | axe_violations={viols} | overflow_px={overflow}")
-            if viols > 0 or overflow > 0:
-                failed = True
-
-if run_lh:
-    print("=== Lighthouse (desktop) ===")
-    for page in expected:
-        f = out / "lighthouse" / f"{page}.json"
-        if not f.is_file():
-            print(f"  {page:12s} | MISSING lighthouse json")
+print("=== bugx ui_audit.py (axe-core light+dark) ===")
+for page in expected:
+    for scheme in ("light", "dark"):
+        m = out / "bugx-ui" / page / scheme / "manifest.json"
+        if not m.is_file():
+            print(f"  {page:12s} ({scheme:5s}) | MISSING manifest.json")
             failed = True
             continue
-        d = json.loads(f.read_text())
-        cats = d.get("categories") or {}
-        perf = round((cats.get("performance", {}).get("score") or 0) * 100)
-        a11y = round((cats.get("accessibility", {}).get("score") or 0) * 100)
-        bp = round((cats.get("best-practices", {}).get("score") or 0) * 100)
-        print(f"  {page:12s} | perf={perf:3d} a11y={a11y:3d} bp={bp:3d}")
-        if a11y < min_a11y or bp < min_bp:
+        data = json.loads(m.read_text())
+        captures = data.get("captures") or []
+        if not captures:
+            print(f"  {page:12s} ({scheme:5s}) | EMPTY captures")
             failed = True
+            continue
+        viols = 0
+        overflow = 0
+        for cap in captures:
+            insp = cap.get("inspection") or {}
+            overflow = max(overflow, int(insp.get("horizontal_overflow_px") or 0))
+            for v in (insp.get("axe") or {}).get("violations") or []:
+                viols += len(v.get("targets") or [])
+        print(f"  {page:12s} ({scheme:5s}) | axe_violations={viols} | overflow_px={overflow}")
+        if viols > 0 or overflow > 0:
+            failed = True
+
+print("=== Lighthouse (desktop) ===")
+for page in expected:
+    f = out / "lighthouse" / f"{page}.json"
+    if not f.is_file():
+        print(f"  {page:12s} | MISSING lighthouse json")
+        failed = True
+        continue
+    d = json.loads(f.read_text())
+    cats = d.get("categories") or {}
+    perf = round((cats.get("performance", {}).get("score") or 0) * 100)
+    a11y = round((cats.get("accessibility", {}).get("score") or 0) * 100)
+    bp = round((cats.get("best-practices", {}).get("score") or 0) * 100)
+    print(f"  {page:12s} | perf={perf:3d} a11y={a11y:3d} bp={bp:3d}")
+    if a11y < min_a11y or bp < min_bp:
+        failed = True
+
+if tool_failures > 0:
+    print(f"ERROR: {tool_failures} audit tool invocation(s) exited non-zero.", file=sys.stderr)
 
 sys.exit(1 if failed else 0)
 PY

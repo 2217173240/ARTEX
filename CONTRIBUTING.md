@@ -20,7 +20,7 @@ cd ..
 
 ## 本地验证
 
-后端测试会建表、迁移和修改数据。以下命令在 Bash 中执行，每个包使用一个新的测试数据库；容器和凭据仅用于本地 fixture。不要替换为已有数据库的连接串。未配置 PostgreSQL 时，部分测试会跳过，不能视为数据库路径已通过。
+后端测试会建表、迁移和修改数据。统一使用 `scripts/test-pg-local.sh`（或 `make test-go`）注入全部 **9 个 CI PostgreSQL DSN 环境变量**（`ARTEX_PG_DSN`、`ARTEX_INTERCEPT_TEST_DSN`、`ARTEX_AUTH_TEST_DSN`、`ARTEX_RATE_TEST_PG_DSN`、`ARTEX_LEDGER_TEST_DSN`、`ARTEX_COMPANY_TEST_DSN`、`ARTEX_CALENDAR_TEST_ADMIN_DSN`、`ARTEX_NOTES_TEST_ADMIN_DSN`、`ARTEX_SSE_TEST_ADMIN_DSN`）以及 `ARTEX_CONFIG=/dev/null` 与 `-p 1`。容器和凭据仅用于本地 fixture，不要指向已有用户数据库。`make test-go` 拒绝在缺少 PostgreSQL DSN 时静默跳过；仅需运行无数据库单测时请显式执行 `make test-go-unit`。
 
 ```bash
 set -euo pipefail
@@ -30,42 +30,37 @@ docker run --name artex-contrib-pg --rm -d \
   -e POSTGRES_DB=postgres postgres:16
 until docker exec artex-contrib-pg pg_isready -U artex_ci -d postgres; do sleep 1; done
 
-export ARTEX_CONFIG=/dev/null ARTEX_REVIEW_LIVE_CONFIG=''
+export ARTEX_TEST_PG_ADMIN_DSN="postgres://artex_ci:fixture_only@127.0.0.1:55432/postgres?sslmode=disable"
 unset OPENAI_API_KEY ANTHROPIC_API_KEY
 export ARTEX_LLM_PROVIDER='' ARTEX_LLM_BASE_URL='' ARTEX_LLM_MODEL='' ARTEX_LLM_PROXY=''
-index=0
-for package in $(go list ./...); do
-  index=$((index + 1))
-  database="artex_ci_${index}"
-  docker exec artex-contrib-pg psql -U artex_ci -d postgres \
-    -v ON_ERROR_STOP=1 -c "CREATE DATABASE ${database}"
-  fixture_dsn="postgres://artex_ci:fixture_only@127.0.0.1:55432/${database}?sslmode=disable"
-  ARTEX_PG_DSN="$fixture_dsn" ARTEX_INTERCEPT_TEST_DSN="$fixture_dsn" ARTEX_AUTH_TEST_DSN="$fixture_dsn" \
-    go test -race -count=1 -skip '^TestLiveContextReview$' "$package"
-done
+
+make test-go
+make test-race-soak
+make test-norma
+make test-mitmproxy
+make check-gates
 go build -o /tmp/artex-contrib ./cmd/artex
 python3 -m unittest discover -s skills/api-recon/scripts -p 'test_harvest_static.py'
 docker stop artex-contrib-pg
 ```
 
-检查每个包的结果；脚本遇到失败后停止，修复后用新的 fixture 重跑。若中途退出，可手动执行 `docker stop artex-contrib-pg` 清理本段命令创建的容器。`TestLiveContextReview` 是显式连接私有模型配置的测试，不属于常规贡献验证。
+脚本会在临时数据库中完整执行全部根模块 race 测试并在退出时清理数据库；若中途退出，可手动执行 `docker stop artex-contrib-pg` 清理容器。`TestLiveContextReview` 是显式连接私有模型配置的测试，不属于常规贡献验证。
 
-本地替换的嵌套依赖不会被根目录 `go test ./...` 收录。涉及依赖补丁时额外执行 `(cd third_party/go-mitmproxy && go test -race -count=1 ./internal/helper)` 和 `(cd third_party/norma && go test -race -count=1 ./...)`；源码来源、许可、所保留测试和未收录的上游测试分别见各模块补丁说明。Python 生命周期回归需要 Python 3，可用 `ARTEX_TEST_PYTHON` 指定解释器；原生 CI 明确检查解释器并执行该回归，不将缺解释器的跳过视为验证。
+本地替换的嵌套依赖不会被根目录 `go test ./...` 收录。涉及依赖补丁时执行 `make test-mitmproxy`（`third_party/go-mitmproxy` 全包 `./...`）和 `make test-norma`（`third_party/norma` 全包 `./...`）；源码来源、许可、所保留测试和未收录的上游测试分别见各模块补丁说明。Python 生命周期回归需要 Python 3，可用 `ARTEX_TEST_PYTHON` 指定解释器；原生 CI 明确检查解释器并执行该回归，不将缺解释器的跳过视为验证。
 
-新增备注与日历 API 集成测试使用 `ARTEX_NOTES_TEST_ADMIN_DSN` 和 `ARTEX_CALENDAR_TEST_ADMIN_DSN` 指向本段隔离 PostgreSQL 的 `postgres` 数据库，测试自行创建并移除临时数据库；需要 fixture 角色具有创建数据库权限。CI 已配置这些变量。缺少变量时会明确跳过，不能视为已验证。不要指向用户数据库。
-
-前端检查与 CI 相同：
+前端检查与 CI 保持一致：
 
 前端暂存文件校验由现有 Husky 入口调用固定版本的 Lefthook：先生成并暂存 theme presets，再对暂存的 JS/TS/JSX/TSX 执行 Biome 自动修复与暂存，保留部分暂存内容的隐藏与恢复保护。入口会定位 Git 根目录下的 `web/`，仅执行本地已安装的工具。原 lint-staged 引入的未修复 picomatch 依赖已移除，审计门槛保持不变。格式修复与隐藏的未暂存改动发生冲突时，工具会明确报错并保留恢复补丁，处理后再提交。
 
 CI 及受控安装继续使用 `npm ci --ignore-scripts`，不安装 Git hook；`--no-auto-install` 只禁止运行阶段同步 hook。普通非 CI 的 npm 安装仍可能执行 Lefthook 的 postinstall 安装器，不能将运行阶段选项理解为全局禁止安装；已有自定义 `core.hooksPath` 应保持其原有管理方式。
 
 ```bash
-cd web
-node --test src/lib/*.test.mjs
-npx --no-install tsc --noEmit
-NEXT_EXPORT=1 NEXT_PUBLIC_MOCK=1 npm run build
-npm audit --audit-level=high
+make lint-web
+make typecheck
+make test-web
+make check-dto-contract
+make audit-static
+(cd web && npm audit --audit-level=high)
 ```
 
 涉及后端、前端或采集脚本时运行对应检查，并在 PR 中写明实际执行结果和跳过项。完整检查定义见 [quality.yml](.github/workflows/quality.yml)。其跨平台检查验证编译，镜像检查验证启动和文件层；不代表已在每种操作系统上执行所有运行测试。
@@ -106,4 +101,4 @@ PR 描述写清问题、最终行为、测试及限制。引用历史 issue、PR
 
 原生包与便携包使用不同的编译渠道，安装版不得直接替换系统安装文件。`.github/workflows/native-packages.yml` 在六种原生 runner 中验证包元数据、安装/升级/卸载与启动；所有个人目录使用隔离 fixture。打包只收集已跟踪的 skills 和明确的静态资源，不能包含本地配置、数据或生成依赖。维护发布流程时保留准确提交 quality、主分支 ancestry、完整包集合与镜像摘要验证。使用现有发布工作流创建新版本，勿修改已公开版本的包。
 
-本轮同源功能改写及未采纳差异见 [fork 集成说明](docs/fork-integrations.md)，注明实际来源 commit，不将 fork 提交等同于未认证的原始 PR。
+本轮同源功能改写及未采纳差异见 [同源功能台账](docs/provenance.tsv) 与 [fork 集成说明](docs/fork-integrations.md)，注明实际来源 commit，不将 fork 提交等同于未认证的原始 PR。

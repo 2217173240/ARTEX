@@ -4,23 +4,26 @@
 # timeouts so a single complex file cannot stall the whole run, and cleans up on exit.
 #
 # Usage:
-#   ./scripts/audit-bugx-sast.sh [--timeout 30] [--out <json-path>] [--strict-timeouts]
+#   ./scripts/audit-bugx-sast.sh [--timeout 30] [--out <json-path>] [--strict-timeouts] [--report-only]
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/audit-bugx-sast.sh [--timeout <seconds>] [--out <json-path>] [--strict-timeouts]
+Usage: scripts/audit-bugx-sast.sh [--timeout <seconds>] [--out <json-path>] [--strict-timeouts] [--report-only]
 
 Exports tracked files via `git archive HEAD` into a temporary directory outside the repo,
 runs `bugx probe sast` per top-level directory plus root SCA (go.mod, web/package.json),
 falls back to per-file scanning when a directory times out, prints a summary, and removes
 the temporary export on exit.
+
+Exits non-zero when any findings are reported unless --report-only is passed explicitly.
 EOF
 }
 
 per_dir_timeout=30
 out_json=""
 strict_timeouts=0
+report_only=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -38,6 +41,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --strict-timeouts)
       strict_timeouts=1
+      shift
+      ;;
+    --report-only)
+      report_only=1
       shift
       ;;
     *)
@@ -62,13 +69,14 @@ trap cleanup EXIT INT TERM
 
 git -C "$repo_root" archive HEAD | tar -x -C "$clean_dir"
 
-python3 - "$clean_dir" "$per_dir_timeout" "$out_json" "$strict_timeouts" <<'PY'
+python3 - "$clean_dir" "$per_dir_timeout" "$out_json" "$strict_timeouts" "$report_only" <<'PY'
 import json, pathlib, shutil, subprocess, sys, tempfile, time
 
 clean = pathlib.Path(sys.argv[1])
 timeout_sec = str(sys.argv[2])
 out_json = sys.argv[3]
 strict_timeouts = sys.argv[4] == "1"
+report_only = sys.argv[5] == "1"
 
 targets = []
 for p in sorted(clean.iterdir()):
@@ -191,6 +199,13 @@ for s in summary:
     print(f"{s['target']:18s} rc={s['rc']} files={str(s['scanned_files']):>4s} findings={s['findings']:>3d} {s['status']}{extra}")
 print(f"TOTAL_FINDINGS={len(all_findings)}")
 print(f"TIMED_OUT_TARGETS={len(timed_out_targets)}")
+failed = False
+if all_findings and not report_only:
+    print(f"ERROR: SAST reported {len(all_findings)} finding(s); refusing to exit 0 (pass --report-only to inspect without gating).", file=sys.stderr)
+    failed = True
 if strict_timeouts and timed_out_targets:
+    print(f"ERROR: SAST had {len(timed_out_targets)} timed-out/errored target(s) under --strict-timeouts.", file=sys.stderr)
+    failed = True
+if failed:
     sys.exit(1)
 PY
