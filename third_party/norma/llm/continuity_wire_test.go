@@ -2,23 +2,21 @@ package llm
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"testing"
 )
 
 func TestContinuityPublicSendPaths(t *testing.T) {
 	requests := make(chan []oaMessage, 2)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := wireServer(t, "/chat/completions", func(r *http.Request) wireReply {
 		var body struct {
 			Stream   bool                         `json:"stream"`
 			Messages []map[string]json.RawMessage `json:"messages"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
-			return
+			return wireReply{http.StatusBadRequest, "text/plain", "invalid request"}
 		}
 		var msgs []oaMessage
 		for _, m := range body.Messages {
@@ -34,14 +32,10 @@ func TestContinuityPublicSendPaths(t *testing.T) {
 		}
 		requests <- msgs
 		if body.Stream {
-			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-		} else {
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			return wireSSE("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		}
-	}))
-	defer srv.Close()
+		return wireJSON(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	})
 	p, err := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "fixture", Model: "fixture", HTTPClient: srv.Client(), MaxRetries: -1})
 	if err != nil {
 		t.Fatal(err)

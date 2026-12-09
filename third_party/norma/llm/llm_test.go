@@ -2,11 +2,6 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -44,15 +39,6 @@ func TestAccumulator(t *testing.T) {
 	}
 }
 
-func sse(lines ...string) string {
-	var b strings.Builder
-	for _, l := range lines {
-		b.WriteString(l)
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
 func TestAnthropicAdapter(t *testing.T) {
 	body := sse(
 		`event: content_block_start`,
@@ -69,13 +55,7 @@ func TestAnthropicAdapter(t *testing.T) {
 		`data: {"type":"message_stop"}`,
 		``,
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/messages" {
-			t.Errorf("path=%s", r.URL.Path)
-		}
-		w.Write([]byte(body))
-	}))
-	defer srv.Close()
+	srv := fixedWireServer(t, "/v1/messages", wireSSE(body))
 	p, _ := NewProvider(Config{Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "m"})
 	msg := collect(t, p, CompletionRequest{Messages: []Message{UserText("go")}})
 	if msg.Text() != "Hi " {
@@ -90,23 +70,14 @@ func TestAnthropicAdapter(t *testing.T) {
 // body the provider sent, so we can assert request-shaping (thinking/effort).
 func captureBody(t *testing.T, cfg Config, stubSSE string) map[string]any {
 	t.Helper()
-	var raw []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ = io.ReadAll(r.Body)
-		w.Write([]byte(stubSSE))
-	}))
-	defer srv.Close()
+	srv, requests := captureWire(t, wirePath(t, cfg.Format), wireSSE(stubSSE))
 	cfg.BaseURL, cfg.APIKey, cfg.Model = srv.URL, "k", "m"
 	p, err := NewProvider(cfg)
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
 	collect(t, p, CompletionRequest{Messages: []Message{UserText("go")}})
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		t.Fatalf("unmarshal request body: %v\n%s", err, raw)
-	}
-	return m
+	return <-requests
 }
 
 func TestThinkingParamsAnthropic(t *testing.T) {
@@ -166,13 +137,7 @@ func TestOpenAIAdapter(t *testing.T) {
 		`data: [DONE]`,
 		``,
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			t.Errorf("path=%s", r.URL.Path)
-		}
-		w.Write([]byte(body))
-	}))
-	defer srv.Close()
+	srv := fixedWireServer(t, "/chat/completions", wireSSE(body))
 	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m"})
 	msg := collect(t, p, CompletionRequest{Messages: []Message{UserText("go")}})
 	if msg.Text() != "Hi " {

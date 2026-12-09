@@ -4,12 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -110,62 +106,31 @@ func TestEnableNoaPropagatesContextWindow(t *testing.T) {
 		)
 	}
 
-	optsSmall := agentcore.Options{
-		SystemPrompt: []string{"static"},
-		Compaction:   compactionConfig(32000),
-	}
-	enableNoa(&optsSmall, func() bool { return true }, t.TempDir(), "s-32k", 32000, nil)
-	if optsSmall.Compaction != nil {
-		t.Fatal("optsSmall.Compaction must be cleared when noa is enabled")
-	}
-	cSmall, ok := optsSmall.Compactor.(*noaadapter.Compactor)
-	if !ok || cSmall == nil {
-		t.Fatalf("optsSmall.Compactor = %T, want *noaadapter.Compactor", optsSmall.Compactor)
-	}
-	if optsSmall.DynamicBoundary != 2 {
-		t.Fatalf("DynamicBoundary = %d, want 2", optsSmall.DynamicBoundary)
-	}
-	if viewSmall := cSmall.View(context.Background(), msgs); len(viewSmall) <= len(msgs) {
-		t.Fatalf("32k window should trigger noa nudge: len(view)=%d, len(msgs)=%d", len(viewSmall), len(msgs))
-	}
-
-	optsLarge := agentcore.Options{
-		SystemPrompt: []string{"static"},
-		Compaction:   compactionConfig(200000),
-	}
-	enableNoa(&optsLarge, func() bool { return true }, t.TempDir(), "s-200k", 200000, nil)
-	cLarge := optsLarge.Compactor.(*noaadapter.Compactor)
-	if viewLarge := cLarge.View(context.Background(), msgs); len(viewLarge) != len(msgs) {
-		t.Fatalf("200k window should not trigger noa nudge: len(view)=%d, want %d", len(viewLarge), len(msgs))
+	// ablation-staged: opt-in NOA nudges depend on context-window utilization.
+	for _, tc := range []struct {
+		name   string
+		window int
+		nudge  bool
+	}{
+		{"small", 32000, true}, {"large", 200000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := agentcore.Options{SystemPrompt: []string{"static"}, Compaction: compactionConfig(tc.window)}
+			enableNoa(&opts, func() bool { return true }, t.TempDir(), tc.name, tc.window, nil)
+			c, ok := opts.Compactor.(*noaadapter.Compactor)
+			if opts.Compaction != nil || !ok || c == nil || opts.DynamicBoundary != 2 {
+				t.Fatalf("compaction=%v compactor=%T boundary=%d", opts.Compaction, opts.Compactor, opts.DynamicBoundary)
+			}
+			got := len(c.View(context.Background(), msgs))
+			if got < len(msgs) || (got > len(msgs)) != tc.nudge {
+				t.Fatalf("window=%d messages=%d view=%d want nudge=%v", tc.window, len(msgs), got, tc.nudge)
+			}
+		})
 	}
 }
 
 func TestWorkerSessionWithNoaPreservesAnthropicCacheBoundary(t *testing.T) {
-	var (
-		mu     sync.Mutex
-		bodies []map[string]any
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		var m map[string]any
-		_ = json.Unmarshal(raw, &m)
-		mu.Lock()
-		bodies = append(bodies, m)
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`))
-	}))
-	defer srv.Close()
-
-	prov, err := llm.NewProvider(llm.Config{
-		Format:  llm.FormatAnthropic,
-		BaseURL: srv.URL,
-		APIKey:  "test-key",
-		Model:   "claude-sonnet-4-5",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	prov, firstRequest := newAnthropicCapture(t)
 
 	workDir := t.TempDir()
 	runDir := filepath.Join(workDir, "tasks", "7", "i42")
@@ -196,14 +161,10 @@ func TestWorkerSessionWithNoaPreservesAnthropicCacheBoundary(t *testing.T) {
 		t.Fatalf("captureRunSession failed: %v", err)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(bodies) == 0 {
-		t.Fatal("expected at least 1 Anthropic API request")
-	}
-	sysBlocks, ok := bodies[0]["system"].([]any)
+	systemField := firstRequest()["system"]
+	sysBlocks, ok := systemField.([]any)
 	if !ok || len(sysBlocks) != 2 {
-		t.Fatalf("expected 2 system blocks (cached prefix + dynamic suffix), got %#v", bodies[0]["system"])
+		t.Fatalf("expected 2 system blocks (cached prefix + dynamic suffix), got %#v", systemField)
 	}
 	b0, _ := sysBlocks[0].(map[string]any)
 	b1, _ := sysBlocks[1].(map[string]any)

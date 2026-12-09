@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,9 +28,6 @@ func TestRecordFactInputRejectsBeforeStore(t *testing.T) {
 
 func factToolFixture(t *testing.T) (*db.DB, *db.ExplorationStore, *ToolSet, int64) {
 	t.Helper()
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
-	}
 	d := testDB(t)
 	t.Cleanup(func() { d.Close() })
 	task, err := d.CreateTask("fact tool input fixture", "local", nil, 0, 0)

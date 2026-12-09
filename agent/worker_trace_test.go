@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"database/sql/driver"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -61,7 +62,7 @@ func TestWorkerTracePreservesPromptToolSurface(t *testing.T) {
 	if got := truncOutput(strings.Repeat("x", 40), 10); strings.Contains(got, "worker_trace") || !strings.Contains(got, "get_worker_output") {
 		t.Errorf("truncOutput referenced wrong trace tool: %q", got)
 	}
-	if got := renderTriggers((&w3MockDB{}).open(t).Exploration(9), []TriggerEvent{{Kind: "finding", IntentID: 1, Detail: "demo"}}); strings.Contains(got, "worker_trace") || !strings.Contains(got, "get_worker_output") {
+	if got := renderTriggers(strictDB(t, sqlStep{query: nodeQuery, args: []driver.Value{int64(1), int64(9)}}).Exploration(9), []TriggerEvent{{Kind: "finding", IntentID: 1, Detail: "demo"}}); strings.Contains(got, "worker_trace") || !strings.Contains(got, "get_worker_output") {
 		t.Errorf("renderTriggers referenced wrong trace tool: %q", got)
 	}
 	if got := reasonHint[harness.ReasonModelError]; strings.Contains(strings.ReplaceAll(got, "get_worker_trace", ""), "worker_trace") || !strings.Contains(got, "get_worker_trace") {
