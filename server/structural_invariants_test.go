@@ -1138,9 +1138,9 @@ func walkProdGoFiles(t *testing.T, dirs []string, fn func(fset *token.FileSet, p
 
 // TestNoRawSQLOutsideStorage is a Level-2 package-wide AST guard forbidding raw
 // database/sql handle calls (.Query/.QueryRow/.Exec/.Begin/.Prepare and *Context
-// variants) and pg_advisory_* literals inside server/ production files. All SQL
-// and advisory locks must live inside db/ behind typed store methods and
-// db/locks.go.
+// variants) and pg_advisory_* literals inside server/ and agent/ production
+// files. All SQL and advisory locks must live inside db/ behind typed store
+// methods and db/locks.go.
 func TestNoRawSQLOutsideStorage(t *testing.T) {
 	t.Parallel()
 	sqlMethods := map[string]bool{
@@ -1155,7 +1155,7 @@ func TestNoRawSQLOutsideStorage(t *testing.T) {
 		"Prepare":         true,
 		"PrepareContext":  true,
 	}
-	files := walkProdGoFiles(t, []string{"."}, func(fset *token.FileSet, path string, file *ast.File) {
+	files := walkProdGoFiles(t, []string{".", filepath.Join("..", "agent")}, func(fset *token.FileSet, path string, file *ast.File) {
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.CallExpr:
@@ -1170,18 +1170,18 @@ func TestNoRawSQLOutsideStorage(t *testing.T) {
 					}
 				}
 				pos := fset.Position(node.Pos())
-				t.Errorf("%s:%d calls raw SQL method .%s() in server/; move query into db/", path, pos.Line, sel.Sel.Name)
+				t.Errorf("%s:%d calls raw SQL method .%s() outside db/; move query into db/", path, pos.Line, sel.Sel.Name)
 			case *ast.BasicLit:
 				if node.Kind == token.STRING && strings.Contains(node.Value, "pg_advisory_") {
 					pos := fset.Position(node.Pos())
-					t.Errorf("%s:%d embeds pg_advisory_ literal in server/; register advisory locks in db/locks.go", path, pos.Line)
+					t.Errorf("%s:%d embeds pg_advisory_ literal outside db/; register advisory locks in db/locks.go", path, pos.Line)
 				}
 			}
 			return true
 		})
 	})
-	if files < 10 {
-		t.Fatalf("expected to inspect >=10 production files in server/, got %d", files)
+	if files < 25 {
+		t.Fatalf("expected to inspect >=25 production files across server/ and agent/, got %d", files)
 	}
 }
 

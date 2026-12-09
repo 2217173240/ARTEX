@@ -88,6 +88,7 @@ var relCache = &releaseCache{}
 //
 // 使用单飞（singleflight）去重而不是持锁做网络 I/O：并发请求共享同一次 GitHub
 // 查询，而 c.mu 在 20 秒网络等待期间保持释放，避免阻塞缓存读取或已取消的调用方。
+// 共享查询在独立超时上下文上执行，首个请求断开不会连累仍在等待的并发调用方。
 func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool) (*selfupdate.Release, error) {
 	c.mu.Lock()
 	if !force {
@@ -101,8 +102,8 @@ func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool)
 			return rel, err
 		}
 	}
+	cachedRel := c.rel
 	if fl := c.inFlight; fl != nil {
-		cachedRel := c.rel
 		c.mu.Unlock()
 		select {
 		case <-fl.done:
@@ -111,42 +112,44 @@ func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool)
 			return cachedRel, ctx.Err()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return cachedRel, err
+	}
 	fl := &releaseFlight{done: make(chan struct{})}
 	c.inFlight = fl
 	fetch := c.fetch
-	cachedRel := c.rel
 	c.mu.Unlock()
 
 	if fetch == nil {
 		fetch = selfupdate.FetchLatest
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, releaseTimeout)
-	defer cancel()
 
-	var rel *selfupdate.Release
-	var err error
-	func() {
-		defer func() {
-			c.mu.Lock()
-			if c.inFlight == fl {
-				c.inFlight = nil
-			}
-			fl.rel, fl.err = rel, err
-			close(fl.done)
-			c.mu.Unlock()
-		}()
-		rel, err = fetch(fetchCtx, client)
-		// 请求被取消（用户关了标签页）不代表 GitHub 有问题，别把它写进缓存，
-		// 否则下一个访客会拿到一条莫名其妙的"已取消"错误。
-		if err != nil && fetchCtx.Err() != nil && errors.Is(fetchCtx.Err(), context.Canceled) {
-			rel = cachedRel
-			return
-		}
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+		defer cancel()
+		rel, err := fetch(fetchCtx, client)
+
 		c.mu.Lock()
-		c.rel, c.err, c.at = rel, err, time.Now()
+		if c.inFlight == fl {
+			c.inFlight = nil
+		}
+		if err != nil && errors.Is(err, context.Canceled) {
+			fl.rel, fl.err = cachedRel, err
+		} else {
+			c.rel, c.err, c.at = rel, err, time.Now()
+			fl.rel, fl.err = rel, err
+		}
+		close(fl.done)
 		c.mu.Unlock()
 	}()
-	return rel, err
+
+	select {
+	case <-fl.done:
+		return fl.rel, fl.err
+	case <-ctx.Done():
+		return cachedRel, ctx.Err()
+	}
 }
 
 // updateProgress 是推给前端的一条进度。

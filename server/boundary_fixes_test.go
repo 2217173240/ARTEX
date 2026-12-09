@@ -75,6 +75,64 @@ func TestReleaseCacheUnlocksMutexDuringFetchAndDeduplicates(t *testing.T) {
 	}
 }
 
+func TestReleaseCacheLeaderCancelDoesNotFailWaiter(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	cache := &releaseCache{
+		fetch: func(ctx context.Context, _ *http.Client) (*selfupdate.Release, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-release:
+				return &selfupdate.Release{TagName: "v2.0.0"}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := cache.get(leaderCtx, nil, true)
+		leaderDone <- err
+	}()
+
+	<-started
+
+	waiterRes := make(chan struct {
+		rel *selfupdate.Release
+		err error
+	}, 1)
+	go func() {
+		rel, err := cache.get(context.Background(), nil, false)
+		waiterRes <- struct {
+			rel *selfupdate.Release
+			err error
+		}{rel, err}
+	}()
+
+	// Give the follower a moment to join inFlight, then cancel the leader's ctx.
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+
+	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader err = %v, want context.Canceled", err)
+	}
+
+	close(release)
+	got := <-waiterRes
+	if got.err != nil || got.rel == nil || got.rel.TagName != "v2.0.0" {
+		t.Fatalf("follower failed after leader canceled: rel=%v err=%v", got.rel, got.err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("fetch called %d times, want 1", calls.Load())
+	}
+}
+
 func TestDecodeJSONWithLimitReturns413OnOversizedBody(t *testing.T) {
 	t.Parallel()
 	const limit = 64
