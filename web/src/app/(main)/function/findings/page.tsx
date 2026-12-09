@@ -1583,10 +1583,10 @@ export default function FindingsPage() {
                           <span className="text-muted-foreground text-xs tabular-nums">
                             {fmtTime(group.last_found_at)}
                           </span>
-                          {group.task_id !== null && (
+                          {group.task_id !== null && Number.isFinite(Number(group.task_id)) && (
                             <Button size="icon-sm" variant="ghost" asChild>
                               <Link
-                                href={`/function/tasks/detail?id=${group.task_id}`}
+                                href={`/function/tasks/detail?id=${Math.trunc(Number(group.task_id))}`}
                                 aria-label={uiText("查看任务 #{v0}", { v0: group.task_id })}
                               >
                                 <ArrowUpRightIcon />

@@ -12,7 +12,7 @@
 // Zero fake-green policy: exits non-zero whenever Playwright cannot launch or any
 // invariant fails. Pass `--url=http://127.0.0.1:8787` to audit a live server, or
 // omit `--url` to serve `web/out` on an ephemeral localhost port automatically.
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readdirSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,22 +56,49 @@ async function loadPlaywright() {
   );
 }
 
+function indexStaticFiles(rootDir) {
+  const files = new Map();
+  const walk = (dir, relPrefix) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, entry.name);
+      const urlPath = `${relPrefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(fullPath, urlPath);
+      } else if (entry.isFile()) {
+        files.set(urlPath, fullPath);
+        if (entry.name === "index.html") {
+          files.set(relPrefix || "/", fullPath);
+          files.set(`${relPrefix}/`, fullPath);
+        } else if (entry.name.endsWith(".html")) {
+          files.set(urlPath.slice(0, -".html".length), fullPath);
+        }
+      }
+    }
+  };
+  walk(rootDir, "");
+  return files;
+}
+
 function startStaticServer(rootDir) {
   const resolvedRoot = path.resolve(rootDir);
   if (!existsSync(path.join(resolvedRoot, "index.html"))) {
     throw new Error(`Static export not found at ${resolvedRoot}. Run 'npm run build:static' first or pass --url=...`);
   }
+  const staticFiles = indexStaticFiles(resolvedRoot);
+  const fallbackIndex = staticFiles.get("/index.html");
   const server = http.createServer((req, res) => {
-    const reqPath = decodeURIComponent((req.url ?? "/").split("?")[0]);
-    const candidates = [
-      path.resolve(resolvedRoot, `.${reqPath}`),
-      path.resolve(resolvedRoot, `.${reqPath}`, "index.html"),
-      path.resolve(resolvedRoot, `.${reqPath}.html`),
-      path.resolve(resolvedRoot, "index.html"),
-    ];
-    const target = candidates.find(
-      (p) => p.startsWith(resolvedRoot + path.sep) && existsSync(p) && statSync(p).isFile(),
-    );
+    let reqPath = "/";
+    try {
+      reqPath = decodeURIComponent((req.url ?? "/").split("?")[0]);
+    } catch {
+      res.writeHead(400);
+      res.end("Bad request");
+      return;
+    }
+    const normalized = path.posix.normalize(reqPath.startsWith("/") ? reqPath : `/${reqPath}`);
+    const trimmed = normalized.length > 1 && normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
+    const target = staticFiles.get(normalized) ?? staticFiles.get(trimmed) ?? fallbackIndex;
     if (!target) {
       res.writeHead(404);
       res.end("Not found");
