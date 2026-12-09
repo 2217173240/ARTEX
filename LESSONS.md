@@ -27,11 +27,11 @@ Run `make nocturnal-review` (`python3 scripts/nocturnal_review.py --since-commit
 - **Ablation Trigger**: Remove hand-written MCP transport/lifecycle caveats from contracts once CI `-race -count=3` soak and protocol state-machine tests cover all transport modes.
 
 ### [L-003] LLM Failover, Quota Classification & Thinking Budget Regressions
-- **Status**: `PROSE -> Target L1/L2: typed *llm.APIError + agent/harness_ablation_eval_test.go`
+- **Status**: `PROMOTED -> L1/L2:third_party/norma/llm/errors.go (*llm.APIError) + llmpool/typed_error_test.go + agent/harness_ablation_eval_test.go`
 - **Seen**: 11× (2026-10-16, 2026-11-03, 2026-11-10, 2026-11-18, 2026-11-27, 2026-12-04, 2026-12-05, 2026-12-09)
 - **Incidents**: `fe1a38c9`, `f9b38938`, `8bb73ddb`, `fad1557e`, `689c4f5e`, `86d25b35`, `4a37835e`, `f2ecb28d`, `127d2e7c`
-- **Paired Eval / Fixture**: `agent/provider_quota_test.go`, `agent/compaction_thinking_test.go` (target paired eval: `agent/harness_ablation_eval_test.go`)
-- **Ablation Trigger**: Ablate string-matching quota/overflow fallback prose once `third_party/norma/llm` emits typed `*llm.APIError` across all provider paths and `errors.As` classification passes paired evals.
+- **Paired Eval / Fixture**: `third_party/norma/llm/errors_test.go`, `llmpool/typed_error_test.go`, `agent/harness_ablation_eval_test.go` (`TestAblationTypedErrorClassification`)
+- **Ablation Trigger**: Ablate remaining legacy error-text fallback helpers once all third-party provider adapters emit structured `*llm.APIError` exclusively.
 
 ### [L-004] Archive, Path Traversal, Symlink & Rooted FS Escapes
 - **Status**: `PROMOTED -> L1/L2:os.OpenRoot + server/structural_invariants_test.go`
@@ -48,11 +48,11 @@ Run `make nocturnal-review` (`python3 scripts/nocturnal_review.py --since-commit
 - **Ablation Trigger**: Remove ad-hoc cancel/EOF and lock-ordering prose once CI `-race -count=3` soak, nil-safe `lifecycleCtx()` AST guard, and no-I/O-under-lock invariants are green across all backend packages.
 
 ### [L-006] Point-Patch AST Guards Missing Sibling Entrypoints
-- **Status**: `PROSE -> Target L2: package-wide AST invariants in server/structural_invariants_test.go`
+- **Status**: `PROMOTED -> L2:server/structural_invariants_test.go (6 package-wide AST guards) + db/locks_test.go (TestAllAdvisoryLocksUseRegistry)`
 - **Seen**: 8× (2026-11-30, 2026-12-01, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07, 2026-12-09)
 - **Incidents**: `a1d1f891`, `ffcaa15b`, `89e8b699`, `1c84e646`, `4a37835e`, `f2ecb28d`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `server/structural_invariants_test.go` (generalized package-wide checks for raw SQL, outbound `http.Client`/`http.Transport`, bounded HTTP body reads, `regexp.MustCompile`, bare `s.ctx`, `ResolveTask` canonical IDs)
-- **Ablation Trigger**: Mark `ABLATED` once single-function point-patch guards are generalized into package-wide architectural AST invariants covering all sibling entrypoints.
+- **Paired Eval / Fixture**: `server/structural_invariants_test.go` (`TestNoRawSQLOutsideStorage`, `TestAllOutboundHTTPUsesSafeTransport`, `TestAllHTTPBodyReadsBounded`, `TestNoInFunctionRegexpMustCompile`, `TestNoBareServerCtxReads`, `TestAllResolveTaskCallersUseCanonicalID`) + `db/locks_test.go` (`TestAllAdvisoryLocksUseRegistry`)
+- **Ablation Trigger**: Retire superseded single-function point-patch AST tests once package-wide architectural AST invariants prove 100% coverage of those defect classes.
 
 ### [L-007] Outbound HTTP SSRF, Cloud Metadata & Proxy Guard Bypasses
 - **Status**: `PROMOTED -> L1/L2:internal/httpsecurity.NewSafeTransport + internal/httpsecurity/ssrf_eval_test.go`

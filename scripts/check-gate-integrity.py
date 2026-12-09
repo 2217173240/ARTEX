@@ -3,7 +3,7 @@
 
 Checks:
   1. Repo-wide suppression ceiling budgets (ratchet-only: //nolint, biome-ignore, t.Skip, skipTest).
-  2. Presence and invariants of meta-gate files (CODEOWNERS, AGENTS.md router <100 lines,
+  2. Presence and invariants of meta-gate files (CODEOWNERS, AGENTS.md router <80 lines,
      anti-fake-green exit codes in audit-bugx-sast.sh / audit-ui-browser.sh / Makefile,
      and AGENTS.md excluded from docs-only CI/CodeQL bypasses).
   3. Optional --diff-base <sha> tamper check blocking threshold relaxation, assertion deletion,
@@ -21,9 +21,9 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Tuple
 
-# Ratchet-only ceiling baselines measured at ARTEX @ 127d2e7c (with scripts/test_ci_helpers.py skip fixed to 0).
-MAX_NOLINT = 40
-MAX_BIOME_IGNORE = 42
+# Ratchet-only ceiling baselines locked after Magpie convergence refactor (only allowed to decrease).
+MAX_NOLINT = 38
+MAX_BIOME_IGNORE = 40
 MAX_TS_SUPPRESS = 0
 MAX_GO_TSKIP = 256
 MAX_PY_SKIP = 0
@@ -49,6 +49,8 @@ REQUIRED_META_FILES = (
     "web/biome.json",
     "web/scripts/audit-static-export.mjs",
     "web/scripts/i18n-audit.mjs",
+    "web/scripts/check-dto-contract.mjs",
+    "web/scripts/static-budget.json",
 )
 
 REQUIRED_CODEOWNERS_PATTERNS = (
