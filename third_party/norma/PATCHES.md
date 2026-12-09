@@ -338,9 +338,9 @@ preserving the `PATCH-LICENSE` Apache-2.0 / MIT boundary.
 
 ## Typed provider errors, fail-closed tools, opt-in nudges, tool-aware noa prompt (2026-12-09)
 
-Local ARTEX work (no external source). Upstream bytes of every touched retained
-file remain recorded in `UPSTREAM-SHA256.json`, which this change does not edit
-(no repository check reads it).
+Local ARTEX work (no external source). `UPSTREAM-SHA256.json` is updated in
+lockstep to record the restored upstream test files, new local files, and
+changed production paths.
 
 - Typed LLM error boundary. New `llm/errors.go`: `ErrorKind`, `APIError`
   (`Provider`, `StatusCode`, `Code`, `Type`, `Message`, `Body`, `Kind`, `Err`),
@@ -398,9 +398,10 @@ Upstream tests restored byte-identical from the Go module proxy
   including `TestDoStreamHonorsConfiguredRetries`.
 - `llm/openai_empty_retry_test.go` (sha256 `d439376048da4d44116fbffa3b5f927fd156eb4262fd73794cdd5df6a631244c`),
   which defines `emptyStop` used by `retry_config_test.go`.
-- `noaadapter/overflow_test.go` (sha256 `655ad57592f946536868c08489fc56346faf3f3f13af23873573789aee156696`),
-  including `TestOverflowLearningIsWiredIn` (passes; its upstream `t.Skip`
-  branch is not taken).
+- `noaadapter/overflow_test.go` (upstream sha256 `655ad57592f946536868c08489fc56346faf3f3f13af23873573789aee156696`,
+  with a 1-line local hardening replacing upstream `t.Skip` on `floor == 0`
+  with `t.Fatal` so reactive-disarm regressions cannot pass silently),
+  including `TestOverflowLearningIsWiredIn`.
 
 The manifest lists these three under `restored_upstream_tests` (removed from
 `omitted_upstream_tests`) and records the new local files and changed

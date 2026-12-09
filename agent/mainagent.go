@@ -79,6 +79,7 @@ func mainAgentSystem(goal, dataDir, workDir string) string {
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
 	tsx := NewToolSet(ts, "human")
 	tsx.SetFindingRecorder(m.findingRecorder)
+	tsx.SetEvaluatorGate(m.evaluator)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -129,20 +130,21 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Settlement: wrapupSettlement("mainagent", nil),
 	}
 	m.applyRuntime(&opts, m.webSearch) // 代理/CA、web_search、Bash 环境、流式、输出上限、guard
-	if m.tx != nil {                   // persist raw human↔AI conversation; one accumulating file per segment
+	expID := explorationID(ts)
+	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
 		opts.Transcript = m.tx
 		// Segment 0 keeps the legacy "exp%d-main" name so existing transcripts still
 		// load; each new session (seg>=1) gets its own file for a clean context.
-		opts.SessionID = fmt.Sprintf("exp%d-main", ts.ID())
+		opts.SessionID = fmt.Sprintf("exp%d-main", expID)
 		if mainSeg > 0 {
-			opts.SessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
+			opts.SessionID = fmt.Sprintf("exp%d-main-s%d", expID, mainSeg)
 		}
 	}
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	// session id 与 transcript 同规则(分段感知),使归档与恢复对齐。
-	noaSession := fmt.Sprintf("exp%d-main", ts.ID())
+	noaSession := fmt.Sprintf("exp%d-main", expID)
 	if mainSeg > 0 {
-		noaSession = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
+		noaSession = fmt.Sprintf("exp%d-main-s%d", expID, mainSeg)
 	}
 	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, m.compactionWindow(), noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)

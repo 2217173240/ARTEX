@@ -111,7 +111,7 @@ func TestOverflowLearningIsWiredIn(t *testing.T) {
 
 	floor := c.overflow.armedFloor()
 	if floor == 0 {
-		t.Skip("Reactive disarmed because it could not shrink an empty view")
+		t.Fatal("Reactive disarmed because it could not shrink an empty view")
 	}
 	want := int(float64(128000) * 0.95)
 	if floor != want {

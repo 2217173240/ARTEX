@@ -418,6 +418,103 @@ func TestAblationColdGraphToggle(t *testing.T) {
 	enabled.OnPlannerRound(context.Background(), nil)
 }
 
+func TestAblationMainAgentEvaluatorPropagation(t *testing.T) {
+	evalProv := &verdictProvider{reply: `{"verdict":"reject","reason":"lack of reproduction evidence"}`}
+	ev := &IsolatedEvaluator{Provider: evalProv}
+
+	// Drive MainAgent.Chat with a provider that issues one report_finding tool call
+	// and then ends the turn; verify the FindingEvaluator configured on MainAgent
+	// actually runs and blocks the finding inside MainAgent.Chat.
+	turn := 0
+	var toolResultText string
+	chatProv := &scriptedToolProvider{
+		onTurn: func(req llm.CompletionRequest) (llm.Message, string) {
+			turn++
+			if turn == 1 {
+				return llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{{
+						Type:  llm.BlockToolUse,
+						ID:    "tu_main_eval_1",
+						Name:  "report_finding",
+						Input: json.RawMessage(`{"name":"SQLi","vulnclass":"sqli","severity":"high","summary":"claim","evidence":"version banner only"}`),
+					}},
+				}, "tool_use"
+			}
+			for _, m := range req.Messages {
+				for _, b := range m.Content {
+					if b.Type == llm.BlockToolResult && b.ToolUseID == "tu_main_eval_1" {
+						toolResultText += b.Text
+						for _, inner := range b.Content {
+							toolResultText += inner.Text
+						}
+					}
+				}
+			}
+			return llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "done"}},
+			}, "end_turn"
+		},
+	}
+	m := NewMainAgent(chatProv, "m", t.TempDir(), nil, 100000, 3)
+	m.SetEvaluatorGate(EvaluatorGate{Finding: ev})
+	d := (&w3MockDB{}).open(t)
+	reply, err := m.Chat(context.Background(), 1, 0, nil, d.Exploration(9), "test goal", "record finding", nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("MainAgent.Chat failed: %v", err)
+	}
+	if reply != "done" {
+		t.Fatalf("unexpected reply %q", reply)
+	}
+	if len(evalProv.reqs) != 1 {
+		t.Fatalf("MainAgent.Chat did not propagate FindingEvaluator: eval calls=%d, want 1 (toolResult=%q)", len(evalProv.reqs), toolResultText)
+	}
+	if !strings.Contains(toolResultText, "lack of reproduction evidence") {
+		t.Fatalf("expected evaluator rejection in tool result, got %q", toolResultText)
+	}
+}
+
+type scriptedToolProvider struct {
+	onTurn func(llm.CompletionRequest) (llm.Message, string)
+}
+
+func (p *scriptedToolProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	msg, stop := p.onTurn(req)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		for _, b := range msg.Content {
+			switch b.Type {
+			case llm.BlockText:
+				if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: b.Text}, nil) {
+					return
+				}
+			case llm.BlockToolUse:
+				if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: b.ID, ToolName: b.Name}, nil) {
+					return
+				}
+				if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: string(b.Input)}, nil) {
+					return
+				}
+			}
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stop}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p *scriptedToolProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	acc := llm.NewAccumulator()
+	for ev, err := range p.Stream(ctx, req) {
+		if err != nil {
+			return llm.Message{}, "", llm.Usage{}, err
+		}
+		acc.Add(ev)
+	}
+	return acc.Message(), acc.StopReason, acc.Usage, nil
+}
+
 func findingInputForTest() db.RecordFindingInput {
 	return db.RecordFindingInput{TaskID: 1, IntentID: 2, VulnClass: "sqli", Name: "登录接口 SQL 注入", Severity: "high", Summary: "登录接口 SQL 注入", Evidence: "curl ... → 版本 5.7"}
 }
