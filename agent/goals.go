@@ -125,7 +125,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// each goal under the task root. Route the DB-seeded goals tools
 	// (set_goals, set_constraints) through ToolResolve("goals") so catalog
 	// overrides, bindings, and fail-closed catalog errors apply consistently.
-	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}
+	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals", operatorGoal: goalText, operatorDesc: desc}
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.

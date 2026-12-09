@@ -236,6 +236,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	cmd.Stdout = f
 	cmd.Stderr = f
 	setDetached(cmd)
+	cmd.Cancel = func() error { return cancelGroup(cmd) }
 
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()

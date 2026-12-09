@@ -304,6 +304,7 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	if e := withEnv(env); e != nil {
 		cmd.Env = e
 	}
+	cmd.Cancel = func() error { return cancelGroup(cmd) }
 	ptmx, err := startPTY(cmd, rows, cols)
 	if err != nil {
 		return nil, err

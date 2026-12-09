@@ -8,7 +8,7 @@ Inspect live ARTEX behavior before adapting any upstream/fork patch:
 
 - **`db.AssetStore.AddAutoScope`**: Intentionally accumulates newly discovered targets into the coverage denominator *after* `EvaluateAssetGate`. Gating it on `InScope` breaks auto-scope accumulation.
 - **`server/assembly.go` (`ToolResolve`)**: Intentionally **fails closed** on tool-catalog database errors rather than falling back to code defaults.
-- **Explicit loopback vs SSRF boundaries**: Remote MCP and LLM runtime SSRF guards (`internal/httpsecurity`, `mcphttp`, `server.guardModelConfig`) intentionally allow operator-configured explicit `localhost`/loopback servers where intended, while always blocking cloud metadata (`169.254.169.254`, `100.100.100.200`, `168.63.129.16`, `fd00:ec2::254`), link-local, multicast, NAT64 (`64:ff9b::/96`), and DNS-rebinding loopback addresses.
+- **Explicit loopback vs SSRF boundaries**: Remote MCP and LLM runtime SSRF guards (`internal/httpsecurity`, `mcphttp`, `server.guardModelConfig`) intentionally allow operator-configured explicit `localhost`/loopback servers where intended, while delegating reserved/metadata blocking to `internal/httpsecurity.NewSafeTransport` (enforced by `TestAllOutboundHTTPUsesSafeTransport`).
 - **Traffic proxy credential display**: `GET /api/traffic` strips proxy credentials via `proxyWithoutCredentials` rather than returning `__masked__`, while `GET /api/settings` retains direct editability.
 
 ## Architectural & Structural Invariants (Enforced by L1/L2/L3)

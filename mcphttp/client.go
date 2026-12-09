@@ -174,6 +174,24 @@ func applyHeaders(req *http.Request, headers map[string]string) {
 	}
 }
 
+// ParseMCPURL parses and validates a configured MCP endpoint URL without ever
+// echoing the raw value, which may hold a bare credential pasted by mistake.
+func ParseMCPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("mcp url is not a valid URL (%d characters)", len(raw))
+	}
+	switch {
+	case u.Scheme == "":
+		return nil, fmt.Errorf("mcp url is missing a scheme: it must start with http:// or https:// (%d characters given)", len(raw))
+	case u.Scheme != "http" && u.Scheme != "https":
+		return nil, fmt.Errorf("mcp url scheme %q is not http or https (%d characters given)", u.Scheme, len(raw))
+	case u.Host == "":
+		return nil, fmt.Errorf("mcp url has no host (%d characters given)", len(raw))
+	}
+	return u, nil
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
@@ -183,6 +201,9 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 }
 
 func NewWithOptions(ctx context.Context, server, url string, headers map[string]string, insecure bool, options Options) (*Client, error) {
+	if _, err := ParseMCPURL(url); err != nil {
+		return nil, err
+	}
 	options, err := options.defaults()
 	if err != nil {
 		return nil, err
@@ -219,6 +240,9 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 }
 
 func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool, options Options) (*Client, error) {
+	if _, err := ParseMCPURL(sseURL); err != nil {
+		return nil, err
+	}
 	options, err := options.defaults()
 	if err != nil {
 		return nil, err

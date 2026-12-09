@@ -1,4 +1,10 @@
 round	date	upstream_repo	upstream_ref	author	license	scope	boundary_note
+R67	2026-12-10	Autumn-27/Norma	PR#18	Autumn-27	Apache-2.0	third_party/norma/tool/bash.go;shell_session.go;task.go;task_unix.go;task_windows.go	Set detached process groups, cancelGroup, and WaitDelay=5s on sync Bash, PTY sessions, and task spawns.
+R67	2026-12-10	BaaRai/ARTEX	PR#1202	BaaRai	AGPL-3.0	server/server.go;web/src/app/(main)/function/tasks/detail/_tabs/sessions-tab.tsx	Flush SSE comment before streamActivity DB replay; keep sseLive tri-state (boolean | null) before first connect.
+R67	2026-12-10	BaaRai/ARTEX	PR#1204	BaaRai	AGPL-3.0	db/task_scope.go	Normalize /32 and /128 prefixes to canonical kind ip via hostPrefixKind to preserve uq_task_scope_v2 deduplication.
+R67	2026-12-10	fxinfo24/ARTEX	73058865	fxinfo24	AGPL-3.0	mcphttp/client.go;server/server_mgmt.go;platform_tools.go;sync_scopesentry.go	Validate HTTP/SSE MCP URLs via non-echoing ParseMCPURL and shared validateMCPConfig across all save entrypoints.
+R67	2026-12-10	RuoJi6/ARTEX	PR#249;PR#259	black-hak	AGPL-3.0	agent/tools.go;agent/goals.go	Deduplicate identical goal text and reject verbatim operator objective/description copies in addOneGoal; keep prompts untouched.
+R67	2026-12-10	RuoJi6/ARTEX	PR#265	black-hak	AGPL-3.0	db/commands.go;db/schema.sql	Pair tool_use with latest per-exploration tool_result via LATERAL + materialized page CTE and partial indexes; omit mutex-over-SQL cache.
 R66	2026-12-09	BaaRai/ARTEX	PR#1182	AdrianSantamariaR	AGPL-3.0	mcphttp/client.go	Bind legacyRoundTrip POST postCtx to streamCtx via AfterFunc and drain responseCh on close; preserve setupCtx handshake.
 R66	2026-12-09	davidcristianpetrea/Goliath	8a8b2e57	David Petrea	AGPL-3.0	agent/compaction.go	Raise compactionMaxTokens to 16384 with 1x doubled-budget retry (32768) on max_tokens/empty body.
 R66	2026-12-09	gabrielbaez/ARTEX	PR#6	gabrielbaez	AGPL-3.0	server/chatupload.go	Use canonical resolved.ID after ResolveTask for delete barrier, inflight tracking, and upload dir; omit non-existent PlanQuietMode.

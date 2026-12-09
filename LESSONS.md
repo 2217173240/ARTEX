@@ -21,9 +21,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-002] MCP Protocol, SSE Teardown, Approval & Pool Lifecycle
 - **Status**: `PROMOTED -> L3:make test-race-soak (./mcphttp) + mcphttp/client_sse_test.go + mcphttp/paging_test.go + mcphttp/result_test.go`
-- **Seen**: 13× (2026-10-15, 2026-11-10, 2026-11-16, 2026-11-27, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07, 2026-12-09)
+- **Seen**: 14× (2026-10-15, 2026-11-10, 2026-11-16, 2026-11-27, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07, 2026-12-09, 2026-12-10)
 - **Incidents**: `7705957e`, `263d9ff6`, `e8967a2e`, `dd380b4a`, `89e8b699`, `1c84e646`, `4a37835e`, `f2ecb28d`, `49287145`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `mcphttp/client_sse_test.go`, `mcphttp/paging_test.go`, `mcphttp/result_test.go` (unblocked close, bounded pagination, schema validation, approval version revocation)
+- **Paired Eval / Fixture**: `mcphttp/client_sse_test.go`, `mcphttp/paging_test.go`, `mcphttp/result_test.go`, `server/stream_activity_open_test.go`, `server/structural_invariants_test.go` (`TestStreamActivityFlushesBeforeDBReplay`)
 - **Ablation Trigger**: Remove hand-written MCP transport/lifecycle caveats from contracts once CI `-race -count=3` soak and protocol state-machine tests cover all transport modes.
 
 ### [L-003] LLM Failover, Quota Classification & Thinking Budget Regressions
@@ -41,10 +41,10 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 - **Ablation Trigger**: Remove manual path-anchoring reminders from backend docs once all workspace/archive/CA file opens compile through rooted `os.OpenRoot` wrappers enforced by package-wide AST guards.
 
 ### [L-005] Concurrency Races, Cancel-EOF & Shutdown Barriers
-- **Status**: `PROMOTED -> L3:make test-race-soak (./server ./mcphttp ./selfupdate) + selfupdate/stage_security_test.go`
-- **Seen**: 9× (2026-10-13, 2026-10-14, 2026-11-27, 2026-12-09)
+- **Status**: `PROMOTED -> L3:make test-race-soak (./server ./mcphttp ./selfupdate) + selfupdate/stage_security_test.go + third_party/norma/tool/bash_kill_test.go`
+- **Seen**: 10× (2026-10-13, 2026-10-14, 2026-11-27, 2026-12-09, 2026-12-10)
 - **Incidents**: `c968e64c`, `c35dbe90`, `dd380b4a`, `76cca04f`, `127d2e7c`
-- **Paired Eval / Fixture**: `selfupdate/stage_security_test.go` (`TestDownloadCanceledCleanEOFReturnsCanceled`), `server/task_delete_barrier_test.go`, `mcphttp/client_sse_test.go`
+- **Paired Eval / Fixture**: `selfupdate/stage_security_test.go` (`TestDownloadCanceledCleanEOFReturnsCanceled`), `server/task_delete_barrier_test.go`, `mcphttp/client_sse_test.go`, `third_party/norma/tool/bash_kill_test.go` (`TestBashSyncTimeoutKillsProcessGroup`, `TestBashSyncWaitDelayUnblocksPipe`)
 - **Ablation Trigger**: Remove ad-hoc cancel/EOF and lock-ordering prose once CI `-race -count=3` soak, nil-safe `lifecycleCtx()` AST guard, and no-I/O-under-lock invariants are green across all backend packages.
 
 ### [L-006] Point-Patch AST Guards Missing Sibling Entrypoints
@@ -55,17 +55,17 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 - **Ablation Trigger**: Retire superseded single-function point-patch AST tests once package-wide architectural AST invariants prove 100% coverage of those defect classes.
 
 ### [L-007] Outbound HTTP SSRF, Cloud Metadata & Proxy Guard Bypasses
-- **Status**: `PROMOTED -> L1/L2:internal/httpsecurity.NewSafeTransport + internal/httpsecurity/ssrf_eval_test.go`
+- **Status**: `ABLATED -> L1/L2:internal/httpsecurity.NewSafeTransport + server/structural_invariants_test.go::TestAllOutboundHTTPUsesSafeTransport`
 - **Seen**: 7× (2026-11-19, 2026-11-27, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07)
 - **Incidents**: `38b39a51`, `3548ccf4`, `89e8b699`, `1c84e646`, `4a37835e`, `f2ecb28d`, `49287145`
-- **Paired Eval / Fixture**: `internal/httpsecurity/ssrf_eval_test.go` (cloud metadata `169.254.169.254`/`100.100.100.200`/`168.63.129.16`/`fd00:ec2::254`, NAT64 `64:ff9b::/96`, DNS rebinding, explicit loopback policy)
-- **Ablation Trigger**: Remove manual SSRF transport checklists from prose once package-wide AST guard `TestAllOutboundHTTPUsesSafeTransport` forbids unwrapped `&http.Client{}` / `&http.Transport{}` outside the explicit allowlist.
+- **Paired Eval / Fixture**: `internal/httpsecurity/ssrf_eval_test.go` (cloud metadata `169.254.169.254`/`100.100.100.200`/`168.63.129.16`/`fd00:ec2::254`, NAT64 `64:ff9b::/96`, DNS rebinding, explicit loopback policy), `server/structural_invariants_test.go` (`TestAllOutboundHTTPUsesSafeTransport`)
+- **Ablation Trigger**: Completed 2026-12-10: duplicate SSRF IP/CIDR transport checklist removed from `docs/contracts/backend-boundaries.md` now that `TestAllOutboundHTTPUsesSafeTransport` and `internal/httpsecurity/ssrf_eval_test.go` enforce the boundary across all backend packages.
 
 ### [L-008] Proxy & DB Credential Leakage and Secret Binding
 - **Status**: `PROMOTED -> L2:server/structural_invariants_test.go + internal/httpsecurity`
-- **Seen**: 7× (2026-11-05, 2026-11-19, 2026-11-24, 2026-11-27, 2026-12-03, 2026-12-05, 2026-12-07)
+- **Seen**: 8× (2026-11-05, 2026-11-19, 2026-11-24, 2026-11-27, 2026-12-03, 2026-12-05, 2026-12-07, 2026-12-10)
 - **Incidents**: `8760e89b`, `38b39a51`, `88b588b8`, `3548ccf4`, `1c84e646`, `f2ecb28d`, `49287145`
-- **Paired Eval / Fixture**: `server/traffic_proxy_mask_test.go` (traffic response), `cmd/artex/doctor_test.go` (database diagnostics), `server/llm_key_endpoint_test.go` (stored key binding).
+- **Paired Eval / Fixture**: `server/traffic_proxy_mask_test.go` (traffic response), `cmd/artex/doctor_test.go` (database diagnostics), `server/llm_key_endpoint_test.go` (stored key binding), `mcphttp/client_url_test.go` (`TestParseMCPURLDoesNotEchoTheValue`), `server/structural_invariants_test.go` (`TestAllMCPSaveHandlersValidateHTTPURL`).
 - **Ablation Trigger**: Remove manual credential-scrubbing reminders once redacted URL/secret wrapper types prevent raw credential serialization at compile time.
 
 ### [L-009] UI Narrow-Viewport Overflow, A11y & i18n Leaks
@@ -76,8 +76,8 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 - **Ablation Trigger**: Ablate manual UI checklist prose in `docs/contracts/web-ui.md` once CI runs Biome 0-error, strict `i18n-audit.mjs`, and real rendered layout/IME/a11y assertions.
 
 ### [L-010] IPv6, Mapped IPv4, CIDR & Scope Normalization
-- **Status**: `PROMOTED -> L1/L2:db/asset_ip_canonical_test.go + db/task_scope_net_canonical_test.go`
-- **Seen**: 5× (2026-11-27, 2026-12-02, 2026-12-03, 2026-12-05, 2026-12-09)
+- **Status**: `PROMOTED -> L1/L2:db/asset_ip_canonical_test.go + db/task_scope_net_canonical_test.go + db/task_scope_hostprefix_test.go`
+- **Seen**: 6× (2026-11-27, 2026-12-02, 2026-12-03, 2026-12-05, 2026-12-09, 2026-12-10)
 - **Incidents**: `3548ccf4`, `89e8b699`, `1c84e646`, `f2ecb28d`, `127d2e7c`
-- **Paired Eval / Fixture**: `db/asset_ip_canonical_test.go`, `db/task_scope_net_canonical_test.go` (`::ffff:` mapped IPv4, host-bit CIDR normalization, lowercase compressed IPv6)
+- **Paired Eval / Fixture**: `db/asset_ip_canonical_test.go`, `db/task_scope_net_canonical_test.go`, `db/task_scope_hostprefix_test.go` (`::ffff:` mapped IPv4, host-bit CIDR normalization, `/32` & `/128` `kind=ip`, lowercase compressed IPv6)
 - **Ablation Trigger**: Remove ad-hoc IP/CIDR formatting prose once canonical target/CIDR value types enforce normalization at every DB and scope ingestion boundary.

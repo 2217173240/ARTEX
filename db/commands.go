@@ -58,7 +58,13 @@ func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
-LEFT JOIN activity r ON r.exploration_id = u.exploration_id AND r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+LEFT JOIN LATERAL (
+    SELECT result.is_error
+    FROM activity result
+    WHERE result.exploration_id = u.exploration_id AND result.tool_use_id = u.tool_use_id
+      AND result.kind = 'tool_result'
+    ORDER BY result.id DESC LIMIT 1
+) r ON true
 `+where+`
 GROUP BY 1
 ORDER BY total DESC, tool ASC`, args...)
@@ -99,15 +105,25 @@ func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandReco
 		return nil, 0, err
 	}
 
-	// data query: join tool_use with its tool_result
+	// Select narrow IDs before fetching full input/output bodies and pairing results.
 	dataQ := `
+WITH page AS MATERIALIZED (
+    SELECT u.id FROM activity u ` + where + `
+    ORDER BY u.id DESC
+    LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1) + `
+)
 SELECT u.id, u.exploration_id, COALESCE(u.worker,''), COALESCE(u.tool,''), COALESCE(u.detail,''),
        COALESCE(r.detail,''), COALESCE(r.is_error, false), u.created_at
-FROM activity u
-LEFT JOIN activity r ON r.exploration_id = u.exploration_id AND r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
-` + where + `
-ORDER BY u.id DESC
-LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
+FROM page
+JOIN activity u ON u.id=page.id
+LEFT JOIN LATERAL (
+    SELECT result.detail, result.is_error
+    FROM activity result
+    WHERE result.exploration_id = u.exploration_id AND result.tool_use_id = u.tool_use_id
+      AND result.kind = 'tool_result'
+    ORDER BY result.id DESC LIMIT 1
+) r ON true
+ORDER BY u.id DESC`
 
 	args = append(args, size, offset)
 	rows, err := d.Query(dataQ, args...)
