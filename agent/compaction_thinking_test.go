@@ -194,3 +194,14 @@ func TestCompactionRetryRaisesBudgetOnEmptyLengthBody(t *testing.T) {
 		t.Fatalf("retry must raise output budget on length truncation: first=%v second=%v", maxTokens[0], maxTokens[1])
 	}
 }
+
+func TestCompactorCompressRejectsTruncatedStopReason(t *testing.T) {
+	for _, stopReason := range []string{"max_tokens", "length"} {
+		t.Run(stopReason, func(t *testing.T) {
+			msg := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("partial digest")}}
+			if _, err := compressionResultBody(msg, stopReason); err == nil {
+				t.Fatalf("expected error for truncated stopReason %q", stopReason)
+			}
+		})
+	}
+}

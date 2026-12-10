@@ -14,10 +14,10 @@
 // Snip and Context-Collapse are intentionally absent: snip's removal decision can
 // only come from a model tool / user command (no automatic trigger), and
 // context-collapse is disabled by default in claude-code. Thresholds are derived
-// from the model's context window (minus a summary reservation and a buffer),
-// with a predictive pre-request check. Token counts prefer the previous model
-// response's input_tokens and otherwise fall back to a 4/3-scaled per-block
-// length estimate.
+// from the model's context window (minus a summary reservation and a buffer), or
+// taken from an absolute Config.Cap when one is set, with a predictive pre-request
+// check. Token counts prefer the previous model response's input_tokens and
+// otherwise fall back to a 4/3-scaled per-block length estimate.
 package compaction
 
 import (
@@ -49,6 +49,16 @@ type Config struct {
 	// CompactablePrefixes names tool-name prefixes (e.g. "mcp__") whose stale
 	// results MicroCompact may clear.
 	CompactablePrefixes []string
+	// Cap, when > 0, is an absolute token budget for the working context,
+	// replacing the window-derived thresholds. Counted tokens are the condensing
+	// request view: the previous response's reported size when available, else a
+	// per-block estimate (first turn, or after micro-eviction rewrites the view).
+	// The cap is soft: one turn can overshoot it, and Cap > ContextWindow relies
+	// on Reactive after a 413. Predictive auto-compaction fires once
+	// tok > Cap - maxTurnGrowth(); the explicit tok >= Cap gate only catches a
+	// single turn that jumps past the cap. A cap <= maxTurnGrowth() disables
+	// micro-eviction and predictive compaction: compact only at tok >= Cap.
+	Cap int
 }
 
 func (c *Config) defaults() {
@@ -116,13 +126,29 @@ func (c *Compactor) buffer() int {
 		return 13000
 	}
 }
-func (c *Compactor) autoThreshold() int  { return c.effectiveWindow() - c.buffer() }
-func (c *Compactor) microThreshold() int { return c.effectiveWindow() * 6 / 10 }
+func (c *Compactor) autoThreshold() int {
+	if c.cfg.Cap > 0 {
+		return c.cfg.Cap
+	}
+	return c.effectiveWindow() - c.buffer()
+}
+func (c *Compactor) microThreshold() int {
+	if c.cfg.Cap > 0 {
+		return max(c.cfg.Cap-c.maxTurnGrowth(), 0)
+	}
+	return c.effectiveWindow() * 6 / 10
+}
 
 // maxTurnGrowth == claude-code estimateMaxTurnGrowth: min(maxOutput,20000)+15000.
 func (c *Compactor) maxTurnGrowth() int { return c.reservedForSummary() + toolResultGrowthGuess }
 func (c *Compactor) predictiveOver(tok int) bool {
-	return tok+c.maxTurnGrowth() > c.effectiveWindow()
+	growth := c.maxTurnGrowth()
+	if c.cfg.Cap > 0 {
+		// A cap that cannot absorb one turn's growth has no predictive band;
+		// otherwise every request would summarize. tok >= Cap is then the only trigger.
+		return c.cfg.Cap > growth && tok+growth > c.cfg.Cap
+	}
+	return tok+growth > c.effectiveWindow()
 }
 
 // count returns the token count of the API view (post-boundary). When
@@ -151,15 +177,16 @@ func EstimateTokens(msgs []llm.Message) int {
 	return chars / 4
 }
 
-// blockChars is the per-block character footprint. A Norma ContentBlock has no
-// image/document type; if one is added, its fixed 2000-token cost (claude-code
-// IMAGE_MAX_TOKEN_SIZE) would be added here.
+// blockChars is the per-block character footprint. An image block uses a fixed
+// 2000-token cost (claude-code IMAGE_MAX_TOKEN_SIZE, 8000 chars at 4 chars/token).
 func blockChars(b llm.ContentBlock) int {
 	switch b.Type {
 	case llm.BlockText:
 		return len(b.Text)
 	case llm.BlockThinking:
 		return len(b.Thinking)
+	case llm.BlockImage:
+		return 2000 * 4
 	case llm.BlockToolUse:
 		return len(b.Name) + len(b.Input)
 	case llm.BlockToolResult:
@@ -182,15 +209,20 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 		return msgs
 	}
 	tok := c.count(msgs, lastInputTokens)
-	if tok <= c.microThreshold() {
-		return msgs
-	}
-	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
-	// re-estimate when it actually changed the array; otherwise the gate count
-	// (which prefers the accurate last-response size) still holds.
-	if out, changed := c.microCompact(msgs); changed {
-		msgs = out
-		tok = c.count(msgs, 0)
+	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). A Cap
+	// that leaves no room below it (microThreshold<=0) disables micro entirely,
+	// otherwise it would clear every old result on every turn; Cap==0 keeps the
+	// derived path byte-identical to before. Only re-estimate when it actually
+	// changed the array; otherwise the gate count (which prefers the accurate
+	// last-response size) still holds.
+	if mt := c.microThreshold(); mt > 0 || c.cfg.Cap == 0 {
+		if tok <= mt {
+			return msgs
+		}
+		if out, changed := c.microCompact(msgs); changed {
+			msgs = out
+			tok = c.count(msgs, 0)
+		}
 	}
 	// AutoCompact: at the threshold, or predictively if the next turn would overflow.
 	if tok >= c.autoThreshold() || c.predictiveOver(tok) {

@@ -86,6 +86,7 @@ func TestNoHardcodedDisabledThinkingInCompletions(t *testing.T) {
 	t.Parallel()
 	dirs := []string{
 		".",
+		filepath.Join("..", "agent"),
 		filepath.Join("..", "sidequestion"),
 		filepath.Join("..", "third_party", "norma", "compaction"),
 	}

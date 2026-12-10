@@ -52,6 +52,45 @@ type orInputItem struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	Output    string `json:"output,omitempty"`
+
+	// Parts carries multimodal content. When set, `content` is emitted as an
+	// array of input_text / input_image parts. See MarshalJSON.
+	Parts []orContentPart `json:"-"`
+}
+
+// orContentPart is one element of the Responses API content array.
+type orContentPart struct {
+	Type     string `json:"type"` // "input_text" | "input_image"
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+}
+
+// MarshalJSON keeps the plain-string content shape unless images are present.
+func (it orInputItem) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Type      string `json:"type,omitempty"`
+		Role      string `json:"role,omitempty"`
+		Content   any    `json:"content,omitempty"`
+		CallID    string `json:"call_id,omitempty"`
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+		Output    string `json:"output,omitempty"`
+	}
+	w := wire{
+		Type: it.Type, Role: it.Role, CallID: it.CallID,
+		Name: it.Name, Arguments: it.Arguments, Output: it.Output,
+	}
+	if len(it.Parts) > 0 {
+		parts := make([]orContentPart, 0, len(it.Parts)+1)
+		if it.Content != "" {
+			parts = append(parts, orContentPart{Type: "input_text", Text: it.Content})
+		}
+		parts = append(parts, it.Parts...)
+		w.Content = parts
+	} else if it.Content != "" {
+		w.Content = it.Content
+	}
+	return json.Marshal(w)
 }
 
 type orTool struct {
@@ -88,6 +127,25 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 // tool_result becomes a function_call_output. Thinking blocks are dropped on
 // replay (mirrors the Chat Completions adapter's default and avoids echoing
 // provider-specific reasoning state the Responses API manages itself).
+// orImagePart converts a neutral image block into a Responses API content part.
+func orImagePart(b ContentBlock) *orContentPart {
+	if b.Type != BlockImage || b.Source == nil {
+		return nil
+	}
+	u := b.Source.URL
+	if b.Source.Type != "url" && b.Source.Data != "" {
+		mediaType := b.Source.MediaType
+		if mediaType == "" {
+			mediaType = "image/png"
+		}
+		u = "data:" + mediaType + ";base64," + b.Source.Data
+	}
+	if u == "" {
+		return nil
+	}
+	return &orContentPart{Type: "input_image", ImageURL: u}
+}
+
 func toResponsesInput(msgs []Message) []orInputItem {
 	var out []orInputItem
 	for _, m := range msgs {
@@ -96,16 +154,24 @@ func toResponsesInput(msgs []Message) []orInputItem {
 		// flushText emits accumulated text as a role message, preserving block
 		// order: a text block that precedes a tool_use/tool_result must appear
 		// before that item in the input array, not after it.
+		var parts []orContentPart
 		flushText := func() {
-			if s := text.String(); s != "" {
-				out = append(out, orInputItem{Role: role, Content: s})
-				text.Reset()
+			s := text.String()
+			if s == "" && len(parts) == 0 {
+				return
 			}
+			out = append(out, orInputItem{Role: role, Content: s, Parts: parts})
+			text.Reset()
+			parts = nil
 		}
 		for _, b := range m.Content {
 			switch b.Type {
 			case BlockText:
 				text.WriteString(b.Text)
+			case BlockImage:
+				if p := orImagePart(b); p != nil {
+					parts = append(parts, *p)
+				}
 			case BlockToolUse:
 				flushText()
 				args := string(b.Input)

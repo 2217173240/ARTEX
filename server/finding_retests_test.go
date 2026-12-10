@@ -315,3 +315,46 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 	}
 	_, _ = s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "restore", "test")
 }
+
+func TestRetestRecordsEquivalentNegativeControl(t *testing.T) {
+	s, fid := newRetestServer(t)
+
+	// Simulate a pre-existing DB whose record_finding_retest_result schema lacked
+	// negative_control; seedFindingRetester must upgrade it idempotently.
+	if _, err := s.m.pg.Exec(`UPDATE tools SET schema = schema #- '{properties,negative_control}' WHERE key='record_finding_retest_result'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.seedFindingRetester(); err != nil {
+		t.Fatal(err)
+	}
+	var hasProp bool
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(schema->'properties','{}'::jsonb) ? 'negative_control' FROM tools WHERE key='record_finding_retest_result'`).Scan(&hasProp); err != nil || !hasProp {
+		t.Fatalf("expected negative_control schema property to be upgraded, hasProp=%v err=%v", hasProp, err)
+	}
+
+	var calls atomic.Int32
+	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if calls.Add(1) == 1 {
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+				Type:  llm.BlockToolUse,
+				ID:    "neg-ctrl",
+				Name:  "record_finding_retest_result",
+				Input: json.RawMessage(`{"verdict":"reproduced","summary":"still vulnerable","evidence":"GET /admin returned 200","negative_control":"GET /public returned 403"}`),
+			}}}, "tool_use", llm.Usage{}, nil
+		}
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("saved")}}, "end_turn", llm.Usage{}, nil
+	}})
+
+	w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	waitRetestIdle(t, s)
+	rows, err := s.m.pg.ListFindingRetests(fid)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("retests=%+v err=%v", rows, err)
+	}
+	if !strings.Contains(rows[0].Evidence, "### Equivalent negative control\nGET /public returned 403") {
+		t.Fatalf("negative_control not persisted in retest evidence: %q", rows[0].Evidence)
+	}
+}

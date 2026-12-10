@@ -28,9 +28,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-003] LLM Failover, Quota Classification & Thinking Budget Regressions
 - **Status**: `PROMOTED -> L1/L2:third_party/norma/llm/errors.go (*llm.APIError) + llmpool/typed_error_test.go + agent/harness_ablation_eval_test.go`
-- **Seen**: 11× (2026-10-16, 2026-11-03, 2026-11-10, 2026-11-18, 2026-11-27, 2026-12-04, 2026-12-05, 2026-12-09)
+- **Seen**: 12× (2026-10-16, 2026-11-03, 2026-11-10, 2026-11-18, 2026-11-27, 2026-12-04, 2026-12-05, 2026-12-09, 2026-12-11)
 - **Incidents**: `fe1a38c9`, `f9b38938`, `8bb73ddb`, `fad1557e`, `689c4f5e`, `86d25b35`, `4a37835e`, `f2ecb28d`, `127d2e7c`
-- **Paired Eval / Fixture**: `third_party/norma/llm/errors_test.go`, `llmpool/typed_error_test.go`, `agent/harness_ablation_eval_test.go` (`TestAblationTypedErrorClassification`)
+- **Paired Eval / Fixture**: `third_party/norma/llm/errors_test.go`, `llmpool/typed_error_test.go`, `agent/harness_ablation_eval_test.go` (`TestAblationTypedErrorClassification`), `sidequestion/context_test.go` (`TestSideSummaryRetriesBetweenTools`), `agent/compaction_thinking_test.go` (`TestCompactorCompressRejectsTruncatedStopReason`), `server/llm_test_fallback_test.go` (`TestLLMTestProfileIDBackfillsAllFields`), `server/structural_invariants_test.go` (`TestNoHardcodedDisabledThinkingInCompletions`)
 - **Ablation Trigger**: Ablate remaining legacy error-text fallback helpers once all third-party provider adapters emit structured `*llm.APIError` exclusively.
 
 ### [L-004] Archive, Path Traversal, Symlink & Rooted FS Escapes
@@ -48,10 +48,10 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 - **Ablation Trigger**: Remove ad-hoc cancel/EOF and lock-ordering prose once CI `-race -count=3` soak, nil-safe `lifecycleCtx()` AST guard, and no-I/O-under-lock invariants are green across all backend packages.
 
 ### [L-006] Point-Patch AST Guards Missing Sibling Entrypoints
-- **Status**: `PROMOTED -> L2:server/structural_invariants_test.go (6 package-wide AST guards) + db/locks_test.go (TestAllAdvisoryLocksUseRegistry)`
-- **Seen**: 8× (2026-11-30, 2026-12-01, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07, 2026-12-09)
+- **Status**: `PROMOTED -> L2:server/structural_invariants_test.go (package-wide AST guards incl. agent/sidequestion/norma coverage) + db/locks_test.go (TestAllAdvisoryLocksUseRegistry)`
+- **Seen**: 9× (2026-11-30, 2026-12-01, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07, 2026-12-09, 2026-12-11)
 - **Incidents**: `a1d1f891`, `ffcaa15b`, `89e8b699`, `1c84e646`, `4a37835e`, `f2ecb28d`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `server/structural_invariants_test.go` (`TestNoRawSQLOutsideStorage`, `TestAllOutboundHTTPUsesSafeTransport`, `TestAllHTTPBodyReadsBounded`, `TestNoInFunctionRegexpMustCompile`, `TestNoBareServerCtxReads`, `TestAllResolveTaskCallersUseCanonicalID`) + `db/locks_test.go` (`TestAllAdvisoryLocksUseRegistry`)
+- **Paired Eval / Fixture**: `server/structural_invariants_test.go` (`TestNoRawSQLOutsideStorage`, `TestAllOutboundHTTPUsesSafeTransport`, `TestAllHTTPBodyReadsBounded`, `TestNoInFunctionRegexpMustCompile`, `TestNoBareServerCtxReads`, `TestAllResolveTaskCallersUseCanonicalID`, `TestNoHardcodedDisabledThinkingInCompletions`) + `db/locks_test.go` (`TestAllAdvisoryLocksUseRegistry`)
 - **Ablation Trigger**: Retire superseded single-function point-patch AST tests once package-wide architectural AST invariants prove 100% coverage of those defect classes.
 
 ### [L-007] Outbound HTTP SSRF, Cloud Metadata & Proxy Guard Bypasses
@@ -76,8 +76,8 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 - **Ablation Trigger**: Ablate manual UI checklist prose in `docs/contracts/web-ui.md` once CI runs Biome 0-error, strict `i18n-audit.mjs`, and real rendered layout/IME/a11y assertions.
 
 ### [L-010] IPv6, Mapped IPv4, CIDR & Scope Normalization
-- **Status**: `PROMOTED -> L1/L2:db/asset_ip_canonical_test.go + db/task_scope_net_canonical_test.go + db/task_scope_hostprefix_test.go`
-- **Seen**: 6× (2026-11-27, 2026-12-02, 2026-12-03, 2026-12-05, 2026-12-09, 2026-12-10)
+- **Status**: `PROMOTED -> L1/L2:db/asset_ip_canonical_test.go + db/task_scope_net_canonical_test.go + db/task_scope_hostprefix_test.go + db/company_scope_test.go`
+- **Seen**: 7× (2026-11-27, 2026-12-02, 2026-12-03, 2026-12-05, 2026-12-09, 2026-12-10, 2026-12-11)
 - **Incidents**: `3548ccf4`, `89e8b699`, `1c84e646`, `f2ecb28d`, `127d2e7c`
-- **Paired Eval / Fixture**: `db/asset_ip_canonical_test.go`, `db/task_scope_net_canonical_test.go`, `db/task_scope_hostprefix_test.go` (`::ffff:` mapped IPv4, host-bit CIDR normalization, `/32` & `/128` `kind=ip`, lowercase compressed IPv6)
+- **Paired Eval / Fixture**: `db/asset_ip_canonical_test.go`, `db/task_scope_net_canonical_test.go`, `db/task_scope_hostprefix_test.go`, `db/company_scope_test.go`, `web/src/lib/company-scope.test.mjs` (`::ffff:` mapped IPv4, host-bit CIDR normalization, `/32` & `/128` `kind=ip`, lowercase compressed IPv6, single-level wildcard `*.example.com`)
 - **Ablation Trigger**: Remove ad-hoc IP/CIDR formatting prose once canonical target/CIDR value types enforce normalization at every DB and scope ingestion boundary.

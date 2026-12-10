@@ -1623,6 +1623,47 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
+	// When testing a saved profile via profile_id alone (e.g. scripted callers),
+	// backfill any omitted fields from the stored profile before building cfg so
+	// an OpenAI-compatible profile does not silently fall back to Anthropic.
+	var stored *agent.Config
+	if req.ProfileID != nil {
+		p, err := s.m.pg.ProfileByID(*req.ProfileID)
+		if err != nil && (req.APIKey == "" || req.Provider == "" || req.Model == "") {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "读取已存配置失败: " + err.Error()})
+			return
+		}
+		if p != nil {
+			if req.Provider == "" {
+				req.Provider = p.Format
+			}
+			if req.Model == "" {
+				req.Model = p.Model
+			}
+			if req.BaseURL == "" {
+				req.BaseURL = p.BaseURL
+			}
+			if req.Proxy == "" {
+				req.Proxy = p.Proxy
+			}
+			if req.ThinkingType == "" {
+				req.ThinkingType = p.ThinkingType
+			}
+			if req.ReasoningEffort == "" {
+				req.ReasoningEffort = p.ReasoningEffort
+			}
+			if req.Streaming == nil {
+				streaming := p.Streaming
+				req.Streaming = &streaming
+			}
+			if req.SessionHeaderKey == "" {
+				req.SessionHeaderKey = p.SessionHeaderKey
+			}
+			c := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+			c.MaxTokensField = p.MaxTokensField
+			stored = &c
+		}
+	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
@@ -1637,22 +1678,6 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 见 TestConnection)。opencode zen 等强制要求 x-opencode-session 的端点，缺了它
 	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
 	cfg.SessionHeaderKey = req.SessionHeaderKey
-	var stored *agent.Config
-	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "" || req.MaxTokensField == nil) {
-		p, err := s.m.pg.ProfileByID(*req.ProfileID)
-		if err != nil && cfg.APIKey == "" {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": "读取已存配置失败: " + err.Error()})
-			return
-		}
-		if p != nil {
-			c := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
-			c.MaxTokensField = p.MaxTokensField
-			stored = &c
-			if cfg.SessionHeaderKey == "" {
-				cfg.SessionHeaderKey = p.SessionHeaderKey
-			}
-		}
-	}
 	// 输出上限字段名同样跟随表单或已存配置，并与保存 profile 保持同一套归一化规则
 	// （仅 openai + max_completion_tokens 保留，其余回落默认 max_tokens）。
 	if req.MaxTokensField != nil {

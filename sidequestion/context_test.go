@@ -337,3 +337,35 @@ func TestSideSummaryDoesNotDisableThinking(t *testing.T) {
 		}
 	}
 }
+
+func TestSideSummaryRetriesBetweenTools(t *testing.T) {
+	var seenThinking []string
+	p := fakeProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if IsSummaryRequest(req) {
+			seenThinking = append(seenThinking, req.Thinking)
+			if len(seenThinking) == 1 {
+				return llm.Message{}, "", llm.Usage{InputTokens: 4}, llm.NewHTTPError("anthropic", 400, []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"thinking mode must be between_tools for this model"}}`))
+			}
+			return assistant("recovered summary"), "end_turn", llm.Usage{InputTokens: 6}, nil
+		}
+		return assistant("final answer"), "end_turn", llm.Usage{InputTokens: 10}, nil
+	}}
+	var history []Exchange
+	for i := 1; i <= 21; i++ {
+		history = append(history, Exchange{Ordinal: int64(i), Question: fmt.Sprintf("q-%d", i), Answer: "a", Status: "completed"})
+	}
+	var memory Memory
+	out, info, err := (SideQuestionService{p}).Respond(t.Context(), Snapshot{Request: fixture(), Model: Model{WindowTokens: 200000}}, "summary?", replayFixture(history, &memory), ContextOptions{}, nil)
+	if err != nil {
+		t.Fatalf("Respond failed after between_tools fallback: %v", err)
+	}
+	if !info.HistorySummarized {
+		t.Fatalf("expected HistorySummarized=true, got %+v", info)
+	}
+	if len(seenThinking) != 2 || seenThinking[0] != "" || seenThinking[1] != "between_tools" {
+		t.Fatalf("thinking attempts = %#v, want [\"\" \"between_tools\"]", seenThinking)
+	}
+	if out.Usage.InputTokens != 20 {
+		t.Fatalf("usage input tokens = %d, want 20 (4+6+10)", out.Usage.InputTokens)
+	}
+}

@@ -100,6 +100,15 @@ ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
 	return err
 }
 
+// UpgradeToolPropertySchema idempotently adds a newly introduced optional
+// property to an existing built-in tool schema without overwriting operator
+// customizations on other fields.
+func (d *DB) UpgradeToolPropertySchema(key, propName string, propSchema json.RawMessage) error {
+	_, err := d.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, key, propName, string(propSchema))
+	return err
+}
+
 // AddAgentToToolBinding adds an agent key to the given tools' `agents` arrays if
 // not already present (idempotent). Used to give the built-in Auto agent its
 // default toolset on existing DBs.

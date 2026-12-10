@@ -76,3 +76,58 @@ func TestLLMTestStoredKeyFallbackNormalization(t *testing.T) {
 		})
 	}
 }
+
+func TestLLMTestProfileIDBackfillsAllFields(t *testing.T) {
+	d := openServerTestDB(t)
+	var gotAuth, gotPath, gotBody atomic.Value
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		gotPath.Store(r.URL.Path)
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotBody.Store(req["model"])
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	t.Cleanup(fake.Close)
+
+	id, err := d.SaveProfile(&db.LLMProfile{
+		Name:      "openai-profile-id-only",
+		Format:    "openai",
+		Model:     "gpt-backfill-test",
+		BaseURL:   fake.URL + "/v1",
+		APIKey:    "sk-backfill-key",
+		Streaming: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+
+	body, err := json.Marshal(map[string]any{"profile_id": id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	(&Server{m: &Manager{pg: d}}).testLLM(rec, httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(body)))
+	var resp struct {
+		OK    bool   `json:"ok"`
+		Reply string `json:"reply"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || !resp.OK || resp.Reply != "OK" {
+		t.Fatalf("expected backfilled profile_id test to succeed, status=%d resp=%+v", rec.Code, resp)
+	}
+	if got, _ := gotPath.Load().(string); got != "/v1/chat/completions" {
+		t.Fatalf("expected OpenAI path /v1/chat/completions, got %q", got)
+	}
+	if got, _ := gotAuth.Load().(string); got != "Bearer sk-backfill-key" {
+		t.Fatalf("expected backfilled Bearer key, got %q", got)
+	}
+	if got, _ := gotBody.Load().(string); got != "gpt-backfill-test" {
+		t.Fatalf("expected backfilled model gpt-backfill-test, got %q", got)
+	}
+}
