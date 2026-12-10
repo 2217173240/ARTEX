@@ -28,6 +28,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/httpsecurity"
+	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
@@ -915,6 +916,28 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"servers": ms})
 }
 
+// validateMCPConfig validates MCP endpoint/command inputs up front without
+// echoing raw URLs that may hold pasted credentials.
+func validateMCPConfig(m *db.MCPServer) error {
+	switch m.Transport {
+	case "http", "sse":
+		if strings.TrimSpace(m.URL) == "" {
+			if m.Enabled {
+				return errors.New("url is required for an enabled http/sse MCP server")
+			}
+			return nil
+		}
+		if _, err := mcphttp.ParseMCPURL(m.URL); err != nil {
+			return err
+		}
+	case "stdio":
+		if m.Enabled && strings.TrimSpace(m.Command) == "" {
+			return errors.New("command is required for an enabled stdio MCP server")
+		}
+	}
+	return nil
+}
+
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -923,6 +946,10 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	var m db.MCPServer
 	if err := decode(w, r, &m); err != nil {
 		writeJSONDecodeErrMsg(w, err, err.Error())
+		return
+	}
+	if err := validateMCPConfig(&m); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	id, err := pg.SaveMCPContext(r.Context(), &m)

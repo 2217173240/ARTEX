@@ -18,6 +18,49 @@ type oaMessage struct {
 	ReasoningContent string       `json:"reasoning_content,omitempty"`
 	ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string       `json:"tool_call_id,omitempty"`
+
+	// Parts carries multimodal content (images). When set, Content is emitted as
+	// an array of parts instead of a bare string. See MarshalJSON.
+	Parts []oaContentPart `json:"-"`
+}
+
+// oaContentPart is one element of a multimodal content array.
+type oaContentPart struct {
+	Type     string      `json:"type"` // "text" | "image_url"
+	Text     string      `json:"text,omitempty"`
+	ImageURL *oaImageURL `json:"image_url,omitempty"`
+}
+
+type oaImageURL struct {
+	URL string `json:"url"`
+}
+
+// MarshalJSON picks the content shape per message: parts array when images are
+// present, plain string otherwise (preserving empty "" content for role:tool).
+func (m oaMessage) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Role             string       `json:"role"`
+		Content          any          `json:"content"`
+		ReasoningContent string       `json:"reasoning_content,omitempty"`
+		ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
+		ToolCallID       string       `json:"tool_call_id,omitempty"`
+	}
+	w := wire{
+		Role:             m.Role,
+		Content:          m.Content,
+		ReasoningContent: m.ReasoningContent,
+		ToolCalls:        m.ToolCalls,
+		ToolCallID:       m.ToolCallID,
+	}
+	if len(m.Parts) > 0 {
+		parts := make([]oaContentPart, 0, len(m.Parts)+1)
+		if m.Content != "" {
+			parts = append(parts, oaContentPart{Type: "text", Text: m.Content})
+		}
+		parts = append(parts, m.Parts...)
+		w.Content = parts
+	}
+	return json.Marshal(w)
 }
 
 type oaToolCall struct {
@@ -129,17 +172,32 @@ func toOpenAIMessages(system string, msgs []Message) []oaMessage {
 		case RoleUser:
 			var text strings.Builder
 			var toolMsgs []oaMessage
+			var parts []oaContentPart
 			for _, b := range m.Content {
 				switch b.Type {
 				case BlockText:
 					text.WriteString(b.Text)
+				case BlockImage:
+					if p := oaImagePart(b); p != nil {
+						parts = append(parts, *p)
+					}
 				case BlockToolResult:
 					toolMsgs = append(toolMsgs, oaMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: flattenText(b.Content)})
+					// Images inside a tool_result cannot ride on role:tool (its content
+					// must be a string); emit them as a following user message.
+					for _, c := range b.Content {
+						if c.Type != BlockImage {
+							continue
+						}
+						if p := oaImagePart(c); p != nil {
+							parts = append(parts, *p)
+						}
+					}
 				}
 			}
 			out = append(out, toolMsgs...)
-			if s := text.String(); s != "" {
-				out = append(out, oaMessage{Role: "user", Content: s})
+			if s := text.String(); s != "" || len(parts) > 0 {
+				out = append(out, oaMessage{Role: "user", Content: s, Parts: parts})
 			}
 		}
 	}
@@ -222,6 +280,26 @@ func sanitizeOpenAIMessages(msgs []oaMessage, thinking bool) []oaMessage {
 		out = append(out, m)
 	}
 	return out
+}
+
+// oaImagePart converts a neutral image block into an OpenAI content part.
+// Base64 payloads become data: URLs; URL sources pass through only when Type=="url".
+func oaImagePart(b ContentBlock) *oaContentPart {
+	if b.Type != BlockImage || b.Source == nil {
+		return nil
+	}
+	u := b.Source.URL
+	if b.Source.Type != "url" && b.Source.Data != "" {
+		mediaType := b.Source.MediaType
+		if mediaType == "" {
+			mediaType = "image/png"
+		}
+		u = "data:" + mediaType + ";base64," + b.Source.Data
+	}
+	if u == "" {
+		return nil
+	}
+	return &oaContentPart{Type: "image_url", ImageURL: &oaImageURL{URL: u}}
 }
 
 func flattenText(blocks []ContentBlock) string {

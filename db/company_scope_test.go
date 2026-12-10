@@ -21,6 +21,14 @@ func TestParseScopeLine(t *testing.T) {
 		{"co.uk", "", true}, // bare public suffix
 		{"not a host", "", true},
 		{"1.2.3.1-1.2.3.9", "", true}, // ranges must be CIDR
+		{"*.example.com", "domain", false},
+		{"https://*.example.co.uk/path", "domain", false},
+		{"*.api.example.com", "", true},
+		{"*.co.uk", "", true},
+		{"*.com", "", true},
+		{"*.1.2.3.4", "", true},
+		{"api.*.example.com", "", true},
+		{"*example.com", "", true},
 	}
 	for _, c := range cases {
 		r, err := ParseScopeLine(c.in)
@@ -75,6 +83,11 @@ func TestParseAutoScopeLine(t *testing.T) {
 		{name: "overbroad cidr", input: "10.0.0.0/8", wantErr: true},
 		{name: "bare suffix", input: "co.uk", wantErr: true},
 		{name: "empty domain label", input: "foo..example.com", wantErr: true},
+		{name: "wildcard domain", input: "*.example.com", kind: "domain", normalized: "example.com"},
+		{name: "wildcard url", input: "https://*.Example.com:8443/", kind: "domain", normalized: "example.com"},
+		{name: "wildcard idn", input: "*.bücher.de", kind: "domain", normalized: "xn--bcher-kva.de"},
+		{name: "wildcard subdomain", input: "*.api.example.com", wantErr: true},
+		{name: "wildcard suffix", input: "*.co.uk", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

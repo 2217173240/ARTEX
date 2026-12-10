@@ -179,6 +179,10 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		m.Env = env
 	}
 	// SaveMCP preserves unchanged activation, and disables changed configurations.
+	if err := validateMCPConfig(m); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 
 	id, err := pg.SaveMCPContext(r.Context(), m)
 	if err != nil {

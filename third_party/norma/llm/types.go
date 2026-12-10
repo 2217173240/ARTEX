@@ -25,6 +25,10 @@ const (
 	BlockThinking   BlockType = "thinking"
 	BlockToolUse    BlockType = "tool_use"
 	BlockToolResult BlockType = "tool_result"
+	// BlockImage is a multimodal image block accepted in user messages and
+	// inside tool_result content. Wire shape matches Anthropic; OpenAI adapters
+	// translate to image_url / input_image.
+	BlockImage BlockType = "image"
 )
 
 // ContentBlock is one piece of message content. Which fields are populated
@@ -51,10 +55,40 @@ type ContentBlock struct {
 	ToolUseID string         `json:"tool_use_id,omitempty"`
 	Content   []ContentBlock `json:"content,omitempty"`
 	IsError   bool           `json:"is_error,omitempty"`
+
+	// Image block: the source payload (Anthropic nested shape; other adapters
+	// translate MediaType/Data/URL into their native wire representation).
+	Source *ImageSource `json:"source,omitempty"`
+}
+
+// ImageSource is an image payload: either inline base64 (Type "base64") or a
+// remote URL (Type "url").
+type ImageSource struct {
+	Type      string `json:"type"`                 // "base64" | "url"
+	MediaType string `json:"media_type,omitempty"` // e.g. image/png
+	Data      string `json:"data,omitempty"`       // base64, no data: prefix
+	URL       string `json:"url,omitempty"`        // Type == "url"
 }
 
 // TextBlock builds a text content block.
 func TextBlock(s string) ContentBlock { return ContentBlock{Type: BlockText, Text: s} }
+
+// ImageBlock builds an inline base64 image block. MediaType defaults to
+// image/png when empty; dataB64 must not carry a "data:" prefix.
+func ImageBlock(mediaType, dataB64 string) ContentBlock {
+	if mediaType == "" {
+		mediaType = "image/png"
+	}
+	return ContentBlock{
+		Type:   BlockImage,
+		Source: &ImageSource{Type: "base64", MediaType: mediaType, Data: dataB64},
+	}
+}
+
+// ImageURLBlock builds an image block referencing a remote https URL.
+func ImageURLBlock(url string) ContentBlock {
+	return ContentBlock{Type: BlockImage, Source: &ImageSource{Type: "url", URL: url}}
+}
 
 // ToolResultText builds a tool_result block carrying a single text block.
 func ToolResultText(toolUseID, text string, isError bool) ContentBlock {
@@ -64,6 +98,29 @@ func ToolResultText(toolUseID, text string, isError bool) ContentBlock {
 		Content:   []ContentBlock{TextBlock(text)},
 		IsError:   isError,
 	}
+}
+
+// ToolResultWithImages builds a tool_result whose content is the given text
+// plus one image block per valid ImageSource entry.
+func ToolResultWithImages(toolUseID, text string, images []ImageSource, isError bool) ContentBlock {
+	content := make([]ContentBlock, 0, len(images)+1)
+	if text != "" {
+		content = append(content, TextBlock(text))
+	}
+	for _, img := range images {
+		if img.Type == "" {
+			img.Type = "base64"
+		}
+		if img.Type == "base64" && img.Data == "" {
+			continue
+		}
+		if img.Type == "url" && img.URL == "" {
+			continue
+		}
+		src := img
+		content = append(content, ContentBlock{Type: BlockImage, Source: &src})
+	}
+	return ContentBlock{Type: BlockToolResult, ToolUseID: toolUseID, Content: content, IsError: isError}
 }
 
 // Message is a single conversation turn.

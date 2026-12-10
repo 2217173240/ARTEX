@@ -24,3 +24,12 @@ func setDetached(cmd *exec.Cmd) {
 func treeKill(p *os.Process) {
 	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run()
 }
+
+// cancelGroup is the exec.Cmd.Cancel for a command started with setDetached.
+func cancelGroup(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return os.ErrProcessDone
+	}
+	treeKill(cmd.Process)
+	return nil
+}

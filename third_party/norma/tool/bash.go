@@ -27,6 +27,10 @@ var catastrophicBash = []*regexp.Regexp{
 // the background on timeout.
 var disallowedAutoBackground = []string{"sleep"}
 
+// bashWaitDelay bounds how long a synchronous Bash Run keeps waiting on the
+// command's stdout/stderr once the shell is gone.
+var bashWaitDelay = 5 * time.Second
+
 // NewBash builds the Bash tool: run a shell command with a timeout, optionally in
 // the background.
 func NewBash() CoreTool {
@@ -157,6 +161,9 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 
 	shell, flags := shellCmd()
 	cmd := exec.CommandContext(cctx, shell, append(flags, command)...)
+	setDetached(cmd)
+	cmd.Cancel = func() error { return cancelGroup(cmd) }
+	cmd.WaitDelay = bashWaitDelay
 	if tc != nil {
 		cmd.Dir = tc.WorkingDir
 		if env := withEnv(tc.Env); env != nil {
@@ -171,6 +178,9 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	out := buf.finish()
 	if cctx.Err() == context.DeadlineExceeded {
 		return Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
+	}
+	if err != nil && errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		err = nil
 	}
 	if err != nil {
 		var ee *exec.ExitError

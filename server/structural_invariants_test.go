@@ -86,6 +86,7 @@ func TestNoHardcodedDisabledThinkingInCompletions(t *testing.T) {
 	t.Parallel()
 	dirs := []string{
 		".",
+		filepath.Join("..", "agent"),
 		filepath.Join("..", "sidequestion"),
 		filepath.Join("..", "third_party", "norma", "compaction"),
 	}
@@ -1630,5 +1631,109 @@ func TestAllResolveTaskCallersUseCanonicalID(t *testing.T) {
 	})
 	if resolvedCallers < 10 {
 		t.Fatalf("expected to inspect >=10 ResolveTask call sites in server/, got %d", resolvedCallers)
+	}
+}
+
+// TestStreamActivityFlushesBeforeDBReplay enforces that streamActivity flushes
+// an initial SSE frame before any DB query or replay call so clients never sit
+// in "reconnecting" while backlog queries execute.
+func TestStreamActivityFlushesBeforeDBReplay(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "server.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse server.go: %v", err)
+	}
+	var found bool
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "streamActivity" || fn.Body == nil {
+			continue
+		}
+		found = true
+		var firstFlushPos, firstReplayPos token.Pos
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if sel.Sel.Name == "Flush" && !firstFlushPos.IsValid() {
+				firstFlushPos = call.Pos()
+			}
+			if (sel.Sel.Name == "ReplayActivity" || sel.Sel.Name == "ListActivity") && !firstReplayPos.IsValid() {
+				firstReplayPos = call.Pos()
+			}
+			return true
+		})
+		if !firstFlushPos.IsValid() {
+			t.Fatal("streamActivity never calls flusher.Flush()")
+		}
+		if firstReplayPos.IsValid() && firstFlushPos > firstReplayPos {
+			t.Fatalf("streamActivity flushes at %s after DB replay at %s", fset.Position(firstFlushPos), fset.Position(firstReplayPos))
+		}
+	}
+	if !found {
+		t.Fatal("streamActivity not found in server.go")
+	}
+}
+
+// TestAllMCPSaveHandlersValidateHTTPURL enforces that every operator/agent MCP
+// create/update entrypoint in server/ validates HTTP/SSE URLs up front via
+// validateMCPConfig / mcphttp.ParseMCPURL so credentials pasted into the URL
+// field are rejected before saving without echoing the raw value.
+func TestAllMCPSaveHandlersValidateHTTPURL(t *testing.T) {
+	t.Parallel()
+	allowedInternalSync := map[string]bool{
+		"syncBrowserMCPProxy": true,
+	}
+	checked := 0
+	walkProdGoFiles(t, []string{"."}, func(fset *token.FileSet, path string, file *ast.File) {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if fn.Name.Name == "validateMCPConfig" {
+				continue
+			}
+			var savesMCP, validates bool
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					if fun.Name == "validateMCPConfig" {
+						validates = true
+					}
+				case *ast.SelectorExpr:
+					if fun.Sel.Name == "SaveMCP" || fun.Sel.Name == "SaveMCPContext" {
+						savesMCP = true
+					}
+					if fun.Sel.Name == "ParseMCPURL" {
+						validates = true
+					}
+				}
+				return true
+			})
+			if !savesMCP {
+				continue
+			}
+			checked++
+			if allowedInternalSync[fn.Name.Name] {
+				continue
+			}
+			if !validates {
+				t.Errorf("%s:%s saves MCP config without calling validateMCPConfig / mcphttp.ParseMCPURL", path, fn.Name.Name)
+			}
+		}
+	})
+	if checked < 3 {
+		t.Fatalf("expected >=3 SaveMCP callers in server/, got %d", checked)
 	}
 }

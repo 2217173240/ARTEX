@@ -64,6 +64,10 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// operatorGoal/operatorDesc keep the operator wording so set_goals can refuse
+	// a goal that is just that text copied back.
+	operatorGoal string
+	operatorDesc string
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -1776,6 +1780,11 @@ type goalItem struct {
 	VulnClass string `json:"vulnclass"`
 }
 
+// normalizeGoalText folds cosmetic spacing and case differences between calls.
+func normalizeGoalText(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
 // addOneGoal 挂一条 goal 节点(open)到探索图:连到任务根(origin fact,rel spawns)。
 // origin 取 t.worker(缺省 system):goals 拆解器写入的记 "goals"、主 agent 运行时记
 // "human"。唤醒 planner 由 setGoals 在整批写完后统一做(见下),这里只负责落库。
@@ -1783,6 +1792,24 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	text := strings.TrimSpace(it.Text)
 	if text == "" {
 		return 0, fmt.Errorf("text 不能为空")
+	}
+	want := normalizeGoalText(text)
+	if t.operatorGoal != "" && want == normalizeGoalText(t.operatorGoal) {
+		return 0, fmt.Errorf("a goal cannot be the operator objective copied back: state the outcome and the evidence it leaves")
+	}
+	if t.operatorDesc != "" && want == normalizeGoalText(t.operatorDesc) {
+		return 0, fmt.Errorf("a goal cannot be the task description copied back: state the outcome and the evidence it leaves")
+	}
+	if existing, err := t.ts.ListByKind(db.KindGoal, 0); err == nil {
+		for _, n := range existing {
+			var p map[string]any
+			if json.Unmarshal(n.Payload, &p) != nil {
+				continue
+			}
+			if cur, ok := p["text"].(string); ok && normalizeGoalText(cur) == want {
+				return n.ID, nil
+			}
+		}
 	}
 	payload := map[string]any{"text": text}
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {

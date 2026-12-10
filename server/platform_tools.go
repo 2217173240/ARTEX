@@ -314,6 +314,9 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 				return actool.Errorf("name / transport 必填"), nil
 			}
 			m := a.toDB()
+			if err := validateMCPConfig(m); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			id, err := s.m.pg.SaveMCPContext(ctx, m)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -334,6 +337,9 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 				return actool.Errorf("id 必填"), nil
 			}
 			m := a.toDB()
+			if err := validateMCPConfig(m); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			if _, err := s.m.pg.SaveMCPContext(ctx, m); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

@@ -596,8 +596,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   );
 
   // SSE connection state — surfaced so a dropped realtime link is visible, never
-  // silently shown as "no messages".
-  const [sseLive, setSseLive] = React.useState(false);
+  // silently shown as "no messages". null = not yet connected/attempted.
+  const [sseLive, setSseLive] = React.useState<boolean | null>(null);
   // Whole-task token total (all agents), polled from the backend aggregate.
   const [taskTokens, setTaskTokens] = React.useState<TokenTotal | null>(null);
   const [sessionTokens, setSessionTokens] = React.useState<Record<string, SessionTokenUsage>>({});
@@ -840,7 +840,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setTaskTokens(null);
     setSessionTokens({});
     setLLMResolutions(null);
-    setSseLive(false);
+    setSseLive(null);
     setActiveId(MAIN_ID); // a stale worker id from the previous task must not leak in
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
@@ -1176,7 +1176,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   useSessionActivityFallback({
     taskId,
     activeKey,
-    sseLive,
+    sseLive: sseLive === true,
     loaded: !!activeState?.loaded,
     inherited: !!active.inherited,
     storeRef,
@@ -1484,7 +1484,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   </>
                 )}
               </button>
-              {!MOCK && (
+              {!MOCK && sseLive !== null && (
                 <span
                   className={cn(
                     "inline-flex items-center gap-1 text-[10px]",
