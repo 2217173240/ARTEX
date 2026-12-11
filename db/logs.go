@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"slices"
 	"time"
 )
 
@@ -24,9 +26,15 @@ func (d *DB) InsertLog(level, tag, text string) (int64, error) {
 	return id, err
 }
 
+func scanDBLog(rows *sql.Rows) (*DBLog, error) {
+	l := &DBLog{}
+	err := rows.Scan(&l.ID, &l.CreatedAt, &l.Level, &l.Tag, &l.Text)
+	return l, err
+}
+
 // RecentLogs returns the most recent limit rows, oldest-first.
 func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
-	rows, err := d.QueryContext(context.Background(),
+	out, err := queryList(d, scanDBLog,
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
 		  ORDER BY id DESC
@@ -34,28 +42,13 @@ func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*DBLog
-	for rows.Next() {
-		l := &DBLog{}
-		if err := rows.Scan(&l.ID, &l.CreatedAt, &l.Level, &l.Tag, &l.Text); err != nil {
-			return nil, err
-		}
-		out = append(out, l)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// Reverse to oldest-first
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	slices.Reverse(out)
 	return out, nil
 }
 
 // ListLogsBefore returns up to limit rows with id < beforeID, oldest-first.
 func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
-	rows, err := d.QueryContext(context.Background(),
+	out, err := queryList(d, scanDBLog,
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
 		  WHERE id < $1
@@ -64,21 +57,6 @@ func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*DBLog
-	for rows.Next() {
-		l := &DBLog{}
-		if err := rows.Scan(&l.ID, &l.CreatedAt, &l.Level, &l.Tag, &l.Text); err != nil {
-			return nil, err
-		}
-		out = append(out, l)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// Reverse to oldest-first
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	slices.Reverse(out)
 	return out, nil
 }

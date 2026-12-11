@@ -148,7 +148,12 @@ func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
 		// 空任务查询保留历史 NULL 和空字符串的合并语义。
 		where = `COALESCE(task_id,'') = $1`
 	}
-	rows, err := d.Query(`
+	return queryList(d, func(rows *sql.Rows) (ModelTokenStat, error) {
+		var m ModelTokenStat
+		err := rows.Scan(&m.Model, &m.Calls, &m.InputTokens, &m.OutputTokens,
+			&m.CacheReadTokens, &m.CacheWriteTokens)
+		return m, err
+	}, `
 SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
@@ -156,20 +161,6 @@ FROM llm_usage
 WHERE `+where+`
 GROUP BY model
 ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []ModelTokenStat{}
-	for rows.Next() {
-		var m ModelTokenStat
-		if err := rows.Scan(&m.Model, &m.Calls, &m.InputTokens, &m.OutputTokens,
-			&m.CacheReadTokens, &m.CacheWriteTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
 }
 
 // ProfileUsage aggregates the whole ledger's token spend for one LLM profile

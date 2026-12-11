@@ -28,9 +28,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-003] LLM Failover, Quota Classification & Thinking Budget Regressions
 - **Status**: `PROMOTED -> L1/L2:third_party/norma/llm/errors.go (*llm.APIError) + llmpool/typed_error_test.go + agent/harness_ablation_eval_test.go`
-- **Seen**: 12× (2026-10-16, 2026-11-03, 2026-11-10, 2026-11-18, 2026-11-27, 2026-12-04, 2026-12-05, 2026-12-09, 2026-12-11)
-- **Incidents**: `fe1a38c9`, `f9b38938`, `8bb73ddb`, `fad1557e`, `689c4f5e`, `86d25b35`, `4a37835e`, `f2ecb28d`, `127d2e7c`
-- **Paired Eval / Fixture**: `third_party/norma/llm/errors_test.go`, `llmpool/typed_error_test.go`, `agent/harness_ablation_eval_test.go` (`TestAblationTypedErrorClassification`), `sidequestion/context_test.go` (`TestSideSummaryRetriesBetweenTools`), `agent/compaction_thinking_test.go` (`TestCompactorCompressRejectsTruncatedStopReason`), `server/llm_test_fallback_test.go` (`TestLLMTestProfileIDBackfillsAllFields`), `server/structural_invariants_test.go` (`TestNoHardcodedDisabledThinkingInCompletions`)
+- **Seen**: 13× (2026-10-16, 2026-11-03, 2026-11-10, 2026-11-18, 2026-11-27, 2026-12-04, 2026-12-05, 2026-12-09, 2026-12-11, 2026-12-12)
+- **Incidents**: `fe1a38c9`, `f9b38938`, `8bb73ddb`, `fad1557e`, `689c4f5e`, `86d25b35`, `4a37835e`, `f2ecb28d`, `127d2e7c`, `8650565a`
+- **Paired Eval / Fixture**: `third_party/norma/llm/errors_test.go`, `llmpool/typed_error_test.go`, `llmpool/pool_test.go` (`TestShouldFailoverNilContextDoesNotPanic`), `agent/harness_ablation_eval_test.go` (`TestAblationTypedErrorClassification`), `sidequestion/context_test.go` (`TestSideSummaryRetriesBetweenTools`), `agent/compaction_thinking_test.go` (`TestCompactorCompressRejectsTruncatedStopReason`), `server/llm_test_fallback_test.go` (`TestLLMTestProfileIDBackfillsAllFields`), `server/structural_invariants_test.go` (`TestNoHardcodedDisabledThinkingInCompletions`)
 - **Ablation Trigger**: Ablate remaining legacy error-text fallback helpers once all third-party provider adapters emit structured `*llm.APIError` exclusively.
 
 ### [L-004] Archive, Path Traversal, Symlink & Rooted FS Escapes
@@ -49,9 +49,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-006] Point-Patch AST Guards Missing Sibling Entrypoints
 - **Status**: `PROMOTED -> L2:server/structural_invariants_test.go (package-wide AST guards incl. agent/sidequestion/norma coverage) + db/locks_test.go (TestAllAdvisoryLocksUseRegistry)`
-- **Seen**: 9× (2026-11-30, 2026-12-01, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07, 2026-12-09, 2026-12-11)
-- **Incidents**: `a1d1f891`, `ffcaa15b`, `89e8b699`, `1c84e646`, `4a37835e`, `f2ecb28d`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `server/structural_invariants_test.go` (`TestNoRawSQLOutsideStorage`, `TestAllOutboundHTTPUsesSafeTransport`, `TestAllHTTPBodyReadsBounded`, `TestNoInFunctionRegexpMustCompile`, `TestNoBareServerCtxReads`, `TestAllResolveTaskCallersUseCanonicalID`, `TestNoHardcodedDisabledThinkingInCompletions`) + `db/locks_test.go` (`TestAllAdvisoryLocksUseRegistry`)
+- **Seen**: 10× (2026-11-30, 2026-12-01, 2026-12-02, 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-07, 2026-12-09, 2026-12-11, 2026-12-12)
+- **Incidents**: `a1d1f891`, `ffcaa15b`, `89e8b699`, `1c84e646`, `4a37835e`, `f2ecb28d`, `ef775f3e`, `127d2e7c`, `8650565a`
+- **Paired Eval / Fixture**: `server/structural_invariants_test.go` (`TestNoRawSQLOutsideStorage`, `TestAllOutboundHTTPUsesSafeTransport`, `TestAllHTTPBodyReadsBounded`, `TestNoInFunctionRegexpMustCompile`, `TestNoBareServerCtxReads`, `TestAllResolveTaskCallersUseCanonicalID`, `TestNoHardcodedDisabledThinkingInCompletions`), `db/locks_test.go` (`TestAllAdvisoryLocksUseRegistry`), `db/findings_scan_test.go` (`TestFindingScannersMatchColumns`), `agent/planner_untrusted_test.go` (`TestFindingTriggerDetailIsCapped`)
 - **Ablation Trigger**: Retire superseded single-function point-patch AST tests once package-wide architectural AST invariants prove 100% coverage of those defect classes.
 
 ### [L-007] Outbound HTTP SSRF, Cloud Metadata & Proxy Guard Bypasses

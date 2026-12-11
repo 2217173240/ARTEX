@@ -189,43 +189,31 @@ func (p *dslParser) consume() tok {
 }
 
 func (p *dslParser) parseOr() (*astNode, error) {
-	left, err := p.parseAnd()
-	if err != nil {
-		return nil, err
-	}
-	children := []*astNode{left}
-	for p.peek().kind == tkOr {
-		p.consume()
-		right, err := p.parseAnd()
-		if err != nil {
-			return nil, err
-		}
-		children = append(children, right)
-	}
-	if len(children) == 1 {
-		return children[0], nil
-	}
-	return orNode(children), nil
+	return p.parseChain(tkOr, p.parseAnd, orNode)
 }
 
 func (p *dslParser) parseAnd() (*astNode, error) {
-	left, err := p.parseAtom()
+	return p.parseChain(tkAnd, p.parseAtom, andNode)
+}
+
+func (p *dslParser) parseChain(op string, operand func() (*astNode, error), join func([]*astNode) *astNode) (*astNode, error) {
+	first, err := operand()
 	if err != nil {
 		return nil, err
 	}
-	children := []*astNode{left}
-	for p.peek().kind == tkAnd {
+	children := []*astNode{first}
+	for p.peek().kind == op {
 		p.consume()
-		right, err := p.parseAtom()
+		next, err := operand()
 		if err != nil {
 			return nil, err
 		}
-		children = append(children, right)
+		children = append(children, next)
 	}
 	if len(children) == 1 {
 		return children[0], nil
 	}
-	return andNode(children), nil
+	return join(children), nil
 }
 
 func (p *dslParser) parseAtom() (*astNode, error) {
@@ -579,6 +567,22 @@ func (s *AssetStore) CountDSL(dsl, typ string, taskID int64) (int, error) {
 	return n, err
 }
 
+func (s *AssetStore) queryTaskAssets(taskID int64, q string, args ...any) ([]*Asset, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	assets, err := scanAssets(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
+		return nil, err
+	}
+	return assets, nil
+}
+
 // QueryDSL executes a DSL query string against the asset store.
 // typ is an optional asset type filter applied independently of the DSL expression.
 // taskID > 0 scopes results to assets attached to that task and hydrates each
@@ -609,21 +613,15 @@ func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) 
 	args = append(args, limit, offset)
 	q := assetSelectCols + " WHERE " + where +
 		fmt.Sprintf(" ORDER BY last_seen DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	assets, err := scanAssets(rows)
-	if err != nil {
-		return nil, err
-	}
-	if taskID > 0 {
-		if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
+	if taskID <= 0 {
+		rows, err := s.db.Query(q, args...)
+		if err != nil {
 			return nil, err
 		}
+		defer rows.Close()
+		return scanAssets(rows)
 	}
-	return assets, nil
+	return s.queryTaskAssets(taskID, q, args...)
 }
 
 // QueryDSLInScope is QueryDSL restricted to assets that BELONG to taskID's (and its
@@ -662,19 +660,7 @@ func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offse
 	args = append(args, limit, offset)
 	q := `WITH ` + scopeTargetCTE + ` ` + assetSelectCols + " WHERE " + where +
 		fmt.Sprintf(" ORDER BY last_seen DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	assets, err := scanAssets(rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
-		return nil, err
-	}
-	return assets, nil
+	return s.queryTaskAssets(taskID, q, args...)
 }
 
 // GetByIDsInScope is GetByIDs restricted to ids that BELONG to taskID's (and its
