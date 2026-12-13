@@ -276,3 +276,12 @@ html {
 :root:not(.dark) .react-flow {
   color-scheme: light;
 }
+
+/* Radix 浮层（Select/DropdownMenu）嵌套在 Dialog/Sheet 中时会给下层写入 inline pointer-events: none，
+ * 导致点击弹层内空白误透传到 overlay。保持打开态弹层内容可交互，仅收起下拉而非连带关闭弹层。 */
+[data-slot="dialog-content"][data-state="open"],
+[data-slot="alert-dialog-content"][data-state="open"],
+[data-slot="sheet-content"][data-state="open"],
+[data-slot="drawer-content"][data-state="open"] {
+  pointer-events: auto !important;
+}

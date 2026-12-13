@@ -1,10 +1,13 @@
 package server
 
 import (
+	"context"
 	"io"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestLogSinkConcurrentPublishAndCancel(t *testing.T) {
@@ -64,5 +67,18 @@ func TestLogSinkFullSubscriberDoesNotBlock(t *testing.T) {
 	lines, cursor := s.recent(0, 8)
 	if cursor != 1000 || len(lines) != 8 {
 		t.Fatalf("ring cursor=%d lines=%d", cursor, len(lines))
+	}
+}
+
+func TestLogSinkSetDBSkippedWhenContextCanceled(t *testing.T) {
+	s := &logSinkT{cap: 8, subs: map[chan LogLine]struct{}{}, out: io.Discard}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.SetDB(ctx, &db.DB{})
+	s.mu.Lock()
+	ch := s.dbCh
+	s.mu.Unlock()
+	if ch != nil {
+		t.Fatal("SetDB opened async DB writer on an already-canceled context")
 	}
 }
