@@ -35,9 +35,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-004] Archive, Path Traversal, Symlink & Rooted FS Escapes
 - **Status**: `PROMOTED -> L1/L2:os.OpenRoot + server/structural_invariants_test.go`
-- **Seen**: 10× (2026-10-11, 2026-10-12, 2026-10-13, 2026-11-24, 2026-11-27, 2026-12-02, 2026-12-04, 2026-12-07, 2026-12-09)
+- **Seen**: 11× (2026-10-11, 2026-10-12, 2026-10-13, 2026-11-24, 2026-11-27, 2026-12-02, 2026-12-04, 2026-12-07, 2026-12-09, 2026-12-15)
 - **Incidents**: `146e560d`, `f2936113`, `cf57774c`, `8c568239`, `689c4f5e`, `89e8b699`, `4a37835e`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `server/task_archive_package_test.go` (symlinks), `server/task_archive_special_unix_test.go` (FIFO), `server/task_delete_barrier_test.go` and `server/structural_invariants_test.go` (canonical task ID).
+- **Paired Eval / Fixture**: `server/task_archive_package_test.go` (symlinks), `server/task_archive_special_unix_test.go` (FIFO), `server/task_delete_barrier_test.go`, `server/traffic_delete_recovery_test.go` (`TestRecoverHostDeleteStagesRejectsUnknownArchiveID`), `server/workspace_guard_test.go` (`TestWorkspaceDeniesInternalTranscriptsAndNoa`) and `server/structural_invariants_test.go` (canonical task ID).
 - **Ablation Trigger**: Remove manual path-anchoring reminders from backend docs once all workspace/archive/CA file opens compile through rooted `os.OpenRoot` wrappers enforced by package-wide AST guards.
 
 ### [L-005] Concurrency Races, Cancel-EOF & Shutdown Barriers
@@ -77,7 +77,7 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-010] IPv6, Mapped IPv4, CIDR & Scope Normalization
 - **Status**: `PROMOTED -> L1/L2:db/asset_ip_canonical_test.go + db/task_scope_net_canonical_test.go + db/task_scope_hostprefix_test.go + db/company_scope_test.go`
-- **Seen**: 7× (2026-11-27, 2026-12-02, 2026-12-03, 2026-12-05, 2026-12-09, 2026-12-10, 2026-12-11)
-- **Incidents**: `3548ccf4`, `89e8b699`, `1c84e646`, `f2ecb28d`, `127d2e7c`
-- **Paired Eval / Fixture**: `db/asset_ip_canonical_test.go`, `db/task_scope_net_canonical_test.go`, `db/task_scope_hostprefix_test.go`, `db/company_scope_test.go`, `web/src/lib/company-scope.test.mjs` (`::ffff:` mapped IPv4, host-bit CIDR normalization, `/32` & `/128` `kind=ip`, lowercase compressed IPv6, single-level wildcard `*.example.com`)
+- **Seen**: 8× (2026-11-27, 2026-12-02, 2026-12-03, 2026-12-05, 2026-12-09, 2026-12-10, 2026-12-11, 2026-12-15)
+- **Incidents**: `3548ccf4`, `89e8b699`, `1c84e646`, `f2ecb28d`, `127d2e7c`, `6459c4c4`
+- **Paired Eval / Fixture**: `db/asset_ip_canonical_test.go`, `db/task_scope_net_canonical_test.go`, `db/task_scope_hostprefix_test.go`, `db/company_scope_test.go` (`TestParseScopeLine` IPv4-mapped IPv6 `/96` & `::/32` rejection), `web/src/lib/company-scope.test.mjs` (`::ffff:` mapped IPv4, host-bit CIDR normalization, `/32` & `/128` `kind=ip`, lowercase compressed IPv6, single-level wildcard `*.example.com`)
 - **Ablation Trigger**: Remove ad-hoc IP/CIDR formatting prose once canonical target/CIDR value types enforce normalization at every DB and scope ingestion boundary.

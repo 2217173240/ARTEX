@@ -95,6 +95,8 @@ func (a *Accumulator) Add(ev StreamEvent) {
 				}
 			}
 		}
+	case SEToolUseStop:
+		// Block boundaries are tracked by ToolIndex on start/delta; nothing to accumulate.
 	case SEMessageDelta:
 		if ev.StopReason != "" {
 			a.StopReason = ev.StopReason

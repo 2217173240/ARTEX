@@ -236,9 +236,12 @@ func parseAnthropicResponse(raw []byte) (Message, string, Usage, error) {
 	return Message{Role: RoleAssistant, Content: blocks}, r.StopReason, usage, nil
 }
 
+func intPtr(v int) *int { return &v }
+
 func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool, error) {
 	var f struct {
 		Type         string `json:"type"`
+		Index        int    `json:"index"`
 		ContentBlock struct {
 			Type string `json:"type"`
 			ID   string `json:"id"`
@@ -271,8 +274,10 @@ func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool,
 		}
 	case "content_block_start":
 		if f.ContentBlock.Type == "tool_use" {
-			return StreamEvent{Type: SEToolUseStart, ToolID: f.ContentBlock.ID, ToolName: f.ContentBlock.Name}, true, nil
+			return StreamEvent{Type: SEToolUseStart, ToolID: f.ContentBlock.ID, ToolName: f.ContentBlock.Name, ToolIndex: intPtr(f.Index)}, true, nil
 		}
+	case "content_block_stop":
+		return StreamEvent{Type: SEToolUseStop, ToolIndex: intPtr(f.Index)}, true, nil
 	case "content_block_delta":
 		switch f.Delta.Type {
 		case "text_delta":
@@ -282,7 +287,7 @@ func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool,
 		case "signature_delta":
 			return StreamEvent{Type: SEThinkingSignature, Text: f.Delta.Signature}, true, nil
 		case "input_json_delta":
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta.PartialJSON}, true, nil
+			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta.PartialJSON, ToolIndex: intPtr(f.Index)}, true, nil
 		}
 	case "message_delta":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: f.Delta.StopReason}
