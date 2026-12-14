@@ -282,23 +282,16 @@ func firstAudit(audits []*InterceptAudit) any {
 	return raw
 }
 
+func scanInterceptApprovalItem(rows *sql.Rows) (InterceptApprovalRow, error) {
+	var r InterceptApprovalRow
+	err := scanInterceptApprovalRow(rows, &r)
+	return r, err
+}
+
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)
 // joined with conversation and rule info.
 func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
-	rows, err := d.Query(approvalRowSelect+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []InterceptApprovalRow
-	for rows.Next() {
-		var r InterceptApprovalRow
-		if err := scanInterceptApprovalRow(rows, &r); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return queryList(d, scanInterceptApprovalItem, approvalRowSelect+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
 }
 
 // InterceptApprovalFilter combines exact filters with literal substring search.
@@ -343,20 +336,7 @@ func (d *DB) ListAllInterceptsPage(page, size int, filter InterceptApprovalFilte
 
 // ListTaskIntercepts returns all intercept_pending rows for a specific task (newest first).
 func (d *DB) ListTaskIntercepts(taskID string) ([]InterceptApprovalRow, error) {
-	rows, err := d.Query(approvalRowSelect+` WHERE ip.task_id=$1 ORDER BY ip.created_at DESC`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []InterceptApprovalRow
-	for rows.Next() {
-		var r InterceptApprovalRow
-		if err := scanInterceptApprovalRow(rows, &r); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return queryList(d, scanInterceptApprovalItem, approvalRowSelect+` WHERE ip.task_id=$1 ORDER BY ip.created_at DESC`, taskID)
 }
 
 // ListTaskInterceptsPage is the paginated variant of ListTaskIntercepts.

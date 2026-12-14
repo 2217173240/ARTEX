@@ -188,20 +188,9 @@ func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 
 // ListTools returns the whole tool catalog, ordered by key.
 func (d *DB) ListTools() ([]*Tool, error) {
-	rows, err := d.Query(`SELECT ` + toolCols + ` FROM tools ORDER BY key`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*Tool
-	for rows.Next() {
-		t, err := scanTool(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return queryList(d, func(rows *sql.Rows) (*Tool, error) {
+		return scanTool(rows)
+	}, `SELECT `+toolCols+` FROM tools ORDER BY key`)
 }
 
 // GetTool fetches one tool row (nil if absent).

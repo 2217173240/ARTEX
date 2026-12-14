@@ -782,3 +782,13 @@ func TestPool422FailsOverAndTripsTransiently(t *testing.T) {
 		t.Fatalf("422 must fail over as transient (1 fail, not immediately open): %+v", st)
 	}
 }
+
+func TestShouldFailoverNilContextDoesNotPanic(t *testing.T) {
+	t.Parallel()
+	if !shouldFailover(nil, errors.New("dial reset")) {
+		t.Fatal("expected nil-context transport error to fail over")
+	}
+	if shouldFailover(nil, context.Canceled) {
+		t.Fatal("expected nil-context context.Canceled not to fail over")
+	}
+}

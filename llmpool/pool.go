@@ -263,7 +263,7 @@ func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	var timeout interface{ LLMCallTimeout() bool }

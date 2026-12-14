@@ -162,7 +162,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "goal_edited":
 			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
 		case "finding":
-			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, WrapUntrustedData("intent_summary", intentSummary(ts, ev.IntentID)), WrapUntrustedData("worker_finding", ev.Detail)))
+			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, WrapUntrustedData("intent_summary", intentSummary(ts, ev.IntentID)), WrapUntrustedData("worker_finding", truncFinding(ev.Detail, findingTriggerRunes))))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -244,6 +244,18 @@ func truncOutput(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + " …（已截断，完整见 get_worker_output）"
+}
+
+// findingTriggerRunes caps the finding summary a planning trigger carries so a
+// worker reporting target-influenced evidence cannot flood the planner prompt.
+const findingTriggerRunes = 800
+
+func truncFinding(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + " …（已截断，完整见 list_findings）"
 }
 
 // renderGraphOverview folds the independently queried graph_overview into the

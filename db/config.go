@@ -95,20 +95,11 @@ func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile
 }
 
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileCols + ` FROM llm_profiles ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*LLMProfile
-	for rows.Next() {
+	return queryList(d, func(rows *sql.Rows) (*LLMProfile, error) {
 		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKeyHint, &p); err != nil {
-			return nil, err
-		}
-		out = append(out, &p)
-	}
-	return out, rows.Err()
+		err := scanProfile(rows, &p.APIKeyHint, &p)
+		return &p, err
+	}, `SELECT `+profileCols+` FROM llm_profiles ORDER BY id`)
 }
 
 // ActiveProfile returns the default (active) profile with its api key, or nil.
@@ -138,22 +129,13 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 // a request, so they never enter the chain. The ordering IS the policy — callers
 // walk the slice front to back.
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM llm_profiles
+	return queryList(d, func(rows *sql.Rows) (*LLMProfile, error) {
+		var p LLMProfile
+		err := scanProfile(rows, &p.APIKey, &p)
+		return &p, err
+	}, `SELECT `+profileColsKey+` FROM llm_profiles
 WHERE COALESCE(api_key,'') <> '' AND (is_default OR NOT pool_exclude)
 ORDER BY is_default DESC, priority DESC, id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*LLMProfile
-	for rows.Next() {
-		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
-			return nil, err
-		}
-		out = append(out, &p)
-	}
-	return out, rows.Err()
 }
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
