@@ -1,5 +1,5 @@
 round	date	upstream_repo	upstream_ref	author	license	scope	boundary_note
-R73	2026-12-17	BaaRai/ARTEX	PR#1602;PR#1620	evlskyy	AGPL-3.0	server/auth.go;auth_credentials_test.go	Tighten existing jwt.key permissions to 0600 only when group/other bits are set while preserving 0400 read-only mounts; omit absent SecretBox key files.
+R73	2026-12-17	BaaRai/ARTEX	PR#1602;PR#1620	evlskyy	AGPL-3.0	server/auth.go;auth_credentials_unix_test.go	Tighten existing jwt.key permissions to 0600 only when group/other bits are set while preserving 0400 read-only mounts; omit absent SecretBox key files.
 R73	2026-12-17	BaaRai/ARTEX	PR#1575	Bindles	AGPL-3.0	db/db.go;intercept_delete_rule_test.go	Enforce boundary-aware pattern on built-in critical directory deletion intercept rule with non-destructive seedDefaultInterceptRulesV6 backfill.
 R73	2026-12-17	mkilijanek/ARTEX	PR#533	mkilijanek	AGPL-3.0	server/engine.go;persist_done_fault_test.go	Check SetTaskStatus(TaskDone) error inside finishGoalMet before canceling worker execution or breaking plannerLoop.
 R73	2026-12-17	BaaRai/ARTEX	PR#1579	Bindles	AGPL-3.0	agent/openai_content_compat.go;provider.go;openai_content_compat*.go	Normalize OpenAI-compatible typed content chunk arrays into string content on JSON and SSE paths outside quotaAwareTransport.

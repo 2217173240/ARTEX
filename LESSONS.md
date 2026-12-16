@@ -65,7 +65,7 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 - **Status**: `PROMOTED -> L2:server/structural_invariants_test.go + internal/httpsecurity`
 - **Seen**: 9× (2026-11-05, 2026-11-19, 2026-11-24, 2026-11-27, 2026-12-03, 2026-12-05, 2026-12-07, 2026-12-10, 2026-12-17)
 - **Incidents**: `8760e89b`, `38b39a51`, `88b588b8`, `3548ccf4`, `1c84e646`, `f2ecb28d`, `49287145`
-- **Paired Eval / Fixture**: `server/traffic_proxy_mask_test.go` (traffic response), `server/auth_credentials_test.go` (`TestLoadOrCreateJWTKeyTightensLooseFileAndAcceptsOwnerOnly`), `cmd/artex/doctor_test.go` (database diagnostics), `server/llm_key_endpoint_test.go` (stored key binding), `mcphttp/client_url_test.go` (`TestParseMCPURLDoesNotEchoTheValue`), `server/structural_invariants_test.go` (`TestAllMCPSaveHandlersValidateHTTPURL`).
+- **Paired Eval / Fixture**: `server/traffic_proxy_mask_test.go` (traffic response), `server/auth_credentials_unix_test.go` (`TestLoadOrCreateJWTKeyTightensLooseFileAndAcceptsOwnerOnly`), `cmd/artex/doctor_test.go` (database diagnostics), `server/llm_key_endpoint_test.go` (stored key binding), `mcphttp/client_url_test.go` (`TestParseMCPURLDoesNotEchoTheValue`), `server/structural_invariants_test.go` (`TestAllMCPSaveHandlersValidateHTTPURL`).
 - **Ablation Trigger**: Remove manual credential-scrubbing reminders once redacted URL/secret wrapper types prevent raw credential serialization at compile time.
 
 ### [L-009] UI Narrow-Viewport Overflow, A11y & i18n Leaks
