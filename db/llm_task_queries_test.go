@@ -13,7 +13,7 @@ import (
 func ledgerQueryTestDB(t *testing.T) *DB {
 	t.Helper()
 	dsn := testpg.CreateTempDB(t, "ledger_query")
-	return &DB{testpg.OpenSQL(t, dsn)}
+	return &DB{DB: testpg.OpenSQL(t, dsn)}
 }
 
 func TestTokenByModelTaskIdentity(t *testing.T) {

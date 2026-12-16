@@ -419,7 +419,7 @@ func TestListCompanies(t *testing.T) {
 func companyListTestDB(t *testing.T) *DB {
 	t.Helper()
 	dsn := testpg.CreateTempDB(t, "company_list")
-	d := &DB{testpg.OpenSQL(t, dsn)}
+	d := &DB{DB: testpg.OpenSQL(t, dsn)}
 	d.SetMaxOpenConns(1)
 	if _, err := d.Exec(`SET timezone TO 'UTC'; SET statement_timeout TO '5s'`); err != nil {
 		t.Fatal(err)
