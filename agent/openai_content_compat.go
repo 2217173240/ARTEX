@@ -277,11 +277,7 @@ func transformOpenAISSEDataLines(lines [][]byte) []byte {
 	if !changed {
 		return joined
 	}
-	out := make([]byte, 0, len("data: ")+len(normalized)+len(eol))
-	out = append(out, "data: "...)
-	out = append(out, normalized...)
-	out = append(out, eol...)
-	return out
+	return bytes.Join([][]byte{[]byte("data: "), normalized, eol}, nil)
 }
 
 // openAIContentSSEBody transforms SSE events while keeping streaming
