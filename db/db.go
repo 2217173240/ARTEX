@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
 )
@@ -123,7 +124,10 @@ func ensureDatabase(dsn string) error {
 	var exists bool
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + strings.ReplaceAll(dbName, `"`, `""`) + `"`); err != nil {
+		if strings.ContainsRune(dbName, 0) {
+			return fmt.Errorf("create database %q: invalid database name", dbName)
+		}
+		if _, err := admin.Exec(`CREATE DATABASE ` + pgx.Identifier{dbName}.Sanitize()); err != nil {
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}

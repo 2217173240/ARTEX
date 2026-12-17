@@ -366,7 +366,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					if svcIP == "" {
 						svcIP = item.IP
 					}
-					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+					_ = t.as.AddAutoScopeWithReason(taskID, typ, item.Domain, item.URL, svcIP,
+						insertAssetsScopeReason(typ, id, t.ownerNode))
 				}
 			}
 

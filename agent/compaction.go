@@ -286,7 +286,9 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		}
 		replacement, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
 		if err != nil {
-			c.markBlockFailed(b)
+			if ctx.Err() == nil {
+				c.markBlockFailed(b)
+			}
 			return
 		}
 		if replacement == nil {
@@ -336,7 +338,9 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 		replacement, err := c.prepareBlock(ctx, ts, g, ch, nodeByID, cvers, generation)
 		if err != nil {
-			c.markBlockFailed(ch)
+			if ctx.Err() == nil {
+				c.markBlockFailed(ch)
+			}
 			continue
 		}
 		if replacement == nil {
@@ -450,7 +454,9 @@ func (c *Compactor) prepareBlock(ctx context.Context, ts *db.ExplorationStore, g
 	}
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
-		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
+		if ctx.Err() == nil {
+			log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
+		}
 		return nil, err
 	}
 	if ctx.Err() != nil {

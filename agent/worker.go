@@ -428,11 +428,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
 				// 唯一索引保证不会重复添加；重跑/重试同样是幂等 no-op。
 				// 资产覆盖度功能关闭时不再累积测试范围(分母)。
-				if coverageEnabled {
-					for _, a := range assets {
-						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
-					}
-				}
+				writeIntentAutoScope(as, taskID, intent.ID, assets, coverageEnabled)
 			}
 		}
 	}
@@ -600,4 +596,17 @@ func isUnproductiveNoop(reason harness.TerminalReason, err error, toolCalls int,
 		return reason == harness.ReasonModelError
 	}
 	return err == nil && reason == harness.ReasonCompleted
+}
+
+func writeIntentAutoScope(as *db.AssetStore, taskID, intentID int64, assets []*db.Asset, coverageEnabled bool) {
+	if as == nil || !coverageEnabled {
+		return
+	}
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		_ = as.AddAutoScopeWithReason(taskID, a.Type, a.Domain, a.URL, a.IP,
+			intentTargetScopeReason(a.Type, a.ID, intentID))
+	}
 }
