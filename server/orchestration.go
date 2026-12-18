@@ -233,7 +233,7 @@ func (s *Server) toolListTasks() actool.CoreTool {
 // orchestration agent can pick one for spawn_task's llm_profile. Never leaks keys.
 func (s *Server) toolListLLMProfiles() actool.CoreTool {
 	return roTool("list_llm_profiles",
-		"列出可用的 LLM 配置(profile)：id、名称、模型、格式、是否为当前激活配置。用 id 给 spawn_task 的 llm_profile_id 参数指定子任务专属 LLM（如侦察用便宜模型、利用用强模型）。不含 API Key。",
+		"列出可用的 LLM 配置(profile)：id、名称、模型、格式、是否为当前激活配置，以及引擎当前全局默认配置（engine: configured/format/model）。即使 profiles 为空，若通过环境变量配置了引擎，engine.configured 也为 true。用 id 给 spawn_task 的 llm_profile_id 参数指定子任务专属 LLM（如侦察用便宜模型、利用用强模型）。不含 API Key 等敏感信息。",
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			profs, err := s.m.pg.ListProfiles()
@@ -246,7 +246,7 @@ func (s *Server) toolListLLMProfiles() actool.CoreTool {
 					"id": p.ID, "name": p.Name, "model": p.Model, "format": p.Format, "is_active": p.IsDefault,
 				})
 			}
-			return jsonResult(map[string]any{"profiles": out})
+			return jsonResult(map[string]any{"profiles": out, "engine": s.globalEngineLLM()})
 		})
 }
 

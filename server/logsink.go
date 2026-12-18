@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -11,6 +13,9 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 )
+
+// Bound each log DB operation independently so slow/hung queries cannot stall startup or shutdown.
+const logDatabaseTimeout = 5 * time.Second
 
 // LogLine is one captured backend log entry exposed by the /api/logs endpoints.
 type LogLine struct {
@@ -54,7 +59,7 @@ func StartLogCapture() { log.SetOutput(logSink) }
 //     shows history immediately after restart.
 //  2. Starts an async goroutine that persists every subsequent log line to DB.
 func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
-	if pg == nil {
+	if pg == nil || ctx.Err() != nil {
 		return
 	}
 	s.dbOnce.Do(func() {
@@ -64,7 +69,12 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		s.mu.Unlock()
 
 		// Restore last 100 rows from DB → prepend to ring as history context.
-		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
+		readCtx, cancel := context.WithTimeout(ctx, logDatabaseTimeout)
+		logs, err := pg.RecentLogsContext(readCtx, 100)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(s.out, "[logsink] db restore: %s\n", logFailureReason(err))
+		} else if len(logs) > 0 {
 			s.mu.Lock()
 			restored := make([]LogLine, 0, len(logs))
 			for _, l := range logs {
@@ -87,34 +97,56 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		}
 
 		// Async writer: picks from channel and inserts into server_logs.
-		// Uses os.Stderr directly to report errors and avoids recursive log calls.
-		go func() {
-			for {
-				select {
-				case req, ok := <-ch:
-					if !ok {
-						return
-					}
-					id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
-					if err != nil {
-						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
-						continue
-					}
-					// Stamp DBID back into the ring entry so history pagination works.
-					s.mu.Lock()
-					for i := range s.ring {
-						if s.ring[i].Seq == req.seq {
-							s.ring[i].DBID = id
-							break
-						}
-					}
-					s.mu.Unlock()
-				case <-ctx.Done():
+		// Uses s.out directly to report errors and avoids recursive log calls.
+		go s.persistLogs(ctx, pg, ch)
+	})
+}
+
+func logFailureReason(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "failed"
+}
+
+func (s *logSinkT) persistLogs(ctx context.Context, pg *db.DB, ch <-chan dbWriteReq) {
+	defer func() {
+		s.mu.Lock()
+		s.dbCh = nil
+		s.mu.Unlock()
+	}()
+	for ctx.Err() == nil {
+		select {
+		case req, ok := <-ch:
+			if !ok {
+				return
+			}
+			writeCtx, cancel := context.WithTimeout(ctx, logDatabaseTimeout)
+			id, err := pg.InsertLogContext(writeCtx, req.ll.Level, req.ll.Tag, req.ll.Text)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
 					return
 				}
+				fmt.Fprintf(s.out, "[logsink] db write: %s seq=%d\n", logFailureReason(err), req.seq)
+				continue
 			}
-		}()
-	})
+			s.stampDBID(req.seq, id)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *logSinkT) stampDBID(seq, id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.ring {
+		if s.ring[i].Seq == seq {
+			s.ring[i].DBID = id
+			break
+		}
+	}
 }
 
 // Write implements io.Writer for the log package: one call per log.Printf line.

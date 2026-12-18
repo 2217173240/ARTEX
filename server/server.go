@@ -3248,9 +3248,9 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 		err  error
 	)
 	if before <= 0 {
-		rows, err = s.m.pg.RecentLogs(limit)
+		rows, err = s.m.pg.RecentLogsContext(r.Context(), limit)
 	} else {
-		rows, err = s.m.pg.ListLogsBefore(before, limit)
+		rows, err = s.m.pg.ListLogsBeforeContext(r.Context(), before, limit)
 	}
 	if err != nil {
 		writeErr(w, 500, "db: "+err.Error())
@@ -4326,6 +4326,25 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- utils ---
+
+type globalEngineLLM struct {
+	Configured bool   `json:"configured"`
+	Format     string `json:"format"`
+	Model      string `json:"model"`
+}
+
+func (s *Server) globalEngineLLM() globalEngineLLM {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if !s.llmOn {
+		return globalEngineLLM{}
+	}
+	return globalEngineLLM{
+		Configured: true,
+		Format:     s.llmCfg.Provider(),
+		Model:      s.llmCfg.Model,
+	}
+}
 
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

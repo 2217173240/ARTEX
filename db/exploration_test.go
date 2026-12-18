@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -329,4 +330,29 @@ func TestEdgesAreReturnedInKeyOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("EdgesTouching", touching)
+}
+
+func TestAddNodeAndRecordFindingRejectMissingAssetAnchors(t *testing.T) {
+	d := openTestDB(t)
+	task, err := d.CreateTask("anchor validation", "verify anchors", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.DeleteTask(task.ID) }()
+	es := d.Exploration(task.ExplorationID)
+	const missingAssetID = int64(987654321)
+
+	if _, err := es.AddNode(KindFact, map[string]any{"summary": "fact"}, 0, "confirmed", "worker", []int64{missingAssetID}); err == nil || !strings.Contains(err.Error(), "asset IDs do not exist") {
+		t.Fatalf("AddNode err = %v, want asset IDs do not exist", err)
+	}
+	if _, err := es.RecordFinding(t.Context(), RecordFindingInput{
+		TaskID:        task.ID,
+		ExplorationID: task.ExplorationID,
+		Name:          "missing anchor",
+		Severity:      "low",
+		Summary:       "test",
+		AssetIDs:      []int64{missingAssetID, missingAssetID},
+	}); err == nil || !strings.Contains(err.Error(), "asset IDs do not exist") {
+		t.Fatalf("RecordFinding err = %v, want asset IDs do not exist", err)
+	}
 }
