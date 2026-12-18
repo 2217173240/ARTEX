@@ -181,3 +181,42 @@ func TestTaskScopeIPLiteralDomainConsistency(t *testing.T) {
 		t.Fatalf("HostsByTaskWithSources = %v, want %q", hosts, ipLiteral)
 	}
 }
+
+func TestAddAutoScopeWithReason(t *testing.T) {
+	d, as, _ := testSetup(t)
+
+	task, err := d.CreateTask("auto scope reason", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+
+	if err := as.AddAutoScopeWithReason(task.ID, "subdomain", "first.example.test", "", "", "  first writer  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := as.AddAutoScopeWithReason(task.ID, "subdomain", "first.example.test", "", "", "second writer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := as.AddAutoScope(task.ID, "subdomain", "bare.example.test", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	// A later writer does not overwrite a row that already exists without a reason.
+	if err := as.AddAutoScopeWithReason(task.ID, "subdomain", "bare.example.test", "", "", "late writer"); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := as.ListTaskScope(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]TaskScope{}
+	for _, r := range rows {
+		got[r.Domain] = r
+	}
+	if r := got["first.example.test"]; r.Source != "auto" || r.Reason != "first writer" {
+		t.Fatalf("first.example.test = %+v, want source auto and reason %q", r, "first writer")
+	}
+	if r := got["bare.example.test"]; r.Source != "auto" || r.Reason != "" {
+		t.Fatalf("bare.example.test = %+v, want source auto and empty reason", r)
+	}
+}
