@@ -82,6 +82,8 @@ var workspaceDeniedPrefixes = []string{
 	"traffic/_blobs",
 	"traffic/_delete_staging",
 	"archives",
+	"transcripts",
+	"noa",
 }
 
 func workspaceReserved(name string, ancestors bool) bool {

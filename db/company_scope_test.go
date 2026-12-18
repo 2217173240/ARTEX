@@ -18,6 +18,15 @@ func TestParseScopeLine(t *testing.T) {
 		{"1.2.3.4", "ip", false},
 		{"10.0.0.0/8", "", true}, // over-broad IPv4 (< /16)
 		{"198.51.100.0/24", "cidr", false},
+		{"2001:db8::/32", "cidr", false},
+		{"2001:db8::/16", "", true},
+		{"::ffff:0.0.0.0/96", "", true},
+		{"::ffff:10.0.0.0/104", "", true},
+		{"0:0:0:0:0:ffff::/96", "", true},
+		{"::ffff:0.0.0.0/80", "", true},
+		{"::/32", "", true},
+		{"::/80", "", true},
+		{"::ffff:198.51.100.0/120", "cidr", false},
 		{"co.uk", "", true}, // bare public suffix
 		{"not a host", "", true},
 		{"1.2.3.1-1.2.3.9", "", true}, // ranges must be CIDR
@@ -45,6 +54,9 @@ func TestParseScopeLine(t *testing.T) {
 		if r.Kind != c.kind {
 			t.Errorf("ParseScopeLine(%q) kind=%q want %q", c.in, r.Kind, c.kind)
 		}
+	}
+	if r, err := ParseScopeLine("::ffff:198.51.100.0/120"); err != nil || r.Net != "198.51.100.0/24" {
+		t.Errorf("ParseScopeLine(IPv4-mapped /120) = (%+v, %v), want Net=198.51.100.0/24", r, err)
 	}
 }
 

@@ -293,6 +293,10 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		if f.Delta != "" {
 			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta}, true, nil
 		}
+	case "response.output_item.done":
+		if f.Item.Type == "function_call" {
+			return StreamEvent{Type: SEToolUseStop}, true, nil
+		}
 	case "response.completed", "response.incomplete":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}
 		if f.Response.IncompleteDetails != nil && f.Response.IncompleteDetails.Reason == "max_output_tokens" {
