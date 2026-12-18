@@ -70,9 +70,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-009] UI Narrow-Viewport Overflow, A11y & i18n Leaks
 - **Status**: `PROMOTED -> L2/L3:web/scripts/i18n-audit.mjs + web/biome.json + scripts/audit-ui-browser.sh`
-- **Seen**: 6× (2026-10-14, 2026-10-23, 2026-11-30, 2026-12-07, 2026-12-09)
+- **Seen**: 7× (2026-10-14, 2026-10-23, 2026-11-30, 2026-12-07, 2026-12-09, 2026-12-16)
 - **Incidents**: `52645d53`, `fa049e88`, `0f1d2ac9`, `6a8dbd61`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `web/scripts/i18n-audit.mjs` (English dictionary content), `scripts/audit-ui-browser.sh` (axe violations, horizontal overflow and Lighthouse score thresholds).
+- **Paired Eval / Fixture**: `web/scripts/i18n-audit.mjs` (English dictionary content), `scripts/audit-ui-browser.sh` (axe violations, horizontal overflow and Lighthouse score thresholds), `web/src/lib/logs-dedupe.test.mjs`, `web/src/lib/sidebar-shortcut.test.mjs`, `web/src/lib/table-pagination.test.mjs`.
 - **Ablation Trigger**: Ablate manual UI checklist prose in `docs/contracts/web-ui.md` once CI runs Biome 0-error, strict `i18n-audit.mjs`, and real rendered layout/IME/a11y assertions.
 
 ### [L-010] IPv6, Mapped IPv4, CIDR & Scope Normalization

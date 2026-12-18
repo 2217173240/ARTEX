@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { openEventStream } from "@/lib/event-stream";
 import { useI18n } from "@/lib/i18n";
+import { appendLiveLogLines } from "@/lib/logs-dedupe";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -68,11 +69,7 @@ export default function LogsPage() {
       rafRef.current = null;
       const batch = pendingLogsRef.current.splice(0);
       if (!batch.length) return;
-      setLines((prev) => {
-        const seen = new Set(prev.map((x) => x.seq));
-        const fresh = batch.filter((x) => !seen.has(x.seq) && (seen.add(x.seq), true));
-        return fresh.length ? [...prev, ...fresh].slice(-3000) : prev;
-      });
+      setLines((prev) => appendLiveLogLines(prev, batch));
     };
     const stream = openEventStream("/api/logs/stream?since=0", {
       onMessage: (e) => {
