@@ -323,10 +323,30 @@ func (s *Server) findingCaseTools() []actool.CoreTool {
 	out = append(out, s.toolCompleteFindingCaseReview())
 	return out
 }
+func (s *Server) ensureCaseToolTaskAccess(ctx context.Context, ownerTaskID *int64, write bool) error {
+	callerTask := s.callerTaskID(ctx)
+	if callerTask <= 0 {
+		return nil
+	}
+	task := s.m.ResolveTask(i64s(callerTask))
+	if task == nil {
+		return errors.New("当前任务不可用")
+	}
+	_, inherited, allowed := findingProvenanceInTask(task, ownerTaskID)
+	if !allowed {
+		return errors.New("当前任务不可访问其他任务的漏洞或归并组")
+	}
+	if write && inherited {
+		return errors.New("继承漏洞组只读，请到来源任务修改")
+	}
+	return nil
+}
+
 func (s *Server) performFindingCaseTool(ctx context.Context, name string, a findingCaseRequest) (any, error) {
 	if err := s.checkCaseReviewScope(ctx, name, a); err != nil {
 		return nil, err
 	}
+	callerTask := s.callerTaskID(ctx)
 	fid := parseProfileID(a.FindingID)
 	cid := parseProfileID(a.CaseID)
 	page := a.Page
@@ -335,6 +355,18 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 	}
 	switch name {
 	case "search_finding_duplicates":
+		if callerTask > 0 {
+			f, err := s.m.pg.FindingCaseSummary(fid)
+			if err != nil {
+				return nil, err
+			}
+			if f == nil {
+				return nil, errors.New("漏洞不存在")
+			}
+			if err := s.ensureCaseToolTaskAccess(ctx, f.TaskID, false); err != nil {
+				return nil, err
+			}
+		}
 		scope, err := s.historicalFindingReviewSelection(ctx)
 		if err != nil {
 			return nil, err
@@ -353,6 +385,9 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 		if f == nil {
 			return nil, errors.New("漏洞不存在")
 		}
+		if err := s.ensureCaseToolTaskAccess(ctx, f.TaskID, false); err != nil {
+			return nil, err
+		}
 		dto := s.caseFindingDTO(f)
 		cid, err := s.m.pg.FindingCaseID(f.ID)
 		if err != nil {
@@ -368,6 +403,9 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 		}
 		return map[string]any{"finding": dto, "finding_node_id": f.NodeID}, nil
 	case "merge_finding_records":
+		if callerTask > 0 && parseProfileID(a.TaskID) != callerTask {
+			return nil, errors.New("当前任务上下文不允许归并其他来源任务的漏洞；继承记录只读")
+		}
 		selected, err := s.caseReviewSelection(ctx)
 		if err != nil {
 			return nil, err
@@ -375,6 +413,9 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 		id, err := s.m.pg.MergeFindingCaseSelection(ctx, parseProfileID(a.TaskID), a.ids(), a.Title, a.Reason, "reporter", selected)
 		return map[string]string{"case_id": i64s(id)}, err
 	case "suggest_finding_merge":
+		if callerTask > 0 && parseProfileID(a.TaskID) != callerTask {
+			return nil, errors.New("当前任务上下文不允许建议其他来源任务的归并；继承记录只读")
+		}
 		ids := a.ids()
 		if len(ids) != 2 {
 			return nil, errors.New("疑似重复建议需要两条记录")
@@ -389,6 +430,9 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 		if c == nil {
 			return nil, errors.New("漏洞组不存在")
 		}
+		if err := s.ensureCaseToolTaskAccess(ctx, c.TaskID, false); err != nil {
+			return nil, err
+		}
 		fs, total, err := s.m.pg.FindingCaseMembers(cid, page, 20)
 		if err != nil {
 			return nil, err
@@ -400,6 +444,18 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 		}
 		return map[string]any{"case": c, "members": members, "total": total, "page": page, "page_size": 20}, nil
 	case "update_finding_case_report":
+		if callerTask > 0 {
+			c, err := s.m.pg.GetFindingCase(cid)
+			if err != nil {
+				return nil, err
+			}
+			if c == nil {
+				return nil, errors.New("漏洞组不存在")
+			}
+			if err := s.ensureCaseToolTaskAccess(ctx, c.TaskID, true); err != nil {
+				return nil, err
+			}
+		}
 		if err := validateUnifiedFindingReport(a.Report); err != nil {
 			return nil, err
 		}
