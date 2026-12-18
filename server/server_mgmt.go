@@ -2180,7 +2180,9 @@ func safeLLMTestTransport(rawBaseURL, rawProxy string) (*http.Transport, error) 
 	if proxyURL != nil {
 		allowLoopback = httpsecurity.IsExplicitLoopbackURL(proxyURL.String())
 	}
-	return httpsecurity.NewSafeTransport("llm", allowLoopback, proxyURL, false), nil
+	tr := httpsecurity.NewSafeTransport("llm", allowLoopback, proxyURL, false)
+	agent.ApplyLLMTransportTimeouts(tr)
+	return tr, nil
 }
 
 // guardModelConfig equips cfg with a dial-time SSRF-guarded HTTPTransport via

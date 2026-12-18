@@ -239,6 +239,10 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, fmt.Errorf("load the MITM CA: %w", err)
 	}
 
+	// Cancellation during teardown is not a proxy failure; without this the
+	// library's error branch would print a goroutine stack per cancelled
+	// request to stderr (proxy_log_quiet.go).
+	installProxyLogFilter()
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
 		SslInsecure: true,
