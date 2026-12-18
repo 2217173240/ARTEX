@@ -171,12 +171,12 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
 			}),
-		wrTool("record_finding_retest_result", "为当前复测会话保存唯一结论；原漏洞证据与报告保持不变。会话成功结束且结论为 fixed 时，系统自动将漏洞状态改为已修复；其他结论保留原状态。必须提供本次实际检查的证据，无法确认时写明阻塞原因。reproduced / fixed 结论建议同时填写 negative_control 记录等价正常对照请求/命令与输出。",
+		wrTool("record_finding_retest_result", "为当前复测会话保存唯一结论；原漏洞证据与报告保持不变。会话成功结束且结论为 fixed 时，系统自动将漏洞状态改为已修复；其他结论保留原状态。必须提供本次实际检查的证据，无法确认时写明阻塞原因。reproduced / fixed 结论必须填写 negative_control 记录等价正常对照请求/命令与输出，未提供将被拒绝；无法执行对照请使用 inconclusive。",
 			objSchema(map[string]any{
 				"verdict":          map[string]any{"type": "string", "enum": []string{"reproduced", "fixed", "inconclusive"}},
 				"summary":          strParam("本次复测结论摘要"),
 				"evidence":         strParam("Markdown：本次实际步骤、观察、对照、结论依据；无法确认则列出已检查内容和阻塞原因"),
-				"negative_control": strParam("可选（reproduced/fixed 建议提供）：等价正常/良性对照请求或命令及其实际输出，用于区分真实漏洞与通用错误或静态响应（最多 4000 字符）"),
+				"negative_control": strParam("reproduced 与 fixed 必填，inconclusive 可选：等价正常/良性对照请求或命令及其实际输出，用于区分真实漏洞与通用错误或静态响应（最多 4000 字符）"),
 			}, "verdict", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 				var a struct {
 					Verdict         string `json:"verdict"`
@@ -190,21 +190,13 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				if strings.TrimSpace(a.Evidence) == "" {
 					return actool.Errorf("evidence is required"), nil
 				}
-				neg := strings.TrimSpace(a.NegativeControl)
-				if len([]rune(neg)) > 4000 {
-					return actool.Errorf("negative_control exceeds maximum length of 4000 characters"), nil
-				}
-				evidence := a.Evidence
-				if neg != "" {
-					evidence = strings.TrimRight(evidence, "\r\n") + "\n\n### Equivalent negative control\n" + neg
-				}
-				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, a.Summary, evidence); err != nil {
+				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, a.Summary, a.Evidence, a.NegativeControl); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
 				return jsonResult(map[string]any{
 					"saved":                     true,
 					"verdict":                   a.Verdict,
-					"negative_control_recorded": neg != "",
+					"negative_control_recorded": strings.TrimSpace(a.NegativeControl) != "",
 				})
 			}),
 	}

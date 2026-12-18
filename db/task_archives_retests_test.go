@@ -24,7 +24,7 @@ func archiveRetestFixture(t *testing.T, d *DB) (*Task, *TaskArchive, *TaskArchiv
 	if started, err := d.StartFindingRetest(t.Context(), r.ID); err != nil || !started {
 		t.Fatalf("start: %v %v", started, err)
 	}
-	if err := d.RecordFindingRetestResult(t.Context(), c.ID, "reproduced", "completed summary", "immutable retest evidence"); err != nil {
+	if err := d.RecordFindingRetestResult(t.Context(), c.ID, "reproduced", "completed summary", "immutable retest evidence", "benign control request returned 200"); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.FinishFindingRetest(r.ID, "completed", ""); err != nil {

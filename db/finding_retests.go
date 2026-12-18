@@ -12,6 +12,13 @@ import (
 
 const FindingRetestAgentKey = "retester"
 
+// maxNegativeControlRunes bounds the control appended to retest evidence.
+const maxNegativeControlRunes = 4000
+
+// ErrRetestNegativeControlRequired rejects a conclusive verdict that has no
+// control check behind it.
+var ErrRetestNegativeControlRequired = errors.New("reproduced / fixed 结论必须填写 negative_control：请提供等价正常/良性对照请求或命令及其实际输出；若无法执行对照，请改用 inconclusive 并说明原因")
+
 var ErrRetestNotRunning = errors.New("本次复测已结束或尚未开始，请从漏洞详情发起新的复测")
 
 // FindingRetest is an immutable historical test once its conversation turn ends.
@@ -195,13 +202,25 @@ func (d *DB) StartFindingRetest(ctx context.Context, id int64) (bool, error) {
 
 // RecordFindingRetestResult never accepts a finding ID: ownership comes from the
 // runtime conversation. Identical retries are safe; a second verdict is refused.
-func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence string) error {
+// A reproduced or fixed verdict requires a negative control, which is stored as
+// a section of the evidence.
+func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence, negativeControl string) error {
 	if verdict != "reproduced" && verdict != "fixed" && verdict != "inconclusive" {
 		return errors.New("verdict 必须为 reproduced / fixed / inconclusive")
 	}
 	summary, evidence = strings.TrimSpace(summary), strings.TrimSpace(evidence)
 	if summary == "" || evidence == "" {
 		return errors.New("summary 与 evidence 不能为空；无法确认时说明实际检查及阻塞原因")
+	}
+	negativeControl = strings.TrimSpace(negativeControl)
+	if negativeControl == "" && verdict != "inconclusive" {
+		return ErrRetestNegativeControlRequired
+	}
+	if len([]rune(negativeControl)) > maxNegativeControlRunes {
+		return fmt.Errorf("negative_control exceeds maximum length of %d characters", maxNegativeControlRunes)
+	}
+	if negativeControl != "" {
+		evidence += "\n\n### Equivalent negative control\n" + negativeControl
 	}
 	if len(summary) > 16000 || len(evidence) > 128000 {
 		return errors.New("复测结论过长（summary ≤ 16KB，evidence ≤ 128KB）")
