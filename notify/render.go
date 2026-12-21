@@ -70,10 +70,15 @@ func TruncateRunes(s string, max int) string {
 // 不做标签配平（补全 </b> 之类）：Telegram 的 HTML 解析器会自动闭合未闭合标签，
 // 而自己实现配平要处理属性里的引号、注释、自闭合标签，复杂度与收益不成比例。
 func TruncateHTML(s string, max int) string {
-	if max <= 0 || len([]rune(s)) <= max {
+	runes := []rune(s)
+	if max <= 0 || len(runes) <= max {
 		return s
 	}
-	cut := TruncateRunes(s, max)
+	suffix := ellipsis
+	if max <= 1 {
+		suffix = ""
+	}
+	cut := string(runes[:max-utf8.RuneCountInString(suffix)])
 	// 尾部若是 `<` 开头的残片（最后出现 `<` 之后没有 `>`），退回 `<` 之前。
 	if lt := strings.LastIndex(cut, "<"); lt >= 0 && !strings.Contains(cut[lt:], ">") {
 		cut = cut[:lt]
@@ -84,7 +89,7 @@ func TruncateHTML(s string, max int) string {
 	if amp := strings.LastIndex(cut, "&"); amp >= 0 && !strings.Contains(cut[amp:], ";") {
 		cut = cut[:amp]
 	}
-	return cut
+	return cut + suffix
 }
 
 // packItemCount 计算在预算内能**完整**放下多少条，供汇总消息按整条打包。
