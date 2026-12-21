@@ -79,15 +79,19 @@ func TruncateHTML(s string, max int) string {
 		suffix = ""
 	}
 	cut := string(runes[:max-utf8.RuneCountInString(suffix)])
-	// 尾部若是 `<` 开头的残片（最后出现 `<` 之后没有 `>`），退回 `<` 之前。
-	if lt := strings.LastIndex(cut, "<"); lt >= 0 && !strings.Contains(cut[lt:], ">") {
-		cut = cut[:lt]
-	}
-	// 尾部若是被切断的 HTML 实体（如 `&amp;` 被切成 `&amp`），同样要退回去。
-	// 实体残片在一个只认实体的解析器里可能让**整条消息**被拒收——一条超过
-	// 长度上限的汇总消息本来就常见，不值得为此丢掉整条通知。
-	if amp := strings.LastIndex(cut, "&"); amp >= 0 && !strings.Contains(cut[amp:], ";") {
-		cut = cut[:amp]
+	// Loop until stable: stripping a trailing entity can expose an unclosed `<`,
+	// and stripping a trailing tag can expose an unclosed `&`.
+	for {
+		prev := len(cut)
+		if lt := strings.LastIndex(cut, "<"); lt >= 0 && !strings.Contains(cut[lt:], ">") {
+			cut = cut[:lt]
+		}
+		if amp := strings.LastIndex(cut, "&"); amp >= 0 && !strings.Contains(cut[amp:], ";") {
+			cut = cut[:amp]
+		}
+		if len(cut) == prev {
+			break
+		}
 	}
 	return cut + suffix
 }

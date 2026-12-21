@@ -46,9 +46,11 @@ type Registry struct {
 	m  map[int64]*State
 
 	// persist / forget mirror state to the DB so a cooling-off window survives a
-	// restart. Both may be nil (no DB); both are called off the hot path.
-	persist func(id int64, st State)
-	forget  func(id int64)
+	// restart. Both may be nil (no DB); persistMu serializes DB writes without
+	// holding mu during I/O, re-reading the latest state before emitting.
+	persistMu sync.Mutex
+	persist   func(id int64, st State)
+	forget    func(id int64)
 
 	// softTrip / cooldown are the operator-set overrides (0 = use the built-in
 	// default / ladder). They live here rather than being read per failure because
@@ -81,6 +83,9 @@ func (r *Registry) tripAfter() int {
 func (r *Registry) coolFor(trips int) time.Duration {
 	if r.cooldown > 0 {
 		return r.cooldown
+	}
+	if trips <= 0 {
+		return backoff[0]
 	}
 	if trips-1 < len(backoff) {
 		return backoff[trips-1]
@@ -124,11 +129,8 @@ func (r *Registry) Pass(id int64) {
 		return // already clean — nothing to write
 	}
 	delete(r.m, id)
-	forget := r.forget
 	r.mu.Unlock()
-	if forget != nil {
-		forget(id)
-	}
+	r.syncState(id)
 }
 
 // Trip records a failed call. hard=true marks a deterministic failure (no credit,
@@ -152,12 +154,8 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
 	}
-	snap := *st
-	persist := r.persist
 	r.mu.Unlock()
-	if persist != nil {
-		persist(id, snap)
-	}
+	r.syncState(id)
 	return tripped
 }
 
@@ -165,8 +163,31 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 func (r *Registry) Reset(id int64) {
 	r.mu.Lock()
 	delete(r.m, id)
-	forget := r.forget
 	r.mu.Unlock()
+	r.syncState(id)
+}
+
+func (r *Registry) syncState(id int64) {
+	if r.persist == nil && r.forget == nil {
+		return
+	}
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
+	r.mu.Lock()
+	st := r.m[id]
+	var snap State
+	has := st != nil
+	if has {
+		snap = *st
+	}
+	persist, forget := r.persist, r.forget
+	r.mu.Unlock()
+	if has {
+		if persist != nil {
+			persist(id, snap)
+		}
+		return
+	}
 	if forget != nil {
 		forget(id)
 	}

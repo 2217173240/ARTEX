@@ -85,15 +85,17 @@ const (
 	microClearedMessage   = "[Old tool result content cleared]" // == claude-code TIME_BASED_MC_CLEARED_MESSAGE
 	microKeepRecent       = 5                                   // == claude-code KEEP_RECENT (compactable results kept)
 	toolResultGrowthGuess = 15000                               // == claude-code TOOL_RESULT_GROWTH_ESTIMATE
-	maxAutoCompactFails   = 3                                   // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+	maxAutoCompactFails    = 3 // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+	autoCompactCooldown    = 5 // skipped auto-compact attempts before half-open retry
 )
 
 // Compactor applies the strategy. Construct with New.
 type Compactor struct {
-	cfg       Config
-	summarize Summarizer
-	failures  int
-	tripped   bool
+	cfg          Config
+	summarize    Summarizer
+	failures     int
+	tripped      bool
+	cooldownLeft int
 }
 
 // New builds a Compactor. summarize may be nil to disable AutoCompact.
@@ -130,7 +132,13 @@ func (c *Compactor) autoThreshold() int {
 	if c.cfg.Cap > 0 {
 		return c.cfg.Cap
 	}
-	return c.effectiveWindow() - c.buffer()
+	if th := c.effectiveWindow() - c.buffer(); th > 0 {
+		return th
+	}
+	if ew := c.effectiveWindow(); ew > 0 {
+		return max(ew*8/10, 1)
+	}
+	return max(c.cfg.ContextWindow*8/10, 1)
 }
 func (c *Compactor) microThreshold() int {
 	if c.cfg.Cap > 0 {
@@ -323,9 +331,11 @@ func (c *Compactor) isCompactableBlock(b llm.ContentBlock) bool {
 // recent microKeepRecent, returning the (possibly new) message slice and whether
 // anything changed. It is non-destructive: a cleared result can be re-read.
 func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
-	// Collect compactable tool_use ids in encounter order.
+	// Only inspect messages after the last compact boundary so clearing stale
+	// pre-boundary history never discards accurate lastInputTokens in Pre.
+	start := llm.LastBoundaryIndex(msgs) + 1
 	var ids []string
-	for _, m := range msgs {
+	for _, m := range msgs[start:] {
 		for _, b := range m.Content {
 			if b.Type == llm.BlockToolUse && c.isCompactableBlock(b) {
 				ids = append(ids, b.ID)
@@ -341,7 +351,7 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 	}
 	changed := false
 	out := append([]llm.Message(nil), msgs...)
-	for i := range out {
+	for i := start; i < len(out); i++ {
 		var nc []llm.ContentBlock
 		for j, b := range out[i].Content {
 			if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] && !isCleared(b.Content) {
@@ -369,8 +379,14 @@ func isCleared(blocks []llm.ContentBlock) bool {
 // --- AutoCompact: non-destructive boundary + summary ---
 
 func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok int, trigger string) ([]llm.Message, bool) {
-	if c.summarize == nil || c.tripped {
+	if c.summarize == nil {
 		return msgs, false
+	}
+	if c.tripped && trigger != "reactive" {
+		if c.cooldownLeft > 0 {
+			c.cooldownLeft--
+			return msgs, false
+		}
 	}
 	start, tailStart := c.workingBounds(msgs)
 	if tailStart <= start {
@@ -383,12 +399,15 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok 
 	summary, err := c.summarize(ctx, toSummarize)
 	if err != nil {
 		c.failures++
-		if c.failures >= maxAutoCompactFails {
+		if c.failures >= maxAutoCompactFails || c.tripped {
 			c.tripped = true
+			c.cooldownLeft = autoCompactCooldown
 		}
 		return msgs, false
 	}
 	c.failures = 0
+	c.tripped = false
+	c.cooldownLeft = 0
 
 	// Skill instructions in the summarized head are lossy in the prose summary, so
 	// re-inject the latest invocation of each skill verbatim just after the summary

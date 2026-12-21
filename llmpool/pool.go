@@ -243,14 +243,6 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 	return out
 }
 
-// statusOf returns the HTTP status carried by err, or 0 if it isn't one. Typed
-// provider errors (*llm.APIError) carry it structurally; llm.Classify owns the
-// single fallback for third-party wrappers that flattened the chain to text.
-func statusOf(err error) int {
-	status, _ := llm.Classify(err)
-	return status
-}
-
 // shouldFailover reports whether err justifies trying the next profile.
 //
 // Never fails over on context cancellation — that's the user stopping a task or a
@@ -273,11 +265,15 @@ func shouldFailover(ctx context.Context, err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	switch code := statusOf(err); {
+	code, kind := llm.Classify(err)
+	if kind == llm.KindContextOverflow {
+		return false
+	}
+	switch {
 	case code == 0:
 		return true // no status → transport-level failure (reset / DNS / timeout)
 	case code == 400:
-		return isContentPolicyRefusal(err)
+		return kind == llm.KindContentPolicy
 	case code == 422:
 		// Upstream gateways (e.g. axonhub invalid_model_error) use 422 for
 		// unavailable models, which is profile-specific; handled as transient
@@ -309,7 +305,11 @@ func IsContentPolicyRefusal(err error) bool { return isContentPolicyRefusal(err)
 // keep failing until a human fixes it) rather than transient. Hard failures open
 // the breaker on the first occurrence.
 func isHardFailure(err error) bool {
-	switch statusOf(err) {
+	code, kind := llm.Classify(err)
+	if kind == llm.KindQuotaExhausted {
+		return true
+	}
+	switch code {
 	case 401, 402, 403, 404:
 		return true
 	}

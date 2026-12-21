@@ -27,6 +27,7 @@ type toolStatus int
 
 const (
 	stQueued toolStatus = iota
+	stWaitingSem
 	stExecuting
 	stCompleted
 	stYielded
@@ -69,7 +70,7 @@ func (e *streamExec) add(block llm.ContentBlock) {
 // canStartLocked reports whether a tool with the given safety may start now.
 func (e *streamExec) canStartLocked(safe bool) bool {
 	for _, t := range e.tools {
-		if t.status == stExecuting && (!safe || !t.safe) {
+		if (t.status == stWaitingSem || t.status == stExecuting) && (!safe || !t.safe) {
 			return false
 		}
 	}
@@ -90,7 +91,7 @@ func (e *streamExec) processQueue() {
 			continue
 		}
 		if e.canStartLocked(t.safe) {
-			t.status = stExecuting
+			t.status = stWaitingSem
 			start = append(start, t)
 		} else if !t.safe {
 			break
@@ -109,6 +110,13 @@ func (e *streamExec) run(t *tracked) {
 		return
 	}
 	defer func() { <-e.l.sem }()
+	e.mu.Lock()
+	if t.status == stYielded || e.ctx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
+	t.status = stExecuting
+	e.mu.Unlock()
 	res, extra := e.l.execOne(e.ctx, t.block, func(p tool.ProgressInfo) {
 		e.mu.Lock()
 		if t.status != stYielded {
@@ -168,7 +176,7 @@ func (e *streamExec) pending() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, t := range e.tools {
-		if t.status == stQueued || t.status == stExecuting {
+		if t.status == stQueued || t.status == stWaitingSem || t.status == stExecuting {
 			return true
 		}
 	}
@@ -220,7 +228,7 @@ func (e *streamExec) drainSynthetic(msg string) bool {
 		}
 		receipt := msg
 		t.disposition = ToolResultInterrupted
-		if t.status == stQueued {
+		if t.status == stQueued || t.status == stWaitingSem {
 			receipt = "tool was not invoked: execution interrupted while queued"
 			t.disposition = ToolResultNotInvoked
 		}

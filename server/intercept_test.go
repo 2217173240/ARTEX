@@ -54,3 +54,43 @@ func TestStreamCollectTextLeavesThinkingUnset(t *testing.T) {
 		t.Fatalf("CompletionRequest.Temperature = %v, want nil", prov.got.Temperature)
 	}
 }
+
+func TestValidateInterceptRuleReqBoundsTimeoutSeconds(t *testing.T) {
+	t.Parallel()
+	base := interceptRuleReq{
+		Name:        "ask rule",
+		MatchTarget: "tool_name",
+		MatchType:   "string",
+		Pattern:     "Bash",
+		Action:      "ask",
+	}
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		secs    int
+		wantErr bool
+	}{
+		{"disabled zero", false, 0, false},
+		{"enabled lower bound", true, 1, false},
+		{"enabled upper bound", true, 86400, false},
+		{"enabled zero rejected", true, 0, true},
+		{"enabled negative rejected", true, -5, true},
+		{"enabled over max rejected", true, 86401, true},
+		{"enabled int64 overflow rejected", true, 9223372037, true},
+		{"disabled negative rejected", false, -1, true},
+		{"disabled int64 overflow rejected", false, 9223372037, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := base
+			req.TimeoutEnabled = tc.enabled
+			req.TimeoutSeconds = tc.secs
+			err := validateInterceptRuleReq(req)
+			if tc.wantErr && err == nil {
+				t.Fatalf("validateInterceptRuleReq(enabled=%v, secs=%d) = nil, want error", tc.enabled, tc.secs)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("validateInterceptRuleReq(enabled=%v, secs=%d) unexpected error: %v", tc.enabled, tc.secs, err)
+			}
+		})
+	}
+}

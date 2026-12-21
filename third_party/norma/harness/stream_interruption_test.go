@@ -426,3 +426,63 @@ func TestInterruptedReceiptCannotBeOverwritten(t *testing.T) {
 		t.Fatalf("late return overwrote terminal receipt: %+v", trackedCall)
 	}
 }
+
+func TestCancelWhileWaitingForSemaphoreYieldsNotInvoked(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	probe := tool.Build(tool.Spec{
+		Name:   "probe",
+		Schema: map[string]any{"type": "object"},
+		Concurrent: func(json.RawMessage) bool {
+			return true
+		},
+		Run: func(ctx context.Context, _ json.RawMessage, tc *tool.ToolContext) (tool.Result, error) {
+			calls.Add(1)
+			if tc.ToolUseID == "first" {
+				close(started)
+				<-release
+			}
+			return tool.Text("ok"), nil
+		},
+	})
+	l := &loop{
+		ctx:     t.Context(),
+		toolCtx: t.Context(),
+		in:      QueryInput{Tools: tool.NewRegistry(probe), PermissionMode: permission.ModeBypass},
+		sem:     make(chan struct{}, 1),
+		yield:   func(Event, error) bool { return true },
+	}
+	e := newStreamExec(l)
+	defer e.cancel()
+
+	e.add(llm.ContentBlock{Type: llm.BlockToolUse, ID: "first", Name: "probe", Input: []byte(`{}`)})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first tool did not start")
+	}
+
+	// Second safe tool passes exclusivity and blocks waiting for e.l.sem.
+	e.add(llm.ContentBlock{Type: llm.BlockToolUse, ID: "second", Name: "probe", Input: []byte(`{}`)})
+	time.Sleep(20 * time.Millisecond)
+
+	e.cancel()
+	if !e.drainSynthetic("tool execution interrupted; outcome unknown") {
+		t.Fatal("unexpected consumer stop")
+	}
+	close(release)
+	time.Sleep(20 * time.Millisecond)
+
+	e.mu.Lock()
+	first, second := e.tools[0], e.tools[1]
+	e.mu.Unlock()
+	if first.disposition != ToolResultInterrupted {
+		t.Fatalf("running tool disposition = %q, want interrupted", first.disposition)
+	}
+	if second.disposition != ToolResultNotInvoked {
+		t.Fatalf("tool blocked waiting for semaphore disposition = %q, want not_invoked", second.disposition)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected only first tool to execute, calls=%d", calls.Load())
+	}
+}

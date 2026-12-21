@@ -184,3 +184,23 @@ func TestTruncateHTMLMarksEveryCut(t *testing.T) {
 		t.Fatalf("a string within the limit must be returned as-is, got %q", got)
 	}
 }
+
+func TestTruncateHTMLNestedTagAndEntityDoNotReopen(t *testing.T) {
+	cases := []struct {
+		s   string
+		max int
+	}{
+		{"<a href='x&y'>zz", 15},
+		{"&<b;xx", 5},
+		{"<a href='&amp;x'>ok</a>tail", 14},
+	}
+	for _, c := range cases {
+		got := TruncateHTML(c.s, c.max)
+		if lt := strings.LastIndex(got, "<"); lt >= 0 && !strings.Contains(got[lt:], ">") {
+			t.Fatalf("TruncateHTML(%q, %d) = %q left unclosed tag", c.s, c.max, got)
+		}
+		if amp := strings.LastIndex(got, "&"); amp >= 0 && !strings.Contains(got[amp:], ";") {
+			t.Fatalf("TruncateHTML(%q, %d) = %q left unclosed entity", c.s, c.max, got)
+		}
+	}
+}
