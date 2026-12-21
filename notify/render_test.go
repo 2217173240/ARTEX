@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"math/rand"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -202,5 +203,118 @@ func TestTruncateHTMLNestedTagAndEntityDoNotReopen(t *testing.T) {
 		if amp := strings.LastIndex(got, "&"); amp >= 0 && !strings.Contains(got[amp:], ";") {
 			t.Fatalf("TruncateHTML(%q, %d) = %q left unclosed entity", c.s, c.max, got)
 		}
+	}
+}
+
+func truncateHTMLReference(s string, max int) string {
+	runes := []rune(s)
+	if max <= 0 || len(runes) <= max {
+		return s
+	}
+	suffix := ellipsis
+	if max <= 1 {
+		suffix = ""
+	}
+	cut := string(runes[:max-utf8.RuneCountInString(suffix)])
+	for {
+		prev := len(cut)
+		if lt := strings.LastIndex(cut, "<"); lt >= 0 && !strings.Contains(cut[lt:], ">") {
+			cut = cut[:lt]
+		}
+		if amp := strings.LastIndex(cut, "&"); amp >= 0 && !strings.Contains(cut[amp:], ";") {
+			cut = cut[:amp]
+		}
+		if len(cut) == prev {
+			break
+		}
+	}
+	return cut + suffix
+}
+
+func TestTruncateHTMLEquivalenceEdgeCases(t *testing.T) {
+	inputs := []string{
+		"",
+		"a",
+		"ab",
+		"abc",
+		"<",
+		"&",
+		"<>",
+		"&;",
+		"<a href='x&y'>zz",
+		"&<b;xx",
+		"<a href='&amp;x'>ok</a>tail",
+		"中文测试<b>加粗</b>&amp;结尾",
+		"🔴🟠🟡<b>😀</b>&lt;✅&gt;",
+		"\xff\xfe<a href='x'>z",
+		"a\xc3b<c&d;e",
+		"\xe2\x82<tag>&amp;end",
+		"ok\x80\x80tail&more",
+		"valid\xef\xbf\xbdrepl&ent;",
+		"\xff<b&c>d",
+		"x;y&z<w>v",
+		"prefix&<tag>middle&end",
+		"<" + strings.Repeat("a", 50) + ">" + strings.Repeat("&", 50),
+	}
+	maxes := []int{-5, -1, 0, 1, 2, 3, 4, 5, 8, 14, 15, 20, 60, 120}
+	for _, s := range inputs {
+		for _, m := range maxes {
+			want := truncateHTMLReference(s, m)
+			got := TruncateHTML(s, m)
+			if got != want {
+				t.Fatalf("TruncateHTML(%q, %d) = %q, want %q", s, m, got, want)
+			}
+		}
+	}
+}
+
+func TestTruncateHTMLBruteForceEquivalence(t *testing.T) {
+	alpha := []string{"<", ">", "&", ";", "a", "中", "😀"}
+	var check func(cur string, depth int)
+	check = func(cur string, depth int) {
+		for m := 0; m <= depth+2; m++ {
+			want := truncateHTMLReference(cur, m)
+			got := TruncateHTML(cur, m)
+			if got != want {
+				t.Fatalf("TruncateHTML(%q, %d) = %q, want %q", cur, m, got, want)
+			}
+		}
+		if depth == 5 {
+			return
+		}
+		for _, tok := range alpha {
+			check(cur+tok, depth+1)
+		}
+	}
+	check("", 0)
+
+	// Deterministic random cases including invalid UTF-8 bytes and valid U+FFFD.
+	fuzzAlpha := []string{"<", ">", "&", ";", "a", "中", "😀", "\xff", "\x80", "\xc3", "\xe2", "\xef\xbf\xbd"}
+	rng := rand.New(rand.NewSource(42))
+	for i := 0; i < 2000; i++ {
+		n := rng.Intn(24) + 1
+		var b strings.Builder
+		for j := 0; j < n; j++ {
+			b.WriteString(fuzzAlpha[rng.Intn(len(fuzzAlpha))])
+		}
+		s := b.String()
+		maxRunes := utf8.RuneCountInString(s)
+		for _, m := range []int{-1, 0, 1, 2, rng.Intn(maxRunes + 3)} {
+			want := truncateHTMLReference(s, m)
+			got := TruncateHTML(s, m)
+			if got != want {
+				t.Fatalf("random case %d TruncateHTML(%q, %d) = %q, want %q", i, s, m, got, want)
+			}
+		}
+	}
+}
+
+func TestTruncateHTMLAdversarial8KB(t *testing.T) {
+	prefix := "<" + strings.Repeat("a", 8192) + ">"
+	s := prefix + strings.Repeat("&", 8192) + "Z"
+	got := TruncateHTML(s, 16385)
+	want := prefix + ellipsis
+	if got != want {
+		t.Fatalf("TruncateHTML(adversarial 8KB) len=%d, want len=%d", len(got), len(want))
 	}
 }
