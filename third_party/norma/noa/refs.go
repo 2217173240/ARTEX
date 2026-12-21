@@ -3,12 +3,8 @@ package noa
 import (
 	"fmt"
 	"maps"
-	"regexp"
-	"strconv"
 	"strings"
 )
-
-var refPattern = regexp.MustCompile(`^m0*(\d{1,5})$`)
 
 // IndexToRef renders a 1-based index as mNNNNN. Out-of-range input is a
 // programming error and yields "".
@@ -23,12 +19,29 @@ func IndexToRef(index int) string {
 // upper case, and missing zero padding (m5 == m00005). Returns ok=false for
 // anything else.
 func RefToIndex(ref string) (int, bool) {
-	m := refPattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(ref)))
-	if m == nil {
+	s := strings.TrimSpace(ref)
+	if len(s) < 2 || (s[0] != 'm' && s[0] != 'M') {
 		return 0, false
 	}
-	n, err := strconv.Atoi(m[1])
-	if err != nil || n < MinRefIndex || n > MaxRefIndex {
+	i := 1
+	for i < len(s) && s[i] == '0' {
+		i++
+	}
+	if i == len(s) {
+		return 0, false // all zeros (e.g. m0, m00000)
+	}
+	n := 0
+	for ; i < len(s); i++ {
+		b := s[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = n*10 + int(b-'0')
+		if n > MaxRefIndex {
+			return 0, false
+		}
+	}
+	if n < MinRefIndex {
 		return 0, false
 	}
 	return n, true

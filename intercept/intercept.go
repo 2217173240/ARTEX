@@ -84,10 +84,11 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	return f
 }
 
-// compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
+// compiledRule is an InterceptRule with the regex and config digest pre-computed.
 type compiledRule struct {
 	db.InterceptRule
-	re *regexp.Regexp
+	re           *regexp.Regexp
+	configDigest string
 }
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
@@ -199,7 +200,11 @@ func (i *Interceptor) cacheLocked(rules []db.InterceptRule, names []string) {
 		if !r.Enabled {
 			continue
 		}
-		cr := compiledRule{InterceptRule: r}
+		configJSON, _ := json.Marshal(r)
+		cr := compiledRule{
+			InterceptRule: r,
+			configDigest:  digestInput(configJSON),
+		}
 		if r.MatchType == "regex" {
 			re, err := regexp.Compile(r.Pattern)
 			if err != nil {
@@ -608,15 +613,21 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool, erro
 	if err != nil {
 		return Decision{}, false, err
 	}
+	cache := matchInputCache{toolName: toolName, raw: input}
 	for _, r := range rules {
-		if ruleMatches(r, toolName, input) {
+		if ruleMatchesCached(r, &cache) {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
 			}
-			configJSON, _ := json.Marshal(r.InterceptRule)
+			digest := r.configDigest
+			if digest == "" {
+				configJSON, _ := json.Marshal(r.InterceptRule)
+				digest = digestInput(configJSON)
+			}
 			return Decision{
-				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+				RuleName:       r.Name,
+				ConfigDigest:   digest,
 				Action:         r.Action,
 				Message:        msg,
 				RuleID:         r.ID,
@@ -637,30 +648,131 @@ func isWorkspaceFileEditTool(toolName string) bool {
 	return false
 }
 
+type jsonStringLeaf struct {
+	raw       []byte // non-nil when pure ASCII without escapes (zero-copy slice of input)
+	unescaped string // decoded string when escapes or non-ASCII bytes are present
+}
+
+type matchInputCache struct {
+	toolName   string
+	raw        []byte
+	rawStr     string
+	hasRawStr  bool
+	jsonParsed bool
+	jsonValid  bool
+	jsonLeaves []jsonStringLeaf
+}
+
+func (c *matchInputCache) toolInputString() string {
+	if !c.hasRawStr {
+		c.rawStr = string(c.raw)
+		c.hasRawStr = true
+	}
+	return c.rawStr
+}
+
+func (c *matchInputCache) decodedJSONStrings() ([]jsonStringLeaf, bool) {
+	if !c.jsonParsed {
+		c.jsonParsed = true
+		if json.Valid(c.raw) {
+			c.jsonValid = true
+			c.jsonLeaves = extractJSONStringValues(c.raw)
+		}
+	}
+	return c.jsonLeaves, c.jsonValid
+}
+
+// extractJSONStringValues scans already-validated JSON (guaranteed by json.Valid)
+// and collects only string value leaves, excluding object keys. Pure-ASCII
+// unescaped strings are referenced zero-copy; escaped or non-ASCII strings go
+// through encoding/json.Unmarshal to preserve exact escape and UTF-8 handling.
+func extractJSONStringValues(data []byte) []jsonStringLeaf {
+	var leaves []jsonStringLeaf
+	var stack [16]bool
+	inObjStack := stack[:0]
+	expectKey := false
+
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '{':
+			inObjStack = append(inObjStack, true)
+			expectKey = true
+		case '[':
+			inObjStack = append(inObjStack, false)
+			expectKey = false
+		case '}', ']':
+			if len(inObjStack) > 0 {
+				inObjStack = inObjStack[:len(inObjStack)-1]
+			}
+			expectKey = false
+		case ',':
+			expectKey = len(inObjStack) > 0 && inObjStack[len(inObjStack)-1]
+		case ':':
+			expectKey = false
+		case '"':
+			start := i + 1
+			needsDecode := false
+			j := start
+			for j < len(data) {
+				b := data[j]
+				if b == '"' {
+					break
+				}
+				if b == '\\' {
+					needsDecode = true
+					j += 2
+					continue
+				}
+				if b >= 0x80 {
+					needsDecode = true
+				}
+				j++
+			}
+			if !expectKey {
+				if !needsDecode {
+					leaves = append(leaves, jsonStringLeaf{raw: data[start:j]})
+				} else {
+					var s string
+					if err := json.Unmarshal(data[i:j+1], &s); err == nil {
+						leaves = append(leaves, jsonStringLeaf{unescaped: s})
+					}
+				}
+			}
+			i = j
+		}
+	}
+	return leaves
+}
+
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	cache := matchInputCache{toolName: toolName, raw: input}
+	return ruleMatchesCached(r, &cache)
+}
+
+func ruleMatchesCached(r compiledRule, c *matchInputCache) bool {
 	// Built-in [内置] tool_input patterns target destructive shell/DB/HTTP
 	// actions and would falsely block reports or PoCs written with file-editing
 	// tools; custom user rules and the LLM judge still apply to file edits.
-	if strings.HasPrefix(r.Name, "[内置]") && r.MatchTarget == "tool_input" && isWorkspaceFileEditTool(toolName) {
+	if strings.HasPrefix(r.Name, "[内置]") && r.MatchTarget == "tool_input" && isWorkspaceFileEditTool(c.toolName) {
 		return false
 	}
-	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
-		subject = toolName
+		if r.MatchType == "regex" {
+			return r.re != nil && r.re.MatchString(c.toolName)
+		}
+		return strings.Contains(c.toolName, r.Pattern)
 	case "tool_input":
-		subject = string(input)
-	default:
-		return false
-	}
-	if r.MatchType == "regex" {
+		if r.MatchType != "regex" {
+			return strings.Contains(c.toolInputString(), r.Pattern)
+		}
 		if r.re == nil {
 			return false
 		}
-		if r.re.MatchString(subject) {
+		if r.re.Match(c.raw) {
 			return true
 		}
-		if r.MatchTarget != "tool_input" || (r.Action != "deny" && r.Action != "ask") || !json.Valid(input) {
+		if r.Action != "deny" && r.Action != "ask" {
 			return false
 		}
 		// Match decoded payload values independently; keys and field boundaries
@@ -668,15 +780,23 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		// rules that intentionally target JSON syntax. Only restrictive rules gain
 		// decoded matching: an unrelated leaf must not broaden an automatic allow.
 		// This is not a command sandbox.
-		var payload any
-		decoder := json.NewDecoder(bytes.NewReader(input))
-		decoder.UseNumber() // Valid JSON numbers need not fit in float64.
-		if err := decoder.Decode(&payload); err != nil {
+		leaves, valid := c.decodedJSONStrings()
+		if !valid {
 			return false
 		}
-		return matchesJSONStrings(r.re, payload)
+		for _, leaf := range leaves {
+			if leaf.raw != nil {
+				if r.re.Match(leaf.raw) {
+					return true
+				}
+			} else if r.re.MatchString(leaf.unescaped) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
 	}
-	return strings.Contains(subject, r.Pattern)
 }
 
 func matchesJSONStrings(re *regexp.Regexp, value any) bool {
