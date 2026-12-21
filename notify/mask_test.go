@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestMaskedValueHidesBodyButKeepsTailHint(t *testing.T) {
@@ -34,6 +35,26 @@ func TestMaskedValueShortSecretGivesNoHint(t *testing.T) {
 		if s != "" && strings.Contains(got, s) {
 			t.Fatalf("掩码值包含了原值: %q", got)
 		}
+	}
+}
+
+func TestMaskedValueCountsAndSlicesRunes(t *testing.T) {
+	for _, s := range []string{"密码密钥", "αβγδεζ", "🔑🔑🔑"} {
+		if got := MaskedValue(s); got != MaskedPrefix {
+			t.Fatalf("MaskedValue(%q) = %q, want %q", s, got, MaskedPrefix)
+		}
+	}
+	secret := "https://example.test/webhook?k=中文密钥αβγδ"
+	got := MaskedValue(secret)
+	if !utf8.ValidString(got) {
+		t.Fatalf("masked value is not valid UTF-8: %q", got)
+	}
+	want := MaskedPrefix + ":…密钥αβγδ"
+	if got != want {
+		t.Fatalf("MaskedValue(%q) = %q, want %q", secret, got, want)
+	}
+	if !IsMasked(got) {
+		t.Fatalf("masked value not recognized by IsMasked: %q", got)
 	}
 }
 
