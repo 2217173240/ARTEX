@@ -181,8 +181,8 @@ export default function DashboardPage() {
     let alive = true;
     const stop = startVisibilityPoll(async () => {
       try {
-        const [findings, findingStats, stats, settings, pending, activity, conversationTokens] = await Promise.all([
-          api.findings(),
+        const [findingsPage, findingStats, stats, settings, pending, activity, conversationTokens] = await Promise.all([
+          api.findingsPage({ page: 1, pageSize: 8, sort: "time" }),
           api.findingStats(),
           api.stats(),
           api.settings(),
@@ -191,7 +191,7 @@ export default function DashboardPage() {
           api.conversationTokens(),
         ]);
         if (!alive) return;
-        setFindings(findings);
+        setFindings(findingsPage.items);
         setFindingStats(findingStats);
         setStats(stats);
         setSettings(settings);
@@ -264,7 +264,12 @@ export default function DashboardPage() {
   );
 
   const recentFindings = React.useMemo(
-    () => [...findings].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8),
+    () =>
+      findings
+        .map((item) => ({ item, ts: Date.parse(item.ts) }))
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 8)
+        .map((entry) => entry.item),
     [findings],
   );
 
@@ -302,7 +307,15 @@ export default function DashboardPage() {
   }, [traffic]);
 
   const trafficMax = Math.max(...trafficByCodes.map((x) => x.n), 1);
-  const recentTraffic = [...traffic].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 5);
+  const recentTraffic = React.useMemo(
+    () =>
+      traffic
+        .map((item) => ({ item, ts: Date.parse(item.ts) }))
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 5)
+        .map((entry) => entry.item),
+    [traffic],
+  );
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);

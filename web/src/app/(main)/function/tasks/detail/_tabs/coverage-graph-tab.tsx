@@ -473,11 +473,23 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     edges: [],
   });
 
+  const fetchSeqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      fetchSeqRef.current++;
+    };
+  }, []);
+
   const fetchGraph = React.useCallback(() => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     api
       .taskCoverageGraph(taskId)
       .then((g) => {
+        if (!aliveRef.current || fetchSeqRef.current !== seq) return;
         // 资产覆盖度功能关闭(B1)：仍出图(范围内资产/company 关联依旧可见)，但抹平
         // tested 状态——不显示测试进度、不做已测高亮。
         const nodes = coverageEnabled ? (g.nodes ?? []) : (g.nodes ?? []).map((n) => ({ ...n, tested: false }));
@@ -486,7 +498,9 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
       .catch(() => {
         /* 保留上一次数据 */
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (aliveRef.current && fetchSeqRef.current === seq) setLoading(false);
+      });
   }, [taskId, coverageEnabled]);
 
   React.useEffect(() => {
@@ -512,13 +526,22 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   );
 
   // 维护 gDataRef + renderMapRef（供事件与图数据应用读取）。
-  gDataRef.current = {
-    nodes: toG6Nodes(renderNodes),
-    edges: renderEdges.map((e) => ({ source: e.src, target: e.dst })),
-  };
-  const rmap = new Map<string, RenderNode>();
-  for (const rn of renderNodes) rmap.set(rn.key, rn);
-  renderMapRef.current = rmap;
+  const { gData, renderMap } = React.useMemo(() => {
+    const rmap = new Map<string, RenderNode>();
+    for (const rn of renderNodes) rmap.set(rn.key, rn);
+    return {
+      gData: {
+        nodes: toG6Nodes(renderNodes),
+        edges: renderEdges.map((e) => ({ source: e.src, target: e.dst })),
+      },
+      renderMap: rmap,
+    };
+  }, [renderNodes, renderEdges]);
+
+  React.useEffect(() => {
+    gDataRef.current = gData;
+    renderMapRef.current = renderMap;
+  }, [gData, renderMap]);
 
   const applyData = React.useCallback(() => {
     const graph = graphRef.current;
@@ -680,7 +703,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
                 <span className={cn("flex size-4 items-center justify-center rounded", m.iconBg)}>
                   <Icon className="size-2.5 text-white" />
                 </span>
-                {m.label}
+                {uiText(m.label)}
               </span>
             );
           })}

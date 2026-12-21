@@ -58,11 +58,13 @@ import { mergeActivities } from "@/lib/activity-merge";
 import { api, conversationTailRetryDelay } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { isImeComposing, shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { formatConversationTime } from "@/lib/date-format";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
 function fmtBytes(n: number): string {
@@ -655,7 +657,10 @@ function ChatView({
   );
   const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
     setMessages((prev) => mergeActivities(page.items, prev));
-    earliestRef.current = page.items[0]?.seq ?? earliestRef.current;
+    const firstSeq = page.items[0]?.seq;
+    if (firstSeq !== undefined) {
+      earliestRef.current = earliestRef.current > 0 ? Math.min(earliestRef.current, firstSeq) : firstSeq;
+    }
     hasMoreRef.current = page.hasMore;
     setHasMore(page.hasMore);
   }, []);
@@ -687,7 +692,8 @@ function ChatView({
       const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
       if (r.items.length) {
         setMessages((prev) => mergeActivities(r.items, prev));
-        earliestRef.current = r.items[0].seq;
+        const firstSeq = r.items[0].seq;
+        earliestRef.current = earliestRef.current > 0 ? Math.min(earliestRef.current, firstSeq) : firstSeq;
       }
       hasMoreRef.current = r.hasMore;
       setHasMore(r.hasMore);
@@ -1005,14 +1011,7 @@ const ConversationItem = React.memo(function ConversationItem({
                 <span className="shrink-0">·</span>
               </>
             )}
-            <span className="shrink-0">
-              {new Date(conv.created_at).toLocaleDateString(getActiveLocale(), {
-                month: "numeric",
-                day: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
-            </span>
+            <span className="shrink-0">{formatConversationTime(conv.created_at, getActiveLocale())}</span>
             <span className="shrink-0">#{conv.id}</span>
           </div>
         </button>
@@ -1036,7 +1035,7 @@ const ConversationItem = React.memo(function ConversationItem({
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => onTogglePinned(conv)}>
               {pinned ? <PinOffIcon /> : <PinIcon />}
-              {pinned ? uiText(uiText("取消置顶")) : uiText(uiText("置顶"))}
+              {pinned ? uiText("取消置顶") : uiText("置顶")}
             </DropdownMenuItem>
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
@@ -1201,19 +1200,12 @@ export default function ChatPage() {
   }, []);
 
   // One list poll supplies runtime state for all sidebar rows, including the
-  // unselected ones. Await completion so slow requests do not overlap.
+  // unselected ones. startVisibilityPoll guards overlap and pauses in hidden tabs.
   React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      await reloadConvs();
-      if (!disposed) timer = setTimeout(() => void poll(), 2000);
-    }
-    void poll();
+    const stop = startVisibilityPoll(() => reloadConvs(), 2000);
     return () => {
-      disposed = true;
       conversationListSeq.current++;
-      clearTimeout(timer);
+      stop();
     };
   }, [reloadConvs]);
 

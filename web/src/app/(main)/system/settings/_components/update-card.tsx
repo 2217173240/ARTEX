@@ -37,8 +37,6 @@ function humanSize(n?: number): string {
   return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 export function UpdateCard() {
   const { t: uiText } = useI18n();
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
@@ -48,6 +46,41 @@ export function UpdateCard() {
   const [restarting, setRestarting] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
 
+  const aliveRef = React.useRef(true);
+  const activeStreamRef = React.useRef<ReturnType<typeof openEventStream> | null>(null);
+  const waitTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resolveWaitRef = React.useRef<(() => void) | null>(null);
+
+  const sleepCancellable = React.useCallback((ms: number) => {
+    return new Promise<void>((resolve) => {
+      if (!aliveRef.current) {
+        resolve();
+        return;
+      }
+      resolveWaitRef.current = resolve;
+      waitTimerRef.current = setTimeout(() => {
+        waitTimerRef.current = null;
+        if (resolveWaitRef.current === resolve) resolveWaitRef.current = null;
+        resolve();
+      }, ms);
+    });
+  }, []);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      activeStreamRef.current?.close();
+      activeStreamRef.current = null;
+      if (waitTimerRef.current !== null) {
+        clearTimeout(waitTimerRef.current);
+        waitTimerRef.current = null;
+      }
+      resolveWaitRef.current?.();
+      resolveWaitRef.current = null;
+    };
+  }, []);
+
   // quiet 同时决定要不要绕过后端缓存：进页面时的自动检查用缓存（顶栏刚查过），
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
   const check = React.useCallback(
@@ -56,6 +89,7 @@ export function UpdateCard() {
       api
         .checkUpdate(!quiet)
         .then((r) => {
+          if (!aliveRef.current) return;
           setInfo(r);
           if (!quiet) {
             if (r.error) toast.error(uiText("检查更新失败：") + r.error);
@@ -64,9 +98,12 @@ export function UpdateCard() {
           }
         })
         .catch((e) => {
+          if (!aliveRef.current) return;
           if (!quiet) toast.error(uiText("检查更新失败：") + (e as Error).message);
         })
-        .finally(() => setChecking(false));
+        .finally(() => {
+          if (aliveRef.current) setChecking(false);
+        });
     },
     [uiText],
   );
@@ -81,15 +118,19 @@ export function UpdateCard() {
   // （那一次只负责把 artex.new 换上去然后立刻退出），只看连通性会误判成功。
   const waitForNewVersion = React.useCallback(
     async (fromVersion: string) => {
+      if (!aliveRef.current) return;
       setRestarting(true);
       const deadline = Date.now() + RESTART_TIMEOUT_MS;
-      while (Date.now() < deadline) {
-        await sleep(2000);
+      while (aliveRef.current && Date.now() < deadline) {
+        await sleepCancellable(2000);
+        if (!aliveRef.current) return;
         try {
           const j = await api.health();
+          if (!aliveRef.current) return;
           if (j.version && j.version !== fromVersion) {
             toast.success(uiText("已更新到 {v0}，正在重新加载页面", { v0: j.version }));
-            await sleep(800);
+            await sleepCancellable(800);
+            if (!aliveRef.current) return;
             window.location.reload();
             return;
           }
@@ -97,17 +138,23 @@ export function UpdateCard() {
           // 重启窗口内连不上是预期的，继续轮询。
         }
       }
+      if (!aliveRef.current) return;
       setRestarting(false);
       toast.error(uiText("等待服务重启超时。请检查后端日志，或确认 artex 是通过 start.sh / start.bat 启动的。"));
     },
-    [uiText],
+    [sleepCancellable, uiText],
   );
 
   // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
   const openStream = React.useCallback(
     (fromVersion: string) => {
+      activeStreamRef.current?.close();
       const stream = openEventStream("/api/update/stream", {
         onMessage: (ev) => {
+          if (!aliveRef.current) {
+            stream.close();
+            return;
+          }
           let p: UpdateProgress;
           try {
             p = JSON.parse(ev.data) as UpdateProgress;
@@ -117,12 +164,14 @@ export function UpdateCard() {
           setProgress(p);
           if (p.phase === "failed") {
             stream.close();
+            if (activeStreamRef.current === stream) activeStreamRef.current = null;
             setBusy(false);
             toast.error(uiText("更新失败：") + (p.error || p.message));
             return;
           }
           if (p.phase === "staged") {
             stream.close();
+            if (activeStreamRef.current === stream) activeStreamRef.current = null;
             void waitForNewVersion(fromVersion);
           }
         },
@@ -130,8 +179,10 @@ export function UpdateCard() {
           // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
           // 交给 /api/health 轮询继续判定即可。
           stream.close();
+          if (activeStreamRef.current === stream) activeStreamRef.current = null;
         },
       });
+      activeStreamRef.current = stream;
       return stream;
     },
     [waitForNewVersion, uiText],
@@ -155,6 +206,8 @@ export function UpdateCard() {
     const es = openStream(from);
     api.applyUpdate().catch((e) => {
       es.close();
+      if (activeStreamRef.current === es) activeStreamRef.current = null;
+      if (!aliveRef.current) return;
       setBusy(false);
       setProgress(null);
       toast.error(uiText("启动更新失败：") + (e as Error).message);
@@ -176,10 +229,12 @@ export function UpdateCard() {
     api
       .rollbackUpdate()
       .then(() => {
+        if (!aliveRef.current) return;
         toast.success(uiText("已切换到上一版本，正在重启…"));
         void waitForNewVersion(from);
       })
       .catch((e) => {
+        if (!aliveRef.current) return;
         setBusy(false);
         toast.error(uiText("回滚失败：") + (e as Error).message);
       });

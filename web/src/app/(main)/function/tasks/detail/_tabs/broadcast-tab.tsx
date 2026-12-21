@@ -31,6 +31,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
+import { formatClockTime, formatDayHeader, formatFullDateTime } from "@/lib/date-format";
 import { getActiveLocale, tActive, useI18n } from "@/lib/i18n";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
@@ -173,15 +174,19 @@ const SUMMARY_FIELDS: Record<string, string[]> = {
 function summaryOf(n: TaskNode): string {
   const raw = n.payload ?? "";
   if (!raw.trim()) return "";
-  for (const field of SUMMARY_FIELDS[viewKind(n)] ?? []) {
-    try {
-      const obj: unknown = JSON.parse(raw);
-      if (obj && typeof obj === "object") {
-        const v = (obj as Record<string, unknown>)[field];
-        if (typeof v === "string" && v.trim()) return v;
-      }
-    } catch {
-      return raw; // 非 JSON payload:原样播报
+  const fields = SUMMARY_FIELDS[viewKind(n)] ?? [];
+  if (fields.length === 0) return raw;
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return raw; // 非 JSON payload:原样播报
+  }
+  if (obj && typeof obj === "object") {
+    const rec = obj as Record<string, unknown>;
+    for (const field of fields) {
+      const v = rec[field];
+      if (typeof v === "string" && v.trim()) return v;
     }
   }
   return raw;
@@ -206,20 +211,11 @@ function relTime(ts: number, now: number): string {
 }
 
 function formatDay(date: Date): string {
-  return new Intl.DateTimeFormat(getActiveLocale(), {
-    month: "long",
-    day: "numeric",
-    weekday: "short",
-  }).format(date);
+  return formatDayHeader(date, getActiveLocale());
 }
 
 function formatClock(date: Date): string {
-  return new Intl.DateTimeFormat(getActiveLocale(), {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(date);
+  return formatClockTime(date, getActiveLocale());
 }
 
 function NodeStateBadge({ node }: { node: TaskNode }) {
@@ -313,7 +309,7 @@ function RelatedNodeCard({ node, assets }: { node: TaskNode; assets: FindingAsse
           {uiText("来源")}
           {node.origin || "system"}
         </span>
-        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString(getActiveLocale())}</span>
+        <span>{Number.isNaN(ts) ? node.ts : formatFullDateTime(ts, getActiveLocale())}</span>
       </div>
       <p className="line-clamp-4 text-xs break-words">{summary || uiText("（无摘要）")}</p>
       <AssetList assets={assets} dense />
@@ -378,16 +374,20 @@ function RelatedList({
   );
 }
 
+const EMPTY_EDGE_REFS: Array<{ rel: string; id: string }> = [];
+
 function BroadcastRow({
   node,
-  edges,
+  upstream,
+  downstream,
   refs,
   assets,
   now,
   fresh,
 }: {
   node: TaskNode;
-  edges: Edge[];
+  upstream: Array<{ rel: string; id: string }>;
+  downstream: Array<{ rel: string; id: string }>;
   refs: Record<string, TaskNode>;
   assets: Record<string, FindingAsset[]>;
   now: number;
@@ -400,8 +400,6 @@ function BroadcastRow({
   const Icon = meta.icon;
   const ts = Date.parse(node.ts);
   const summary = summaryOf(node);
-  const upstream = edges.filter((e) => e.dst === node.id).map((e) => ({ rel: e.rel, id: e.src }));
-  const downstream = edges.filter((e) => e.src === node.id).map((e) => ({ rel: e.rel, id: e.dst }));
 
   return (
     <div className={cn("relative grid grid-cols-[4.5rem_1.75rem_1fr] gap-x-2", fresh && "bg-primary/5")}>
@@ -470,7 +468,7 @@ function BroadcastRow({
                 {uiText("来源")}
                 {node.origin || "system"}
               </span>
-              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString(getActiveLocale())}</span>
+              <span>{Number.isNaN(ts) ? node.ts : formatFullDateTime(ts, getActiveLocale())}</span>
             </div>
             {node.state === "deleted" && node.delete_reason && (
               <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs">
@@ -611,6 +609,26 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
     return idx;
   }, [refs, items]);
 
+  const { edgesByDst, edgesBySrc } = React.useMemo(() => {
+    const byDst = new Map<string, Array<{ rel: string; id: string }>>();
+    const bySrc = new Map<string, Array<{ rel: string; id: string }>>();
+    for (const e of edges) {
+      let dstList = byDst.get(e.dst);
+      if (!dstList) {
+        dstList = [];
+        byDst.set(e.dst, dstList);
+      }
+      dstList.push({ rel: e.rel, id: e.src });
+      let srcList = bySrc.get(e.src);
+      if (!srcList) {
+        srcList = [];
+        bySrc.set(e.src, srcList);
+      }
+      srcList.push({ rel: e.rel, id: e.dst });
+    }
+    return { edgesByDst: byDst, edgesBySrc: bySrc };
+  }, [edges]);
+
   const pageCount = Math.max(1, Math.ceil(total / size));
   const start = total === 0 ? 0 : (page - 1) * size + 1;
   const end = (page - 1) * size + items.length;
@@ -737,7 +755,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
                 <BroadcastRow
                   key={node.id}
                   node={node}
-                  edges={edges}
+                  upstream={edgesByDst.get(node.id) ?? EMPTY_EDGE_REFS}
+                  downstream={edgesBySrc.get(node.id) ?? EMPTY_EDGE_REFS}
                   refs={nodeIndex}
                   assets={assets}
                   now={now}

@@ -24,6 +24,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { api } from "@/lib/api";
+import { formatFullDateTime, formatShortDateTime } from "@/lib/date-format";
 import { useI18n } from "@/lib/i18n";
 import {
   computeVirtualWindow,
@@ -91,17 +92,11 @@ function ActivityTime({ ts }: { ts: string }) {
   return (
     <time
       dateTime={date.toISOString()}
-      title={date.toLocaleString(locale)}
+      title={formatFullDateTime(date, locale)}
       className="text-[10px] text-muted-foreground tabular-nums"
       suppressHydrationWarning
     >
-      {date.toLocaleString(locale, {
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      })}
+      {formatShortDateTime(date, locale)}
     </time>
   );
 }
@@ -866,7 +861,6 @@ function ExecView({
     return groups.findIndex((g) => groupContainsSeq(g, focusedSeq));
   }, [groups, focusedSeq]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: measureVer intentionally recomputes window spacers after item height measurements settle.
   const win = React.useMemo(() => {
     if (!shouldVirtualize || !vpState.hasViewport) return null;
     return computeVirtualWindow({
@@ -875,6 +869,7 @@ function ExecView({
       scrollTop: vpState.scrollTop,
       viewportHeight: vpState.viewportHeight,
       focusIndex,
+      measureVer,
     });
   }, [
     shouldVirtualize,
