@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func archiveTestHash(body []byte) string {
@@ -378,5 +380,126 @@ func TestArchiveImportConcurrentWithCapture(t *testing.T) {
 	f.Close()
 	if err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("concurrent body length=%d, %v", len(got), err)
+	}
+}
+
+func TestExportHostsSingleConnection(t *testing.T) {
+	tr, root := openTraffic(t)
+	tr.db.SetMaxOpenConns(1)
+	timer := time.AfterFunc(10*time.Second, func() { _ = tr.db.Close() })
+	defer timer.Stop()
+
+	if err := os.Mkdir(filepath.Join(root, "legacy"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "legacy", "request.http"), []byte("GET / HTTP/1.1\n\nlegacy request"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.db.Exec(`
+INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES
+  ('z',1,'a.example','GET','/','/',200,'text/plain',14,0,'legacy'),
+  ('a',1,'b.example','GET','/','/',200,'text/plain',0,0,'legacy'),
+  ('b',0,'b.example','GET','/','/',200,'text/plain',0,0,'');
+INSERT INTO exchange_bodies(id,req_head) VALUES ('a','indexed request'), ('b','');`); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if n, err := tr.ExportHosts([]string{"a.example", "b.example"}, dir); err != nil || n != 3 {
+		t.Fatalf("ExportHosts = (%d, %v), want (3, nil)", n, err)
+	}
+}
+
+func TestTrafficArchiveRestoreKeepsSpilledBodySearchable(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		wantHits    int
+	}{
+		{name: "text", contentType: "text/plain", wantHits: 1},
+		{name: "binary", contentType: "application/octet-stream", wantHits: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, _ := openTraffic(t)
+			if !src.fts {
+				t.Fatal("driver does not have FTS5 enabled")
+			}
+
+			const host = "archive-search.example"
+			marker := "RESTORE-SEARCH-" + strings.ToUpper(tc.name) + "-MARKER"
+			body := []byte(strings.Repeat("archive body padding ", maxInlineBody/20+2) + marker)
+			if len(body) <= maxInlineBody || bytes.Contains(body[:blobPreview], []byte(marker)) {
+				t.Fatalf("invalid large-body fixture: len=%d", len(body))
+			}
+			src.record(newFlow(host, "GET", "/large", nil, body, withRespType(tc.contentType)))
+
+			archiveDir := filepath.Join(t.TempDir(), "traffic")
+			if count, err := src.ExportHosts([]string{host}, archiveDir); err != nil || count != 1 {
+				t.Fatalf("ExportHosts = (%d, %v), want (1, nil)", count, err)
+			}
+			dst, _ := openTraffic(t)
+			if imported, err := dst.ImportArchive(archiveDir); err != nil || imported != 1 {
+				t.Fatalf("ImportArchive = (%d, %v), want (1, nil)", imported, err)
+			}
+			rows, total, err := dst.Page(PageQuery{Body: marker, RespMin: -1, RespMax: -1}, 0, 10)
+			if err != nil || total != tc.wantHits || len(rows) != tc.wantHits {
+				t.Fatalf("restored body search = (%d rows, total %d, %v), want (%d, %d, nil)", len(rows), total, err, tc.wantHits, tc.wantHits)
+			}
+		})
+	}
+}
+
+func TestExportHostsSplitsLegacyHTTPBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		requestHead  string
+		requestBody  []byte
+		responseHead string
+		responseBody []byte
+		blankLine    string
+	}{
+		{
+			name:         "LF head with multipart body",
+			requestHead:  "POST /upload HTTP/1.1\nHost: legacy.example\nContent-Type: multipart/form-data; boundary=part\n",
+			requestBody:  []byte("--part\r\nContent-Disposition: form-data; name=field\r\n\r\nvalue\r\n--part--\r\n"),
+			responseHead: "HTTP/1.1 200 OK\nContent-Type: multipart/mixed; boundary=part\n",
+			responseBody: []byte("--part\r\nContent-Type: text/plain\r\n\r\nresponse body\r\n--part--\r\n"),
+			blankLine:    "\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, root := openTraffic(t)
+			legacyDir := filepath.Join(root, "legacy")
+			if err := os.Mkdir(legacyDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(legacyDir, "request.http"), append([]byte(tc.requestHead+tc.blankLine), tc.requestBody...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(legacyDir, "response.http"), append([]byte(tc.responseHead+tc.blankLine), tc.responseBody...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := src.db.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES('legacy',1,'legacy.example','POST','/upload','https://legacy.example/upload',200,'text/plain',?,?, 'legacy')`, len(tc.requestBody), len(tc.responseBody)); err != nil {
+				t.Fatal(err)
+			}
+
+			archiveDir := t.TempDir()
+			if n, err := src.ExportHosts([]string{"legacy.example"}, archiveDir); err != nil || n != 1 {
+				t.Fatalf("ExportHosts = (%d, %v), want (1, nil)", n, err)
+			}
+			dst, _ := openTraffic(t)
+			if n, err := dst.ImportArchive(archiveDir); err != nil || n != 1 {
+				t.Fatalf("ImportArchive = (%d, %v), want (1, nil)", n, err)
+			}
+			var gotReqHead, gotRespHead string
+			var gotReqBody, gotRespBody []byte
+			if err := dst.db.QueryRow(`SELECT req_head,req_body,resp_head,resp_body FROM exchange_bodies WHERE id='legacy'`).
+				Scan(&gotReqHead, &gotReqBody, &gotRespHead, &gotRespBody); err != nil {
+				t.Fatal(err)
+			}
+			if gotReqHead != tc.requestHead || !bytes.Equal(gotReqBody, tc.requestBody) || gotRespHead != tc.responseHead || !bytes.Equal(gotRespBody, tc.responseBody) {
+				t.Fatalf("split mismatch: reqHead=%q respHead=%q reqLen=%d respLen=%d", gotReqHead, gotRespHead, len(gotReqBody), len(gotRespBody))
+			}
+		})
 	}
 }

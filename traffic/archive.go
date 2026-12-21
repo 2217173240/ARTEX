@@ -6,9 +6,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -64,8 +64,12 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		placeholders[i] = "?"
 		args[i] = host
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
-FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
+	// Keep a single cursor even with a one-connection SQLite pool.
+	rows, err := t.db.Query(`SELECT e.id,e.ts,e.host,e.method,e.url_template,e.url,e.status,e.content_type,e.req_len,e.resp_len,e.path,
+  b.id IS NOT NULL, COALESCE(b.req_head,''), b.req_body, COALESCE(b.req_blob,''),
+  COALESCE(b.resp_head,''), b.resp_body, COALESCE(b.resp_blob,'')
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id
+WHERE e.host IN (`+strings.Join(placeholders, ",")+`) ORDER BY e.ts,e.id`, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -75,14 +79,17 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 	for rows.Next() {
 		var item ArchiveExchange
 		var legacyPath string
+		var hasBody bool
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath,
+			&hasBody, &item.ReqHead, &item.ReqBody, &item.ReqBlob,
+			&item.RespHead, &item.RespBody, &item.RespBlob); err != nil {
 			return 0, err
 		}
-		var reqBlob, respBlob sql.NullString
-		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
-FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
-		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
+		if !hasBody {
+			if strings.TrimSpace(legacyPath) == "" {
+				return 0, sql.ErrNoRows
+			}
 			if !filepath.IsLocal(legacyPath) {
 				return 0, fmt.Errorf("invalid legacy traffic path %q", legacyPath)
 			}
@@ -95,11 +102,9 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 			if readErr != nil && !(os.IsNotExist(readErr) && item.RespLen == 0) {
 				return 0, readErr
 			}
-			item.ReqHead, item.RespHead = string(req), string(resp)
-		} else if err != nil {
-			return 0, err
+			item.ReqHead, item.ReqBody = splitLegacyArchiveHTTP(req)
+			item.RespHead, item.RespBody = splitLegacyArchiveHTTP(resp)
 		}
-		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
 		if err := normalizeArchiveExchange(&item); err != nil {
 			return 0, err
 		}
@@ -219,11 +224,20 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 			}
 		}
 		if t.fts {
+			reqHeader, respHeader := archiveBodyHeaders(item)
+			reqIndex, err := t.archiveIndex(storedBody{inline: item.ReqBody, hash: item.ReqBlob}, reqHeader)
+			if err != nil {
+				return imported, err
+			}
+			respIndex, err := t.archiveIndex(storedBody{inline: item.RespBody, hash: item.RespBlob}, respHeader)
+			if err != nil {
+				return imported, err
+			}
 			var rowID int64
 			if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, item.ID).Scan(&rowID); err != nil {
 				return imported, err
 			}
-			content := strings.Join([]string{item.URL, item.ReqHead, string(item.ReqBody), item.RespHead, string(item.RespBody)}, "\n")
+			content := strings.Join([]string{item.URL, item.ReqHead, reqIndex, item.RespHead, respIndex}, "\n")
 			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowID, content); err != nil {
 				return imported, err
 			}
@@ -234,6 +248,83 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 		return imported, err
 	}
 	return imported, nil
+}
+
+// splitLegacyArchiveHTTP splits a legacy .http capture on its first blank line.
+func splitLegacyArchiveHTTP(raw []byte) (string, []byte) {
+	for start := 0; start < len(raw); {
+		relEnd := bytes.IndexByte(raw[start:], '\n')
+		if relEnd < 0 {
+			break
+		}
+		end := start + relEnd + 1
+		line := raw[start:end]
+		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+			return string(raw[:start]), raw[end:]
+		}
+		start = end
+	}
+	return string(raw), nil
+}
+
+func archiveBodyHeaders(item ArchiveExchange) (http.Header, http.Header) {
+	request := parseHTTPHeaderBlock(item.ReqHead)
+	response := parseHTTPHeaderBlock(item.RespHead)
+	if response.Get("Content-Type") == "" && item.ContentType != "" {
+		response.Set("Content-Type", item.ContentType)
+	}
+	return request, response
+}
+
+func (t *Traffic) archiveIndex(body storedBody, header http.Header) (string, error) {
+	raw := body.inline
+	if body.hash != "" {
+		hash := strings.ToLower(strings.TrimSpace(body.hash))
+		if !blobHashRe.MatchString(hash) {
+			return string(body.inline), nil
+		}
+		path, err := t.blobPath(hash)
+		if err != nil {
+			return string(body.inline), nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		reader := io.Reader(io.LimitReader(f, int64(maxIndexBody)))
+		if archiveIndexDecodes(header) {
+			reader = f
+		}
+		raw, err = io.ReadAll(reader)
+		if err != nil {
+			return "", err
+		}
+	}
+	text := ""
+	if !isBinaryBody(header.Get("Content-Type"), raw) {
+		text = string(clipBytes(raw, maxIndexBody))
+	}
+	if decoded, ok := indexBody(header, raw); ok {
+		text = decoded
+	}
+	return text, nil
+}
+
+func archiveIndexDecodes(header http.Header) bool {
+	if isBinaryBody(header.Get("Content-Type"), nil) {
+		return false
+	}
+	enc := strings.ToLower(strings.TrimSpace(header.Get("Content-Encoding")))
+	if strings.Contains(enc, ",") {
+		return false
+	}
+	switch enc {
+	case "gzip", "x-gzip", "deflate", "br":
+		return true
+	default:
+		return false
+	}
 }
 
 func uniqueArchiveHosts(hosts []string) []string {
@@ -273,26 +364,27 @@ func normalizeArchiveExchange(item *ArchiveExchange) error {
 		if side.length < 0 {
 			return fmt.Errorf("traffic %s %s has negative body length", item.ID, side.name)
 		}
-		if *side.blob != "" || len(*side.body) != 0 {
-			continue
-		}
-		raw := []byte(*side.head)
-		separator, headEnd := bytes.Index(raw, []byte("\n\n")), 1
-		if crlf := bytes.Index(raw, []byte("\r\n\r\n")); crlf >= 0 && (separator < 0 || crlf < separator) {
-			separator, headEnd = crlf, 2
-		}
-		if separator < 0 {
-			continue
-		}
-		*side.head = string(raw[:separator+headEnd])
-		*side.body = raw[separator+2*headEnd:]
-		if marker := legacyArchiveBlobRe.FindSubmatch(*side.body); marker != nil && len(*side.body) != side.length {
-			length, err := strconv.Atoi(string(marker[2]))
-			if err != nil || length != side.length {
-				return fmt.Errorf("traffic %s %s legacy blob length mismatch", item.ID, side.name)
+		if *side.blob == "" && len(*side.body) == 0 {
+			raw := []byte(*side.head)
+			separator, headEnd := bytes.Index(raw, []byte("\n\n")), 1
+			if crlf := bytes.Index(raw, []byte("\r\n\r\n")); crlf >= 0 && (separator < 0 || crlf < separator) {
+				separator, headEnd = crlf, 2
 			}
-			*side.blob = string(marker[1])
-			*side.body = nil
+			if separator < 0 {
+				continue
+			}
+			*side.head = string(raw[:separator+headEnd])
+			*side.body = raw[separator+2*headEnd:]
+		}
+		if *side.blob == "" {
+			if marker := legacyArchiveBlobRe.FindSubmatch(*side.body); marker != nil && len(*side.body) != side.length {
+				length, err := strconv.Atoi(string(marker[2]))
+				if err != nil || length != side.length {
+					return fmt.Errorf("traffic %s %s legacy blob length mismatch", item.ID, side.name)
+				}
+				*side.blob = string(marker[1])
+				*side.body = nil
+			}
 		}
 	}
 	return nil

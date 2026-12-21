@@ -58,7 +58,7 @@ export function TablePagination({
           <SelectTrigger size="sm" className="h-8 w-16" aria-label={uiText("每页条数")}>
             <SelectValue />
           </SelectTrigger>
-          <SelectContent>
+          <SelectContent position="popper">
             {pageSizeOptions.map((s) => (
               <SelectItem key={s} value={String(s)}>
                 {s}

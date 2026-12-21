@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/norma/llm"
 )
 
 func TestListTasksReportsQueuedAndChainExhaustedRunning(t *testing.T) {
@@ -59,5 +62,38 @@ func TestListTasksReportsQueuedAndChainExhaustedRunning(t *testing.T) {
 		if got[id] != w {
 			t.Fatalf("task %s status=%q, want %q (all=%v)", id, got[id], w, got)
 		}
+	}
+}
+
+func TestListLLMProfilesReportsGlobalEngineWhenProfilesEmpty(t *testing.T) {
+	pg := openIsolatedServerTestDB(t, "orch_llm")
+	s := &Server{
+		m:      &Manager{pg: pg},
+		llmOn:  true,
+		llmCfg: agent.Config{Format: llm.FormatOpenAI, Model: "gpt-test-model"},
+	}
+	res, err := s.toolListLLMProfiles().Call(context.Background(), json.RawMessage(`{}`), nil)
+	if err != nil {
+		t.Fatalf("list_llm_profiles err: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("list_llm_profiles returned tool error: %s", res.Flatten())
+	}
+	var out struct {
+		Profiles []any `json:"profiles"`
+		Engine   *struct {
+			Configured bool   `json:"configured"`
+			Format     string `json:"format"`
+			Model      string `json:"model"`
+		} `json:"engine"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("unmarshal list_llm_profiles output: %v\nraw=%s", err, res.Flatten())
+	}
+	if len(out.Profiles) != 0 {
+		t.Fatalf("expected 0 profiles, got %d", len(out.Profiles))
+	}
+	if out.Engine == nil || !out.Engine.Configured || out.Engine.Format != "openai" || out.Engine.Model != "gpt-test-model" {
+		t.Fatalf("unexpected engine metadata: %+v", out.Engine)
 	}
 }
