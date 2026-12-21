@@ -653,61 +653,80 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 
 	// 每个被删意图:token rollup(保留不可逆计量)后清 activity。rollup 行 node_id 为 NULL,
 	// 不会被下面按 node_id 的删除命中。
-	for _, iid := range intentIDs {
-		tokenBuckets, err := intentTokenRollup(tx, s.expID, iid)
+	if len(intentIDs) > 0 {
+		rollups, err := intentTokenRollups(tx, s.expID, intentIDs)
 		if err != nil {
 			return out, err
 		}
-		res, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, iid)
+		res, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1 AND node_id = ANY($2::bigint[])`, s.expID, intentIDs)
 		if err != nil {
 			return out, err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			out.Activities += n
 		}
-		for _, bucket := range tokenBuckets {
-			metadata, _ := json.Marshal(map[string]any{
-				"cancelled_intent_id": iid,
-				"token_day":           bucket.Day.Format(time.DateOnly),
-				"token_rollup":        true,
-			})
+		if len(rollups) > 0 {
+			var (
+				summaries  []string
+				metas      []string
+				inToks     []int64
+				outToks    []int64
+				cacheReads []int64
+				cacheWrs   []int64
+				days       []time.Time
+			)
+			for _, r := range rollups {
+				metadata, _ := json.Marshal(map[string]any{
+					"cancelled_intent_id": r.IntentID,
+					"token_day":           r.Bucket.Day.Format(time.DateOnly),
+					"token_rollup":        true,
+				})
+				summaries = append(summaries, fmt.Sprintf("已取消意图 #%d 的 Token 计量", r.IntentID))
+				metas = append(metas, string(metadata))
+				inToks = append(inToks, int64(r.Bucket.Usage.InputTokens))
+				outToks = append(outToks, int64(r.Bucket.Usage.OutputTokens))
+				cacheReads = append(cacheReads, int64(r.Bucket.Usage.CacheReadTokens))
+				cacheWrs = append(cacheWrs, int64(r.Bucket.Usage.CacheWriteTokens))
+				days = append(days, r.Bucket.Day)
+			}
 			if _, err := tx.Exec(`INSERT INTO activity(
 				exploration_id, worker, kind, summary, metadata,
 				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
-				VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7,$8)`,
-				s.expID, fmt.Sprintf("已取消意图 #%d 的 Token 计量", iid), metadata,
-				bucket.Usage.InputTokens, bucket.Usage.OutputTokens,
-				bucket.Usage.CacheReadTokens, bucket.Usage.CacheWriteTokens, bucket.Day); err != nil {
+				SELECT $1, 'token-ledger', 'result', t.summary, t.meta::jsonb,
+				       t.in_tok, t.out_tok, t.cache_r, t.cache_w, t.day
+				FROM unnest($2::text[], $3::text[], $4::int4[], $5::int4[], $6::int4[], $7::int4[], $8::timestamptz[])
+				  AS t(summary, meta, in_tok, out_tok, cache_r, cache_w, day)`,
+				s.expID, summaries, metas, inToks, outToks, cacheReads, cacheWrs, days); err != nil {
 				return out, err
 			}
 		}
-		if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
+		if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id = ANY($1::bigint[])`, intentIDs); err != nil {
 			return out, err
 		}
 	}
 
 	// finding 节点删除前先删 findings 表行(否则留 node_id=NULL 的孤儿)。
-	for _, fid := range findingIDs {
-		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
+	if len(findingIDs) > 0 {
+		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id = ANY($1::bigint[])`, findingIDs); err != nil {
 			return out, err
 		}
 	}
 
-	// 删节点(边随 CASCADE 清理)。逐个删并核对行数,防并发改动。
-	var removed int64
-	for _, nid := range ids {
-		res, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
-		if err != nil {
-			return out, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			removed += n
-		}
+	// 删节点(边随 CASCADE 清理)。核对行数,防并发改动。
+	res, err := tx.Exec(`DELETE FROM exploration_nodes WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, ids)
+	if err != nil {
+		return out, err
 	}
+	removed, _ := res.RowsAffected()
 	if removed != int64(len(ids)) {
 		return out, fmt.Errorf("intent cleanup changed concurrently")
 	}
 	return out, tx.Commit()
+}
+
+type intentRollupEntry struct {
+	IntentID int64
+	Bucket   tokenUsageBucket
 }
 
 type tokenUsageBucket struct {
@@ -715,22 +734,30 @@ type tokenUsageBucket struct {
 	Usage TokenUsage
 }
 
-// intentTokenRollup returns exactly-once usage grouped by its original UTC day.
-// Each result terminates one run. A result carrying usage is authoritative; an
-// older error/cancel result without usage falls back to the latest cumulative
-// usage frame since the previous result. A trailing frame represents a run that
-// was interrupted before its terminal result could be persisted.
-func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageBucket, error) {
-	rows, err := tx.Query(`SELECT kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
+// intentTokenRollups returns exactly-once usage grouped by intent and original
+// UTC day using a single batched query across all cancelled intents. Each result
+// terminates one run. A result carrying usage is authoritative; an older
+// error/cancel result without usage falls back to the latest cumulative usage
+// frame since the previous result. A trailing frame represents a run that was
+// interrupted before its terminal result could be persisted.
+func intentTokenRollups(tx *sql.Tx, explorationID int64, intentIDs []int64) ([]intentRollupEntry, error) {
+	rows, err := tx.Query(`SELECT node_id, kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
 		FROM activity
-		WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('usage','result')
-		ORDER BY id`, explorationID, intentID)
+		WHERE exploration_id=$1 AND node_id = ANY($2::bigint[]) AND kind IN ('usage','result')
+		ORDER BY node_id, id`, explorationID, intentIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	byDay := make(map[time.Time]TokenUsage)
+	var out []intentRollupEntry
+	var curIntent int64
+	hasIntent := false
+	var byDay map[time.Time]TokenUsage
+	var pending TokenUsage
+	var pendingAt time.Time
+	hasPending := false
+
 	add := func(at time.Time, usage TokenUsage) {
 		if usage.InputTokens == 0 && usage.OutputTokens == 0 &&
 			usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
@@ -742,16 +769,37 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 		total.add(usage)
 		byDay[day] = total
 	}
+	flush := func() {
+		if !hasIntent {
+			return
+		}
+		if hasPending {
+			add(pendingAt, pending)
+		}
+		buckets := make([]tokenUsageBucket, 0, len(byDay))
+		for day, usage := range byDay {
+			buckets = append(buckets, tokenUsageBucket{Day: day, Usage: usage})
+		}
+		sort.Slice(buckets, func(i, j int) bool { return buckets[i].Day.Before(buckets[j].Day) })
+		for _, b := range buckets {
+			out = append(out, intentRollupEntry{IntentID: curIntent, Bucket: b})
+		}
+		pending, pendingAt, hasPending = TokenUsage{}, time.Time{}, false
+	}
 
-	var pending TokenUsage
-	var pendingAt time.Time
-	hasPending := false
 	for rows.Next() {
+		var nodeID int64
 		var kind string
 		var input, output, read, write sql.NullInt64
 		var createdAt time.Time
-		if err := rows.Scan(&kind, &input, &output, &read, &write, &createdAt); err != nil {
+		if err := rows.Scan(&nodeID, &kind, &input, &output, &read, &write, &createdAt); err != nil {
 			return nil, err
+		}
+		if !hasIntent || nodeID != curIntent {
+			flush()
+			curIntent = nodeID
+			hasIntent = true
+			byDay = make(map[time.Time]TokenUsage)
 		}
 		current := TokenUsage{
 			InputTokens:      int(input.Int64),
@@ -768,8 +816,6 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 		}
 
 		if hasCurrent {
-			// Preserve a partially populated legacy terminal row by filling only its
-			// missing dimensions from the latest cumulative usage frame.
 			if hasPending {
 				if !input.Valid {
 					current.InputTokens = pending.InputTokens
@@ -793,16 +839,8 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if hasPending {
-		add(pendingAt, pending)
-	}
-
-	buckets := make([]tokenUsageBucket, 0, len(byDay))
-	for day, usage := range byDay {
-		buckets = append(buckets, tokenUsageBucket{Day: day, Usage: usage})
-	}
-	sort.Slice(buckets, func(i, j int) bool { return buckets[i].Day.Before(buckets[j].Day) })
-	return buckets, nil
+	flush()
+	return out, nil
 }
 
 func (u *TokenUsage) add(other TokenUsage) {
@@ -1124,8 +1162,9 @@ func (s *ExplorationStore) FactsYielded(intentID int64) ([]int64, error) {
 // Used to render "how this finding was reached" — origin → … → finding. Returns
 // empty (not error) for a nonexistent node.
 func (s *ExplorationStore) FindingLineage(nodeID int64) ([]*Node, []Edge, error) {
-	// anc = the node + everything that can reach it via edges (walk src<-dst).
-	nodeRows, err := s.db.Query(`
+	// Evaluate the recursive ancestor CTE once and return both nodes and
+	// internal edges in a single round-trip snapshot.
+	rows, err := s.db.Query(`
 WITH RECURSIVE anc(id) AS (
     SELECT $2::bigint
   UNION
@@ -1134,48 +1173,55 @@ WITH RECURSIVE anc(id) AS (
     JOIN anc ON e.dst_id = anc.id
     WHERE e.exploration_id = $1
 )
-SELECT `+nodeCols+`
-FROM exploration_nodes
-WHERE exploration_id = $1 AND id IN (SELECT id FROM anc)
-ORDER BY id`, s.expID, nodeID)
+SELECT 0 AS row_kind, n.id, n.kind, n.payload, n.priority, n.state,
+       COALESCE(n.origin,''), COALESCE(n.owner,''), COALESCE(n.blocked_reason,''),
+       COALESCE(n.delete_reason,''), n.created_at,
+       0::bigint AS src_id, ''::text AS rel, 0::bigint AS dst_id
+FROM exploration_nodes n
+JOIN anc ON anc.id = n.id
+WHERE n.exploration_id = $1
+UNION ALL
+SELECT 1 AS row_kind, 0::bigint, ''::text, NULL::jsonb, 0, ''::text,
+       ''::text, ''::text, ''::text, ''::text, to_timestamp(0),
+       e.src_id, e.rel, e.dst_id
+FROM exploration_edges e
+JOIN anc s ON s.id = e.src_id
+JOIN anc d ON d.id = e.dst_id
+WHERE e.exploration_id = $1
+ORDER BY row_kind, id, src_id, rel, dst_id`, s.expID, nodeID)
 	if err != nil {
 		return nil, nil, err
 	}
-	nodes, err := scanNodes(nodeRows)
-	if err != nil {
+	defer rows.Close()
+	var nodes []*Node
+	var edges []Edge
+	for rows.Next() {
+		var rowKind int
+		var n Node
+		var payload []byte
+		var e Edge
+		if err := rows.Scan(
+			&rowKind,
+			&n.ID, &n.Kind, &payload, &n.Priority, &n.State,
+			&n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.CreatedAt,
+			&e.From, &e.Rel, &e.To,
+		); err != nil {
+			return nil, nil, err
+		}
+		if rowKind == 0 {
+			n.Payload = json.RawMessage(payload)
+			nodes = append(nodes, &n)
+		} else {
+			edges = append(edges, e)
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
 	if len(nodes) == 0 {
 		return nil, nil, nil
 	}
-	// edges among the ancestor set only (the lineage's internal relations).
-	edgeRows, err := s.db.Query(`
-WITH RECURSIVE anc(id) AS (
-    SELECT $2::bigint
-  UNION
-    SELECT e.src_id
-    FROM exploration_edges e
-    JOIN anc ON e.dst_id = anc.id
-    WHERE e.exploration_id = $1
-)
-SELECT src_id, rel, dst_id
-FROM exploration_edges
-WHERE exploration_id = $1
-  AND src_id IN (SELECT id FROM anc)
-  AND dst_id IN (SELECT id FROM anc)`, s.expID, nodeID)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer edgeRows.Close()
-	var edges []Edge
-	for edgeRows.Next() {
-		var e Edge
-		if err := edgeRows.Scan(&e.From, &e.Rel, &e.To); err != nil {
-			return nil, nil, err
-		}
-		edges = append(edges, e)
-	}
-	return nodes, edges, edgeRows.Err()
+	return nodes, edges, nil
 }
 
 // FindingIntents maps each finding id to the intent that produced it (the

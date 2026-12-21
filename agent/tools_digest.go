@@ -47,6 +47,18 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 	if err != nil || len(ads) == 0 {
 		return nil, nil
 	}
+	digestIDs := make([]int64, len(ads))
+	for i, d := range ads {
+		digestIDs[i] = d.ID
+	}
+	membersByDigest, _ := store.DigestMembersBatch(digestIDs)
+	return coldDigestsFromSnapshot(ads, membersByDigest, cap)
+}
+
+func coldDigestsFromSnapshot(ads []*db.Node, membersByDigest map[int64][]int64, cap int) (shown []map[string]any, moreIDs []int64) {
+	if len(ads) == 0 {
+		return nil, nil
+	}
 	type dg struct {
 		id        int64
 		entry     map[string]any
@@ -58,7 +70,7 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 			Body string `json:"body"`
 		}
 		_ = json.Unmarshal(d.Payload, &p)
-		ms, _ := store.DigestMembers(d.ID) // sorted asc → last = freshest
+		ms := membersByDigest[d.ID] // sorted asc → last = freshest
 		var fresh int64
 		if len(ms) > 0 {
 			fresh = ms[len(ms)-1]

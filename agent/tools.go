@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -372,13 +373,183 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			queryErrors[field] = err.Error()
 		}
 	}
-	evidenceTotals, evidenceErr := t.ts.Stats()
+	const (
+		allRows            = 1 << 30
+		lineageEdgesCap    = 5000
+		openIntentsCap     = 30
+		runningIntentsCap  = 300
+		recentIntentScan   = 300
+		findingListCap     = 10
+		recentFactsCap     = 20
+		recentEvidenceCap  = 20
+		recentDoneCap      = 12
+		coldDigestsCap     = 15
+		goalsCap           = 100
+		hintsCap           = 50
+		findingsScanCap    = 1000
+		factsScanCap       = 1000
+		evidenceScanCap    = 1000
+	)
+
+	var (
+		evidenceTotals   map[string]int
+		evidenceErr      error
+		goals            []*db.Node
+		goalsErr         error
+		hints            []*db.Node
+		hintsErr         error
+		edges            []db.Edge
+		edgesErr         error
+		covered          map[int64]int64
+		coveredErr       error
+		hotAtRender      map[int64]bool
+		fr               []*db.Node
+		frontierErr      error
+		running          []*db.Node
+		runningTotal     int
+		runningErr       error
+		recentIntents    []*db.Node
+		recentDoneErr    error
+		doneIntentsTotal int
+		doneTotalErr     error
+		frontierOpen     int
+		openTotalErr     error
+		vulnNodes        []*db.Node
+		findingsErr      error
+		factNodes        []*db.Node
+		factsErr         error
+		obsNodes         []*db.Node
+		obsErr           error
+		gateNodes        []*db.Node
+		gateErr          error
+		activeDigests    []*db.Node
+		coversByDigest   map[int64][]int64
+		useSnapshotDigest bool
+	)
+
+	// Load the full exploration snapshot once so lineage, hot/cold revival,
+	// counts, lists, and active digests share a single PG round-trip pair
+	// instead of 15+ separate queries. Fall back to targeted queries if the
+	// full-node read fails so partial degradation preserves uncovered views.
+	if allNodes, nodesErr := t.ts.Nodes(allRows); nodesErr == nil {
+		allEdges, allEdgesErr := t.ts.Edges(allRows)
+		evidenceTotals = make(map[string]int)
+		activeDigestSet := make(map[int64]bool)
+		cgNodes := make([]cgNode, 0, len(allNodes))
+		for _, n := range allNodes {
+			evidenceTotals[n.Kind]++
+			cgNodes = append(cgNodes, cgNode{ID: n.ID, Kind: n.Kind, State: n.State})
+			if n.Kind == db.KindDigest && n.State == db.StateDigestActive {
+				activeDigestSet[n.ID] = true
+				activeDigests = append(activeDigests, n)
+			}
+		}
+		var openAll []*db.Node
+		intentsSeen := 0
+		for i := len(allNodes) - 1; i >= 0; i-- {
+			n := allNodes[i]
+			switch n.Kind {
+			case db.KindGoal:
+				if len(goals) < goalsCap {
+					goals = append(goals, n)
+				}
+			case db.KindHint:
+				if len(hints) < hintsCap {
+					hints = append(hints, n)
+				}
+			case db.KindIntent:
+				if intentsSeen < recentIntentScan {
+					recentIntents = append(recentIntents, n)
+					intentsSeen++
+				}
+				switch n.State {
+				case "open":
+					openAll = append(openAll, n)
+				case "running":
+					runningTotal++
+					if len(running) < runningIntentsCap {
+						running = append(running, n)
+					}
+				case "done", "blocked", "exhausted":
+					doneIntentsTotal++
+				}
+			case db.KindFinding:
+				if len(vulnNodes) < findingsScanCap {
+					vulnNodes = append(vulnNodes, n)
+				}
+			case db.KindFact:
+				if len(factNodes) < factsScanCap {
+					factNodes = append(factNodes, n)
+				}
+			case db.KindObservation:
+				if len(obsNodes) < evidenceScanCap {
+					obsNodes = append(obsNodes, n)
+				}
+			case db.KindValidityGate:
+				if len(gateNodes) < evidenceScanCap {
+					gateNodes = append(gateNodes, n)
+				}
+			}
+		}
+		frontierOpen = len(openAll)
+		sort.Slice(openAll, func(i, j int) bool {
+			if openAll[i].Priority != openAll[j].Priority {
+				return openAll[i].Priority > openAll[j].Priority
+			}
+			return openAll[i].ID < openAll[j].ID
+		})
+		if len(openAll) > openIntentsCap {
+			openAll = openAll[:openIntentsCap]
+		}
+		fr = openAll
+
+		if allEdgesErr == nil {
+			edges = allEdges
+			if len(edges) > lineageEdgesCap {
+				edges = edges[:lineageEdgesCap]
+			}
+			covered = make(map[int64]int64)
+			coversByDigest = make(map[int64][]int64, len(activeDigests))
+			cgEdges := make([]cgEdge, 0, len(allEdges))
+			for _, e := range allEdges {
+				cgEdges = append(cgEdges, cgEdge{From: e.From, Rel: e.Rel, To: e.To})
+				if e.Rel == db.RelCovers && activeDigestSet[e.From] {
+					if _, seen := covered[e.To]; !seen {
+						covered[e.To] = e.From
+					}
+					coversByDigest[e.From] = append(coversByDigest[e.From], e.To)
+				}
+			}
+			hotAtRender = newColdGraph(cgNodes, cgEdges).hotSet()
+			useSnapshotDigest = true
+		} else {
+			edgesErr = allEdgesErr
+			coveredErr = allEdgesErr
+			queryError("cold_graph", allEdgesErr)
+		}
+	} else {
+		queryError("cold_graph", nodesErr)
+		evidenceTotals, evidenceErr = t.ts.Stats()
+		goals, goalsErr = t.ts.ListByKind(db.KindGoal, goalsCap)
+		hints, hintsErr = t.ts.ListByKind(db.KindHint, hintsCap)
+		edges, edgesErr = t.ts.Edges(lineageEdgesCap)
+		covered, coveredErr = t.ts.CoveredMembers()
+		fr, frontierErr = t.ts.Frontier(openIntentsCap)
+		running, runningTotal, runningErr = t.ts.RunningIntents(runningIntentsCap)
+		recentIntents, recentDoneErr = t.ts.ListByKind(db.KindIntent, recentIntentScan)
+		doneIntentsTotal, doneTotalErr = t.ts.CountFinishedIntents()
+		frontierOpen, openTotalErr = t.ts.CountOpenIntents()
+		vulnNodes, findingsErr = t.ts.ListByKind(db.KindFinding, findingsScanCap)
+		factNodes, factsErr = t.ts.ListByKind(db.KindFact, factsScanCap)
+		obsNodes, obsErr = t.ts.ListByKind(db.KindObservation, evidenceScanCap)
+		gateNodes, gateErr = t.ts.ListByKind(db.KindValidityGate, evidenceScanCap)
+	}
+
 	for field, kind := range map[string]string{"findings_total": db.KindFinding, "facts": db.KindFact, db.KindObservation + "_total": db.KindObservation, db.KindValidityGate + "_total": db.KindValidityGate} {
 		out[field] = evidenceTotals[kind]
 		queryError(field, evidenceErr)
 	}
 	// goals summary folded in so the planner needn't call list_goals each round.
-	goals, goalsErr := t.ts.ListByKind(db.KindGoal, 100)
 	gsum := make([]map[string]any, 0, len(goals))
 	for _, g := range goals {
 		var p map[string]any
@@ -389,7 +560,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	queryError("goals", goalsErr)
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
 	// planner reads them every round when generating intents (否则只写不读).
-	hints, hintsErr := t.ts.ListByKind(db.KindHint, 50)
 	hsum := make([]map[string]any, 0, len(hints))
 	for _, h := range hints {
 		var p map[string]any
@@ -406,7 +576,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// derived_from — possibly several facts combined) and its yields (the
 	// facts/findings it produced). factFrom maps a fact → the intent that
 	// produced it. This is the relationship layer the flat lists lacked.
-	edges, edgesErr := t.ts.Edges(5000)
 	queryError("lineage", edgesErr)
 	parentsOf := map[int64][]int64{}
 	yieldsOf := map[int64][]int64{}
@@ -425,33 +594,18 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// §6 render-time revival check: a covered member that has become hot again (a new
 	// intent derived from it) must reappear this round — so `hidden` folds a member out
 	// only when it is covered AND still cold.
-	covered, coveredErr := t.ts.CoveredMembers()
 	queryError("covered_members", coveredErr)
-	// Render-time hot set (ancestor of a live intent / fact under a live intent).
-	// §6 revival check: a covered member that revived (now hot) must NOT stay folded
-	// — hidden() only folds a member out when it is covered AND still cold. Computed
-	// every round (cheap for real graph sizes); nil map degrades safely.
-	var hotAtRender map[int64]bool
-	if cg, _, err := loadColdGraph(t.ts); err == nil {
-		hotAtRender = cg.hotSet()
-	} else {
-		queryError("cold_graph", err)
-	}
 	hidden := func(id int64) bool { _, c := covered[id]; return hotAtRender != nil && c && !hotAtRender[id] }
-	const openIntentsCap = 30
-	fr, frontierErr := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 	queryError("open_intents", frontierErr)
-	running, runningTotal, runningErr := t.ts.RunningIntents(300)
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
 	out["running_intents_total"] = runningTotal
 	out["running_intents_truncated"] = runningTotal > len(running)
 	for _, field := range []string{"running_intents", "running_intents_total", "running_intents_truncated"} {
 		queryError(field, runningErr)
 	}
-	all, recentDoneErr := t.ts.ListByKind(db.KindIntent, 300)
 	var recentDone []*db.Node
-	for _, n := range all {
+	for _, n := range recentIntents {
 		switch n.State {
 		case "done", "blocked", "exhausted":
 			if hidden(n.ID) {
@@ -463,28 +617,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// done_intents_total：已结束意图（done/blocked/exhausted）总数，与 recent_done_intents
 	// 平行命名——后者只是它的最新窗口截断视图。两键并排即自描述："看到的是 N/总数"，
 	// 让 planner 去重时别把"没显示"当成"没派过"，无需在提示词里另行解释。
-	if dt, err := t.ts.CountFinishedIntents(); err == nil {
-		out["done_intents_total"] = dt
+	if doneTotalErr == nil {
+		out["done_intents_total"] = doneIntentsTotal
 	} else {
-		queryError("done_intents_total", err)
+		queryError("done_intents_total", doneTotalErr)
 	}
 	// frontier_open：开放意图真实总数（open_intents 只是其中优先级最高的前 N 条截断视图）。
-	if fo, err := t.ts.CountOpenIntents(); err == nil {
-		out["frontier_open"] = fo
+	if openTotalErr == nil {
+		out["frontier_open"] = frontierOpen
 	} else {
-		queryError("frontier_open", err)
+		queryError("frontier_open", openTotalErr)
 	}
-	// findings (confirmed vulns) and facts (worker exploration results) are
-	// now distinct node kinds. recent_facts surfaces fact summaries (esp.
-	// negative results) so the planner sees them in one call; full content
-	// via node_detail(id).
-	vulnNodes, findingsErr := t.ts.ListByKind(db.KindFinding, 1000)
-	factNodes, factsErr := t.ts.ListByKind(db.KindFact, 1000) // newest first
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
-	const findingListCap = 10
 	findingList := make([]map[string]any, 0, findingListCap)
 	for _, n := range vulnNodes {
 		if len(findingList) >= findingListCap {
@@ -503,7 +650,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// recent_facts：非折叠事实里最新的一窗（≤N，factNodes 按 id 降序即最新在前）。已折进
 	// digest 且仍冷的（hidden）走 cold_digests，不在此重复。每条 {id, summary, from_intent?,
 	// confidence?}；evidence 等详情用 node_detail(id)。更早的用 list_facts 翻。
-	const recentFactsCap = 20
 	recentFacts := make([]map[string]any, 0, recentFactsCap)
 	for _, n := range factNodes {
 		if len(recentFacts) >= recentFactsCap {
@@ -531,31 +677,36 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if evidenceErr != nil {
 		out["evidence_error"] = evidenceErr.Error()
 	}
-	for _, kind := range []string{db.KindObservation, db.KindValidityGate} {
-		nodes, err := t.ts.ListByKind(kind, 1000)
-		if err != nil {
-			out["evidence_error"] = err.Error()
-			queryError("recent_"+kind, err)
+	for _, item := range []struct {
+		kind  string
+		nodes []*db.Node
+		err   error
+	}{
+		{db.KindObservation, obsNodes, obsErr},
+		{db.KindValidityGate, gateNodes, gateErr},
+	} {
+		if item.err != nil {
+			out["evidence_error"] = item.err.Error()
+			queryError("recent_"+item.kind, item.err)
 			continue
 		}
 		if evidenceErr == nil {
-			out[kind+"_total"] = evidenceTotals[kind]
+			out[item.kind+"_total"] = evidenceTotals[item.kind]
 		}
-		entries := make([]map[string]any, 0, 20)
-		for _, node := range nodes {
+		entries := make([]map[string]any, 0, recentEvidenceCap)
+		for _, node := range item.nodes {
 			if hidden(node.ID) {
 				continue
 			}
 			entries = append(entries, compactNode(node))
-			if len(entries) == 20 {
+			if len(entries) == recentEvidenceCap {
 				break
 			}
 		}
-		out["recent_"+kind] = entries
+		out["recent_"+item.kind] = entries
 	}
 	// recent_done_intents：非折叠的已结束意图里最新的一窗（≤N，recentDone 已按 id 降序）。
 	// 更早的看 done_intents_total 计数 + node_detail(id)。
-	const recentDoneCap = 12
 	if len(recentDone) > recentDoneCap {
 		recentDone = recentDone[:recentDoneCap]
 	}
@@ -563,8 +714,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	queryError("recent_done_intents", recentDoneErr)
 	// cold-digest §6.1: 折叠冷区的 digest body，按最新成员时间降序取前 N；被截的更旧 digest
 	// 只给裸 id（仍可 expand_digest 展开），避免冷区唯一出口被无限拉长。
-	const coldDigestsCap = 15
-	if cds, more := coldDigestsRecent(t.ts, coldDigestsCap); len(cds) > 0 {
+	var cds []map[string]any
+	var more []int64
+	if useSnapshotDigest {
+		cds, more = coldDigestsFromSnapshot(activeDigests, coversByDigest, coldDigestsCap)
+	} else {
+		cds, more = coldDigestsRecent(t.ts, coldDigestsCap)
+	}
+	if len(cds) > 0 {
 		out["cold_digests"] = cds // [{id, body, member_count}] —— 直接读 body (§6.1)
 		if len(more) > 0 {
 			out["cold_digests_more"] = more // 被截断的更旧 digest 的 id；用 expand_digest(id) 展开
