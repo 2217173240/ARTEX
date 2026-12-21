@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -37,7 +36,7 @@ func (s *Server) findingMutationTools() []actool.CoreTool {
 			if taskID <= 0 || fid <= 0 {
 				return actool.Errorf("task_id 与独立 finding_id 必填"), nil
 			}
-			if contextTask := intercept.TaskIDFromContext(ctx); contextTask != "" && contextTask != i64s(taskID) {
+			if callerTask := s.callerTaskID(ctx); callerTask > 0 && callerTask != taskID {
 				return actool.Errorf("当前任务上下文不允许修改其他来源任务的漏洞；继承记录只读"), nil
 			}
 			if s.m.ResolveTask(i64s(taskID)) == nil {

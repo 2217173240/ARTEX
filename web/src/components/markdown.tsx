@@ -3,10 +3,36 @@
 import * as React from "react";
 
 import { ImageOff } from "lucide-react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { httpHref, sameOriginImageSrc } from "@/lib/markdown-url";
+
+const PreContext = React.createContext(false);
+
+function MarkdownPre({ node, children, ...p }: React.ComponentPropsWithoutRef<"pre"> & ExtraProps) {
+  return (
+    <PreContext.Provider value={true}>
+      <pre className="my-1.5 overflow-auto rounded-md bg-muted/70 p-2.5 text-xs leading-relaxed" {...p}>
+        {children}
+      </pre>
+    </PreContext.Provider>
+  );
+}
+
+function MarkdownCode({ node, className, children, ...rest }: React.ComponentPropsWithoutRef<"code"> & ExtraProps) {
+  const inPre = React.useContext(PreContext);
+  const block = inPre || /language-/.test(className || "");
+  return block ? (
+    <code className={className ? `block font-mono text-xs ${className}` : "block font-mono text-xs"} {...rest}>
+      {children}
+    </code>
+  ) : (
+    <code className="break-all rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]" {...rest}>
+      {children}
+    </code>
+  );
+}
 
 // Tailwind-styled element overrides (no typography plugin in this project, so we
 // style each element). `node` is stripped — it's not a valid DOM attribute.
@@ -50,21 +76,8 @@ const components: Components = {
   blockquote: ({ node, ...p }) => (
     <blockquote className="my-1 border-l-2 border-border pl-2.5 text-muted-foreground" {...p} />
   ),
-  pre: ({ node, ...p }) => (
-    <pre className="my-1.5 overflow-auto rounded-md bg-muted/70 p-2.5 text-xs leading-relaxed" {...p} />
-  ),
-  code: ({ node, className, children, ...rest }) => {
-    const block = /language-/.test(className || "");
-    return block ? (
-      <code className={"font-mono text-xs " + (className || "")} {...rest}>
-        {children}
-      </code>
-    ) : (
-      <code className="break-all rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]" {...rest}>
-        {children}
-      </code>
-    );
-  },
+  pre: MarkdownPre,
+  code: MarkdownCode,
   table: ({ node, ...p }) => (
     <div className="my-1.5 overflow-x-auto">
       <table className="w-full border-collapse text-xs" {...p} />

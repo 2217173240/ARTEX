@@ -22,12 +22,14 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
+import { summarizeDashboardFindings } from "@/lib/dashboard-finding-stats";
 import { tActive, useI18n } from "@/lib/i18n";
 import type {
   Activity,
   Agent,
   ConvTokenSummary,
   Finding,
+  FindingStats,
   InterceptPending,
   LLMProfile,
   MCPServer,
@@ -135,6 +137,7 @@ export default function DashboardPage() {
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [findingStats, setFindingStats] = React.useState<FindingStats | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
   const [pending, setPending] = React.useState<InterceptPending[]>([]);
@@ -178,8 +181,9 @@ export default function DashboardPage() {
     let alive = true;
     const stop = startVisibilityPoll(async () => {
       try {
-        const [findings, stats, settings, pending, activity, conversationTokens] = await Promise.all([
+        const [findings, findingStats, stats, settings, pending, activity, conversationTokens] = await Promise.all([
           api.findings(),
+          api.findingStats(),
           api.stats(),
           api.settings(),
           api.interceptPending(),
@@ -188,6 +192,7 @@ export default function DashboardPage() {
         ]);
         if (!alive) return;
         setFindings(findings);
+        setFindingStats(findingStats);
         setStats(stats);
         setSettings(settings);
         setPending(pending);
@@ -245,13 +250,10 @@ export default function DashboardPage() {
     return m;
   }, [tasks]);
 
-  const findingsBySev = React.useMemo(() => {
-    const m = { critical: 0, high: 0, medium: 0, low: 0 };
-    for (const f of findings) {
-      if (f.severity in m) m[f.severity as keyof typeof m]++;
-    }
-    return m;
-  }, [findings]);
+  const findingCounts = React.useMemo(
+    () => summarizeDashboardFindings(findingStats, findings),
+    [findingStats, findings],
+  );
 
   const sortedTasks = React.useMemo(
     () =>
@@ -526,24 +528,24 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <BugIcon className="size-3" /> {uiText("确认发现")}
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+            <div className="text-2xl font-semibold tabular-nums">{findingCounts.total}</div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
             <span className="text-rose-700 dark:text-rose-500">
               {uiText("严重")}
-              {findingsBySev.critical}
+              {findingCounts.critical}
             </span>
             <span className="text-red-700 dark:text-red-400">
               {uiText("高危")}
-              {findingsBySev.high}
+              {findingCounts.high}
             </span>
             <span className="text-amber-700 dark:text-amber-400">
               {uiText("中危")}
-              {findingsBySev.medium}
+              {findingCounts.medium}
             </span>
             <span className="text-slate-600 dark:text-slate-400">
               {uiText("低危")}
-              {findingsBySev.low}
+              {findingCounts.low}
             </span>
           </CardContent>
         </Card>

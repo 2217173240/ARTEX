@@ -45,20 +45,24 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	fmt.Fprintf(&b, "- **生成时间**：%s\n", generatedAt.Format("2006-01-02 15:04:05"))
 	fmt.Fprintf(&b, "- **发现总数**：%d 个\n\n", len(items))
 
-	// 摘要:各严重等级计数。
-	counts := map[string]int{}
+	// 摘要:各严重等级计数（与 sortFindingsForExport 共用 db.SeverityRank）。
+	counts := make([]int, 5)
 	for _, f := range items {
-		counts[f.Severity]++
+		rank := db.SeverityRank(f.Severity)
+		if rank < 0 || rank >= len(counts) {
+			rank = 0
+		}
+		counts[rank]++
 	}
 	b.WriteString("## 摘要\n\n")
 	b.WriteString("| 严重等级 | 数量 |\n| --- | --- |\n")
 	for _, s := range []struct{ key, label string }{
 		{"critical", "严重"}, {"high", "高危"}, {"medium", "中危"}, {"low", "低危"},
 	} {
-		fmt.Fprintf(&b, "| %s | %d |\n", s.label, counts[s.key])
+		fmt.Fprintf(&b, "| %s | %d |\n", s.label, counts[db.SeverityRank(s.key)])
 	}
-	if counts["unassessed"] > 0 {
-		fmt.Fprintf(&b, "| 待评估 | %d |\n", counts["unassessed"])
+	if counts[0] > 0 {
+		fmt.Fprintf(&b, "| 其他 / 未评级 | %d |\n", counts[0])
 	}
 	b.WriteString("\n")
 

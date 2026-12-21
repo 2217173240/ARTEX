@@ -35,16 +35,16 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-004] Archive, Path Traversal, Symlink & Rooted FS Escapes
 - **Status**: `PROMOTED -> L1/L2:os.OpenRoot + server/structural_invariants_test.go`
-- **Seen**: 11× (2026-10-11, 2026-10-12, 2026-10-13, 2026-11-24, 2026-11-27, 2026-12-02, 2026-12-04, 2026-12-07, 2026-12-09, 2026-12-15)
+- **Seen**: 12× (2026-10-11, 2026-10-12, 2026-10-13, 2026-11-24, 2026-11-27, 2026-12-02, 2026-12-04, 2026-12-07, 2026-12-09, 2026-12-14, 2026-12-15)
 - **Incidents**: `146e560d`, `f2936113`, `cf57774c`, `8c568239`, `689c4f5e`, `89e8b699`, `4a37835e`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `server/task_archive_package_test.go` (symlinks), `server/task_archive_special_unix_test.go` (FIFO), `server/task_delete_barrier_test.go`, `server/traffic_delete_recovery_test.go` (`TestRecoverHostDeleteStagesRejectsUnknownArchiveID`), `server/workspace_guard_test.go` (`TestWorkspaceDeniesInternalTranscriptsAndNoa`) and `server/structural_invariants_test.go` (canonical task ID).
+- **Paired Eval / Fixture**: `server/task_archive_package_test.go` (symlinks), `server/task_archive_special_unix_test.go` (FIFO), `server/task_delete_barrier_test.go`, `server/traffic_delete_recovery_test.go` (`TestRecoverHostDeleteStagesRejectsUnknownArchiveID`), `server/workspace_guard_test.go` (`TestWorkspaceDeniesInternalTranscriptsAndNoa`), `server/structural_invariants_test.go` (canonical task ID), `traffic/archive_integrity_test.go` (`TestExportHostsSplitsLegacyHTTPBodies`, `TestTrafficArchiveRestoreKeepsSpilledBodySearchable`).
 - **Ablation Trigger**: Remove manual path-anchoring reminders from backend docs once all workspace/archive/CA file opens compile through rooted `os.OpenRoot` wrappers enforced by package-wide AST guards.
 
 ### [L-005] Concurrency Races, Cancel-EOF & Shutdown Barriers
 - **Status**: `PROMOTED -> L3:make test-race-soak (./server ./mcphttp ./selfupdate) + selfupdate/stage_security_test.go + third_party/norma/tool/bash_kill_test.go`
-- **Seen**: 10× (2026-10-13, 2026-10-14, 2026-11-27, 2026-12-09, 2026-12-10)
+- **Seen**: 11× (2026-10-13, 2026-10-14, 2026-11-27, 2026-12-09, 2026-12-10, 2026-12-14)
 - **Incidents**: `c968e64c`, `c35dbe90`, `dd380b4a`, `76cca04f`, `127d2e7c`
-- **Paired Eval / Fixture**: `selfupdate/stage_security_test.go` (`TestDownloadCanceledCleanEOFReturnsCanceled`), `server/task_delete_barrier_test.go`, `mcphttp/client_sse_test.go`, `third_party/norma/tool/bash_kill_test.go` (`TestBashSyncTimeoutKillsProcessGroup`, `TestBashSyncWaitDelayUnblocksPipe`)
+- **Paired Eval / Fixture**: `selfupdate/stage_security_test.go` (`TestDownloadCanceledCleanEOFReturnsCanceled`), `server/task_delete_barrier_test.go`, `server/logsink_concurrency_test.go` (`TestLogSinkSetDBSkippedWhenContextCanceled`), `traffic/archive_integrity_test.go` (`TestExportHostsSingleConnection`), `db/exploration_test.go` (`TestAddNodeAndRecordFindingRejectMissingAssetAnchors`), `mcphttp/client_sse_test.go`, `third_party/norma/tool/bash_kill_test.go` (`TestBashSyncTimeoutKillsProcessGroup`, `TestBashSyncWaitDelayUnblocksPipe`)
 - **Ablation Trigger**: Remove ad-hoc cancel/EOF and lock-ordering prose once CI `-race -count=3` soak, nil-safe `lifecycleCtx()` AST guard, and no-I/O-under-lock invariants are green across all backend packages.
 
 ### [L-006] Point-Patch AST Guards Missing Sibling Entrypoints
@@ -70,9 +70,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-009] UI Narrow-Viewport Overflow, A11y & i18n Leaks
 - **Status**: `PROMOTED -> L2/L3:web/scripts/i18n-audit.mjs + web/biome.json + scripts/audit-ui-browser.sh`
-- **Seen**: 6× (2026-10-14, 2026-10-23, 2026-11-30, 2026-12-07, 2026-12-09)
+- **Seen**: 7× (2026-10-14, 2026-10-23, 2026-11-30, 2026-12-07, 2026-12-09, 2026-12-14)
 - **Incidents**: `52645d53`, `fa049e88`, `0f1d2ac9`, `6a8dbd61`, `ef775f3e`, `127d2e7c`
-- **Paired Eval / Fixture**: `web/scripts/i18n-audit.mjs` (English dictionary content), `scripts/audit-ui-browser.sh` (axe violations, horizontal overflow and Lighthouse score thresholds).
+- **Paired Eval / Fixture**: `web/scripts/i18n-audit.mjs` (English dictionary content), `web/src/lib/markdown-render.test.mjs`, `scripts/audit-ui-browser.sh` (axe violations, horizontal overflow and Lighthouse score thresholds).
 - **Ablation Trigger**: Ablate manual UI checklist prose in `docs/contracts/web-ui.md` once CI runs Biome 0-error, strict `i18n-audit.mjs`, and real rendered layout/IME/a11y assertions.
 
 ### [L-010] IPv6, Mapped IPv4, CIDR & Scope Normalization
