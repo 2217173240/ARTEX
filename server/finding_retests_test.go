@@ -132,7 +132,7 @@ func TestRetestActiveStatusLifecycle(t *testing.T) {
 		}
 		check("running", c.ID)
 		if terminal == "completed" {
-			if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, "fixed", "summary", "proof"); err != nil {
+			if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, "fixed", "summary", "proof", "benign control request returned 200"); err != nil {
 				t.Fatal(err)
 			}
 			check("running", c.ID) // A staged verdict is still running until the turn ends.
@@ -201,7 +201,7 @@ func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
 	if listing.Code != 200 || strings.Contains(listing.Body.String(), `"snapshot"`) {
 		t.Fatalf("history %d %s", listing.Code, listing.Body)
 	}
-	res, err := s.findingRetestTools()[1].Call(intercept.WithConvID(t.Context(), *rows[0].ConversationID), json.RawMessage(`{"verdict":"fixed","summary":"bad overwrite","evidence":"bad"}`), nil)
+	res, err := s.findingRetestTools()[1].Call(intercept.WithConvID(t.Context(), *rows[0].ConversationID), json.RawMessage(`{"verdict":"fixed","summary":"bad overwrite","evidence":"bad","negative_control":"benign control returned 200"}`), nil)
 	if err != nil || !res.IsError {
 		t.Fatal("sealed result accepted", res, err)
 	}
@@ -253,7 +253,7 @@ func TestRetestFixedUpdatesFindingThroughConversation(t *testing.T) {
 	var calls atomic.Int32
 	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		if calls.Add(1) == 1 {
-			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"修复生效","evidence":"原触发条件失效，正常对照仍可用。"}`)}}}, "tool_use", llm.Usage{}, nil
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"修复生效","evidence":"原触发条件失效，正常对照仍可用。","negative_control":"GET /orders/1 正常返回 200"}`)}}}, "tool_use", llm.Usage{}, nil
 		}
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("结论已保存")}}, "end_turn", llm.Usage{}, nil
 	}})
@@ -290,7 +290,7 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 		t.Fatal("invalid request created state")
 	}
 	for _, tool := range s.findingRetestTools() {
-		res, err := tool.Call(t.Context(), json.RawMessage(`{"verdict":"fixed","summary":"x","evidence":"y"}`), nil)
+		res, err := tool.Call(t.Context(), json.RawMessage(`{"verdict":"fixed","summary":"x","evidence":"y","negative_control":"z"}`), nil)
 		if err != nil || !res.IsError {
 			t.Fatal("unassociated conversation accepted", tool.Name(), res, err)
 		}

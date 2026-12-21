@@ -405,7 +405,10 @@ func extractTitle(body []byte) string {
 	if m == nil {
 		return ""
 	}
-	return strings.TrimSpace(html.UnescapeString(string(m[1])))
+	// Replace invalid UTF-8 sequences and strip NUL bytes so PostgreSQL never
+	// drops the whole asset upsert on legacy-encoded or malformed titles.
+	title := strings.ToValidUTF8(html.UnescapeString(string(m[1])), "\uFFFD")
+	return strings.TrimSpace(strings.ReplaceAll(title, "\x00", ""))
 }
 
 func uniq(in []string) []string {
