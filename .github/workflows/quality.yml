@@ -90,6 +90,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          # Isolate Linux x64 -race (CGO_ENABLED=1) build cache from native/image non-race cache.
           cache-dependency-path: |
             go.mod
             go.sum
@@ -97,6 +98,7 @@ jobs:
             third_party/go-mitmproxy/go.sum
             third_party/norma/go.mod
             third_party/norma/go.sum
+            LICENSE
       - name: Race tests with a fresh database for each package
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
@@ -125,6 +127,7 @@ jobs:
             third_party/go-mitmproxy/go.sum
             third_party/norma/go.mod
             third_party/norma/go.sum
+            LICENSE
       - name: Patched proxy dependency regression tests
         working-directory: third_party/go-mitmproxy
         run: go test -race -count=1 ./...
@@ -158,6 +161,7 @@ jobs:
             third_party/go-mitmproxy/go.sum
             third_party/norma/go.mod
             third_party/norma/go.sum
+            LICENSE
       - name: Concurrency race soak (mcphttp, selfupdate, and server)
         run: make test-race-soak
 
@@ -184,6 +188,8 @@ jobs:
         with:
           path: web/.next/cache
           key: ${{ runner.os }}-${{ runner.arch }}-node22-next-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-node22-next-
       - name: Build static mock UI
         env:
           NEXT_EXPORT: "1"
@@ -226,6 +232,8 @@ jobs:
             web/.next/cache
             web/tsconfig.tsbuildinfo
           key: ${{ runner.os }}-${{ runner.arch }}-node22-next-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-node22-next-
       - name: Lint, typecheck, contracts, tests, and dependency audit
         shell: bash
         run: |

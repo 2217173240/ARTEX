@@ -101,34 +101,24 @@ jobs:
           export ARTEX_TEST_PYTHON
           tmp="$(mktemp -d "${RUNNER_TEMP}/native-tests.XXXXXX")"
           trap 'rm -rf "$tmp"' EXIT
-          names=()
-          pids=()
-          run_bg() {
-            local name="$1"; shift
-            names+=("$name")
-            ("$@") >"$tmp/$name.log" 2>&1 &
-            pids+=("$!")
-          }
-          # Combine the two non-embedui ./server selections into one invocation so
-          # ./server compiles and links once instead of twice, and overlap with
-          # the remaining independent package suites.
-          run_bg server-native go test -timeout 120s -count=1 ./server -run '^Test(AuthState|SetupTokenFile|JWTKeyConcurrentCreation|PrepareAuthSetup|AuthInitRequiresOwnership|AdminSessionsRequire|WorkspaceRejectsEscapingSymlinks|WorkspaceNormalFlowsAndRelativeSymlinks|WorkspaceReadSizeAndBinaryLimits|ChatUploadConcurrentNamesDoNotClobber|SkillPath|ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)'
-          run_bg evidence-native go test -timeout 60s -v -count=1 ./evidence -run '^TestEvidenceNative'
-          run_bg server-webui go test -tags embedui -timeout 60s -v -count=1 ./server -run '^TestWebUI'
-          run_bg selfupdate-processenv go test -timeout 180s -count=1 ./selfupdate ./internal/processenv
-          run_bg agent-env go test -timeout 60s -count=1 ./agent -run '^Test(ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)'
+          # Overlap selfupdate/processenv (8-25s HTTP/process tests, tiny compile graph)
+          # with sequential server/evidence/agent/webui runs to avoid 5-way linker and
+          # Windows Defender contention on 3-4 core runners.
+          go test -timeout 180s -count=1 ./selfupdate ./internal/processenv >"$tmp/selfupdate.log" 2>&1 &
+          selfupdate_pid=$!
           failed=0
-          for i in "${!pids[@]}"; do
-            name="${names[$i]}"
-            if wait "${pids[$i]}"; then
-              echo "=== PASS: $name ==="
-              cat "$tmp/$name.log"
-            else
-              echo "=== FAIL: $name ===" >&2
-              cat "$tmp/$name.log" >&2
-              failed=1
-            fi
-          done
+          go test -timeout 120s -count=1 ./server -run '^Test(AuthState|SetupTokenFile|JWTKeyConcurrentCreation|PrepareAuthSetup|AuthInitRequiresOwnership|AdminSessionsRequire|WorkspaceRejectsEscapingSymlinks|WorkspaceNormalFlowsAndRelativeSymlinks|WorkspaceReadSizeAndBinaryLimits|ChatUploadConcurrentNamesDoNotClobber|SkillPath|ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)' || failed=1
+          go test -timeout 60s -v -count=1 ./evidence -run '^TestEvidenceNative' || failed=1
+          go test -timeout 60s -count=1 ./agent -run '^Test(ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)' || failed=1
+          go test -tags embedui -timeout 60s -v -count=1 ./server -run '^TestWebUI' || failed=1
+          if wait "$selfupdate_pid"; then
+            echo "=== PASS: selfupdate-processenv ==="
+            cat "$tmp/selfupdate.log"
+          else
+            echo "=== FAIL: selfupdate-processenv ===" >&2
+            cat "$tmp/selfupdate.log" >&2
+            failed=1
+          fi
           exit "$failed"
       - name: Set up and verify pinned nfpm
         if: matrix.os == 'linux'

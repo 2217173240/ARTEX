@@ -1,13 +1,15 @@
 import argparse
 import json
 import os
+import pathlib
 import re
 import subprocess
 import time
 
 TIMINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "package-timings.json")
 SKIP_PATTERN = "^TestLiveContextReview$"
-EXCLUDED_TESTS = {"TestLiveContextReview"}
+EXCLUDED_TESTS = {"TestLiveContextReview", "TestMain"}
+TEST_FUNC_RE = re.compile(r"^func\s+(Test[A-Z0-9_]\w*)\s*\([^)]*\*testing\.T\s*\)", re.MULTILINE)
 
 
 def packages():
@@ -109,19 +111,25 @@ def parse_work_unit(unit):
 
 
 def list_package_tests(package):
+    """通过 `go list -json` 获取受 build tag 过滤后的测试文件并静态扫描顶层 Test 函数，
+    避免 `go test -list` 先行编译链接整包（每次额外耗 ~37s）。"""
     output = subprocess.run(
-        ["go", "test", "-list", "^Test", package],
+        ["go", "list", "-json", package],
         check=True,
         text=True,
         stdout=subprocess.PIPE,
     ).stdout
-    tests = []
-    for line in output.splitlines():
-        name = line.strip()
-        if not name.startswith("Test") or " " in name or name in EXCLUDED_TESTS:
-            continue
-        tests.append(name)
-    return sorted(set(tests))
+    info = json.loads(output)
+    pkg_dir = pathlib.Path(info["Dir"])
+    files = list(info.get("TestGoFiles") or []) + list(info.get("XTestGoFiles") or [])
+    tests = set()
+    for fname in files:
+        src = (pkg_dir / fname).read_text(encoding="utf-8")
+        for match in TEST_FUNC_RE.finditer(src):
+            name = match.group(1)
+            if name not in EXCLUDED_TESTS:
+                tests.add(name)
+    return sorted(tests)
 
 
 def partition_package_tests(test_names, slices, test_timings=None, default_estimate=0.15):

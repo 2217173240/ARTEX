@@ -37,7 +37,7 @@ CodeQL 的 Go 任务也显式选择同一工具链；其他语言不安装 Go，
 
 ## 缓存与工具
 
-所有 Ubuntu 任务统一固定在 `ubuntu-24.04`（预装 Go 1.27.4，且 Linux x64 Go 缓存在各任务间共享一份键，不再同时保留 `ubuntu26` 与 `ubuntu24` 双份缓存）。Node 使用 `setup-node` 的 npm 缓存，仍通过 lockfile 执行 `npm ci`。Go 使用 `setup-go` 的模块与编译缓存；依赖键覆盖本次任务实际使用的模块。原生测试与发行构建统一 `-trimpath`，复用编译缓存，同时保留 `-count=1` 强制执行测试。
+所有 Ubuntu 任务统一固定在 `ubuntu-24.04`（预装 Go 1.27.4，不再同时保留 `ubuntu26` 与 `ubuntu24` 双份缓存）。Linux x64 的 `-race`（`CGO_ENABLED=1`）Go 缓存与 `native`/`image` 的非 race（`CGO_ENABLED=0`）Go 缓存通过 `setup-go` 的 `cache-dependency-path` 隔离复用，避免竞态任务命中非 race 主键后每次重编标准库和依赖。重包 `server` 的测试拆分通过 `go list -json` 获取 build-tag 解析后的测试文件并静态扫描顶层 `Test*` 函数，避免 `go test -list` 先行编译链接整包。Node 使用 `setup-node` 的 npm 缓存，仍通过 lockfile 执行 `npm ci`。Go 使用 `setup-go` 的模块与编译缓存；依赖键覆盖本次任务实际使用的模块。原生测试与发行构建统一 `-trimpath`，复用编译缓存，同时保留 `-count=1` 强制执行测试。
 
 前端 `.next/cache` 与 TypeScript 增量元数据仅按平台、Node 版本、依赖 lockfile 与 Next/TS 配置生成缓存键（不把 `web/src/**` 纳入键哈希），避免每次改前端源码都新写约 115 MB 缓存冲爆 10 GB 配额；`frontend-ui` 只读恢复缓存，由 `frontend` 维护可复用基线。每次仍执行全部 Node 测试、独立 TypeScript 检查和静态导出，不缓存测试结果或导出产物。
 
