@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/lqqyt2423/go-mitmproxy/cert"
 	"github.com/lqqyt2423/go-mitmproxy/internal/helper"
@@ -16,18 +18,31 @@ import (
 )
 
 type attackerListener struct {
-	connChan chan net.Conn
+	connChan  chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func (l *attackerListener) accept(conn net.Conn) {
-	l.connChan <- conn
+	select {
+	case l.connChan <- conn:
+	case <-l.closed:
+		_ = conn.Close()
+	}
 }
 
 func (l *attackerListener) Accept() (net.Conn, error) {
-	c := <-l.connChan
-	return c, nil
+	select {
+	case c := <-l.connChan:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
 }
-func (l *attackerListener) Close() error   { return nil }
+func (l *attackerListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
 func (l *attackerListener) Addr() net.Addr { return nil }
 
 type attackerConn struct {
@@ -70,6 +85,7 @@ func newAttacker(proxy *Proxy) (*attacker, error) {
 		},
 		listener: &attackerListener{
 			connChan: make(chan net.Conn),
+			closed:   make(chan struct{}),
 		},
 	}
 
@@ -99,14 +115,23 @@ func (a *attacker) start() error {
 	return a.server.Serve(a.listener)
 }
 
+func (a *attacker) close() error {
+	return errors.Join(a.listener.Close(), a.server.Close())
+}
+
+func (a *attacker) shutdown(ctx context.Context) error {
+	return errors.Join(a.listener.Close(), a.server.Shutdown(ctx))
+}
+
 func (a *attacker) serveConn(clientTlsConn *tls.Conn, connCtx *ConnContext) {
 	connCtx.ClientConn.NegotiatedProtocol = clientTlsConn.ConnectionState().NegotiatedProtocol
 
-	if connCtx.ClientConn.NegotiatedProtocol == "h2" && connCtx.ServerConn != nil {
-		connCtx.ServerConn.client = &http.Client{
+	sc := connCtx.getServerConn()
+	if connCtx.ClientConn.NegotiatedProtocol == "h2" && sc != nil {
+		sc.client = &http.Client{
 			Transport: &http2.Transport{
 				DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-					return connCtx.ServerConn.tlsConn, nil
+					return sc.tlsConn, nil
 				},
 				DisableCompression: true,
 			},
@@ -213,7 +238,10 @@ func (a *attacker) initHttpDialFn(req *http.Request) {
 			},
 		}
 
-		connCtx.ServerConn = serverConn
+		if !connCtx.setServerConn(serverConn) {
+			_ = cw.Close()
+			return net.ErrClosed
+		}
 		for _, addon := range proxy.Addons {
 			addon.ServerConnected(connCtx)
 		}
@@ -309,7 +337,10 @@ func (a *attacker) httpsDial(ctx context.Context, req *http.Request) (net.Conn, 
 		proxy:   proxy,
 		connCtx: connCtx,
 	}
-	connCtx.ServerConn = serverConn
+	if !connCtx.setServerConn(serverConn) {
+		_ = serverConn.Conn.Close()
+		return nil, net.ErrClosed
+	}
 	for _, addon := range connCtx.proxy.Addons {
 		addon.ServerConnected(connCtx)
 	}
@@ -385,7 +416,7 @@ func (a *attacker) httpsTlsDial(ctx context.Context, cconn net.Conn, conn net.Co
 		log.Error(err)
 		return
 	}
-	serverTlsStateChan <- connCtx.ServerConn.tlsState
+	serverTlsStateChan <- connCtx.getServerConn().tlsState
 
 	// wait client handshake finish
 	select {
@@ -541,7 +572,7 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 		}
 
 		if reqBuf == nil {
-			log.Warnf("request body size >= %v\n", proxy.Opts.StreamLargeBodies)
+			log.Warnf("request body size > %v\n", proxy.Opts.StreamLargeBodies)
 			f.Stream = true
 		} else {
 			f.Request.Body = reqBuf
@@ -589,7 +620,8 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 	if useSeparateClient {
 		proxyRes, err = a.client.Do(proxyReq)
 	} else {
-		if f.ConnContext.ServerConn == nil && f.ConnContext.dialFn != nil {
+		sc := f.ConnContext.getServerConn()
+		if sc == nil && f.ConnContext.dialFn != nil {
 			if err := f.ConnContext.dialFn(req.Context()); err != nil {
 				for _, addon := range proxy.Addons {
 					addon.RequestError(f, err)
@@ -602,8 +634,13 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 				res.WriteHeader(502)
 				return
 			}
+			sc = f.ConnContext.getServerConn()
 		}
-		proxyRes, err = f.ConnContext.ServerConn.client.Do(proxyReq)
+		if sc == nil {
+			res.WriteHeader(502)
+			return
+		}
+		proxyRes, err = sc.client.Do(proxyReq)
 	}
 	if err != nil {
 		logErr(log, err)
@@ -615,7 +652,7 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 	}
 
 	if proxyRes.Close {
-		f.ConnContext.closeAfterResponse = true
+		f.ConnContext.setCloseAfterResponse(true)
 	}
 
 	defer proxyRes.Body.Close()
@@ -662,7 +699,7 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if resBuf == nil {
-			log.Warnf("response body size >= %v\n", proxy.Opts.StreamLargeBodies)
+			log.Warnf("response body size > %v\n", proxy.Opts.StreamLargeBodies)
 			f.Stream = true
 		} else {
 			f.Response.Body = resBuf

@@ -41,12 +41,45 @@ func hashPath(dir, hash string) (string, error) {
 	return filepath.Join(dir, "blobs", hash[:2], hash+".bin"), nil
 }
 
-func verifyFile(path, hash string, length int64) error {
+type blobKey struct {
+	hash   string
+	length int64
+}
+
+func openRegularFile(path string) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("evidence file is not regular: %s", path)
+	}
 	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || !os.SameFile(info, st) {
+		_ = f.Close()
+		return nil, fmt.Errorf("evidence file changed while opening: %s", path)
+	}
+	return f, nil
+}
+
+func verifyFile(path, hash string, length int64) error {
+	f, err := openRegularFile(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	return verifyOpenFile(f, hash, length)
+}
+
+func verifyOpenFile(f *os.File, hash string, length int64) error {
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
@@ -62,6 +95,10 @@ func verifyFile(path, hash string, length int64) error {
 // synced where supported. Failed SQL commits may leave unreferenced files;
 // GC reaps those after a full day's grace period.
 func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string) (hash string, err error) {
+	return s.writeBodySeen(r, expectedLength, expectedHash, nil)
+}
+
+func (s *Store) writeBodySeen(r io.Reader, expectedLength int64, expectedHash string, seen map[blobKey]struct{}) (hash string, err error) {
 	stage := filepath.Join(s.Dir, ".staging")
 	if err = os.MkdirAll(stage, 0o700); err != nil {
 		return
@@ -70,7 +107,7 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	if err != nil {
 		return "", err
 	}
-	defer func() { f.Close(); os.Remove(f.Name()) }()
+	defer func() { _ = f.Close(); _ = os.Remove(f.Name()) }()
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), r)
 	if err != nil {
@@ -93,9 +130,21 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	if err != nil {
 		return "", err
 	}
-	if _, err = os.Stat(path); err == nil {
+	key := blobKey{hash: hash, length: n}
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("evidence file is not regular: %s", path)
+		}
+		if seen != nil {
+			if _, ok := seen[key]; ok {
+				return hash, nil
+			}
+		}
 		if err = verifyFile(path, hash, n); err != nil {
 			return "", err
+		}
+		if seen != nil {
+			seen[key] = struct{}{}
 		}
 		// Refresh the grace period for a restored but not-yet-committed body.
 		now := time.Now()
@@ -109,7 +158,13 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	if err = os.Rename(f.Name(), path); err != nil {
 		return "", err
 	}
-	return hash, syncDir(filepath.Dir(path))
+	if err = syncDir(filepath.Dir(path)); err != nil {
+		return "", err
+	}
+	if seen != nil {
+		seen[key] = struct{}{}
+	}
+	return hash, nil
 }
 
 // Windows cannot flush this read-only directory handle. Validate it on every
@@ -176,12 +231,13 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 		ids[i] = ref.TrafficID
 		byID[ref.TrafficID] = ref
 	}
+	seen := make(map[blobKey]struct{}, len(refs)*2)
 	err = s.Traffic.ReadEvidence(ctx, ids, func(e traffic.EvidenceExchange) error {
-		rh, err := s.writeBody(e.Request, e.ReqLen, e.ReqHash)
+		rh, err := s.writeBodySeen(e.Request, e.ReqLen, e.ReqHash, seen)
 		if err != nil {
 			return err
 		}
-		ph, err := s.writeBody(e.Response, e.RespLen, e.RespHash)
+		ph, err := s.writeBodySeen(e.Response, e.RespLen, e.RespHash, seen)
 		if err != nil {
 			return err
 		}
@@ -273,11 +329,19 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 	if err != nil {
 		return nil, 0, err
 	}
-	if err = verifyFile(path, hash, length); err != nil {
+	f, err := openRegularFile(path)
+	if err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(path)
-	return f, length, err
+	if err = verifyOpenFile(f, hash, length); err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	return f, length, nil
 }
 
 // CopySnapshots is used by both report downloads and portable task archives.
@@ -287,14 +351,20 @@ func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenc
 }
 
 func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest string) error {
+	seen := make(map[blobKey]struct{}, len(snapshots)*2)
 	for _, v := range snapshots {
 		for _, body := range []struct {
 			hash   string
 			length int64
 		}{{v.ReqHash, v.ReqLen}, {v.RespHash, v.RespLen}} {
+			key := blobKey{hash: body.hash, length: body.length}
+			if _, ok := seen[key]; ok {
+				continue
+			}
 			if err := s.copySingleBlob(dest, body.hash, body.length); err != nil {
 				return err
 			}
+			seen[key] = struct{}{}
 		}
 	}
 	return nil
@@ -312,7 +382,10 @@ func (s *Store) copySingleBlob(dest, hash string, length int64) error {
 	if err != nil {
 		return err
 	}
-	if _, err = os.Stat(target); err == nil {
+	if info, err := os.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("evidence file is not regular: %s", target)
+		}
 		if err = verifyFile(srcPath, hash, length); err != nil {
 			return err
 		}
@@ -320,7 +393,7 @@ func (s *Store) copySingleBlob(dest, hash string, length int64) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	src, err := os.Open(srcPath)
+	src, err := openRegularFile(srcPath)
 	if err != nil {
 		return err
 	}
@@ -359,7 +432,7 @@ func (s *Store) copySingleBlob(dest, hash string, length int64) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(target))
 }
 
 func (s *Store) InstallSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string) error {
@@ -370,6 +443,7 @@ func (s *Store) InstallSnapshots(ctx context.Context, snapshots []db.TrafficEvid
 // The callback must not acquire another evidence advisory lock.
 func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string, restore func() error) error {
 	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error {
+		seen := make(map[blobKey]struct{}, len(snapshots)*2)
 		for _, v := range snapshots {
 			if v.ID != db.TrafficSnapshotID(v) {
 				return errors.New("归档证据快照元数据哈希不匹配")
@@ -378,21 +452,26 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 				hash   string
 				length int64
 			}{{v.ReqHash, v.ReqLen}, {v.RespHash, v.RespLen}} {
+				key := blobKey{hash: body.hash, length: body.length}
+				if _, ok := seen[key]; ok {
+					continue
+				}
 				if err := func() error {
 					path, err := hashPath(source, body.hash)
 					if err != nil {
 						return err
 					}
-					f, err := os.Open(path)
+					f, err := openRegularFile(path)
 					if err != nil {
 						return err
 					}
 					defer f.Close()
-					_, err = s.writeBody(f, body.length, body.hash)
+					_, err = s.writeBodySeen(f, body.length, body.hash, seen)
 					return err
 				}(); err != nil {
 					return err
 				}
+				seen[key] = struct{}{}
 			}
 		}
 		return restore()

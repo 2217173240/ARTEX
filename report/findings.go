@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"fmt"
+	"io"
 	"path"
 	"sort"
 	"strconv"
@@ -37,13 +38,25 @@ func findingTitle(f *db.DBFinding) string {
 // FindingsMarkdown 把一批 findings 整合成一份汇总报告(摘要 + 按严重等级分组,
 // 每条含类别/状态/所属任务/证据/详细报告)。
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
+	var b strings.Builder
+	_ = WriteFindingsMarkdown(&b, fs, generatedAt)
+	return b.String()
+}
+
+// WriteFindingsMarkdown 把汇总报告直接写入 w,避免大导出时先拼整串再复制字节。
+func WriteFindingsMarkdown(w io.Writer, fs []*db.DBFinding, generatedAt time.Time) error {
 	items := append([]*db.DBFinding(nil), fs...)
 	sortFindingsForExport(items)
 
-	var b strings.Builder
-	b.WriteString("# 漏洞发现汇总报告\n\n")
-	fmt.Fprintf(&b, "- **生成时间**：%s\n", generatedAt.Format("2006-01-02 15:04:05"))
-	fmt.Fprintf(&b, "- **发现总数**：%d 个\n\n", len(items))
+	if _, err := io.WriteString(w, "# 漏洞发现汇总报告\n\n"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "- **生成时间**：%s\n", generatedAt.Format("2006-01-02 15:04:05")); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "- **发现总数**：%d 个\n\n", len(items)); err != nil {
+		return err
+	}
 
 	// 摘要:各严重等级计数（与 sortFindingsForExport 共用 db.SeverityRank）。
 	counts := make([]int, 5)
@@ -54,80 +67,146 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		}
 		counts[rank]++
 	}
-	b.WriteString("## 摘要\n\n")
-	b.WriteString("| 严重等级 | 数量 |\n| --- | --- |\n")
+	if _, err := io.WriteString(w, "## 摘要\n\n| 严重等级 | 数量 |\n| --- | --- |\n"); err != nil {
+		return err
+	}
 	for _, s := range []struct{ key, label string }{
 		{"critical", "严重"}, {"high", "高危"}, {"medium", "中危"}, {"low", "低危"},
 	} {
-		fmt.Fprintf(&b, "| %s | %d |\n", s.label, counts[db.SeverityRank(s.key)])
+		if _, err := fmt.Fprintf(w, "| %s | %d |\n", s.label, counts[db.SeverityRank(s.key)]); err != nil {
+			return err
+		}
 	}
 	if counts[0] > 0 {
-		fmt.Fprintf(&b, "| 其他 / 未评级 | %d |\n", counts[0])
+		if _, err := fmt.Fprintf(w, "| 其他 / 未评级 | %d |\n", counts[0]); err != nil {
+			return err
+		}
 	}
-	b.WriteString("\n")
+	if _, err := io.WriteString(w, "\n"); err != nil {
+		return err
+	}
 
 	if len(items) == 0 {
-		b.WriteString("_无匹配的漏洞。_\n")
-		return b.String()
+		_, err := io.WriteString(w, "_无匹配的漏洞。_\n")
+		return err
 	}
 
-	b.WriteString("## 漏洞明细\n\n")
+	if _, err := io.WriteString(w, "## 漏洞明细\n\n"); err != nil {
+		return err
+	}
 	for i, f := range items {
-		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+		if _, err := fmt.Fprintf(w, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(singleLineMarkdown(nz(f.Severity, "info"))), singleLineMarkdown(findingTitle(f))); err != nil {
+			return err
+		}
 		if f.VulnClass != "" {
-			fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
+			if _, err := fmt.Fprintf(w, "- **类别**：%s\n", singleLineMarkdown(f.VulnClass)); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintf(&b, "- **状态**：%s\n", nz(f.Status, "pending"))
+		if _, err := fmt.Fprintf(w, "- **状态**：%s\n", singleLineMarkdown(nz(f.Status, "pending"))); err != nil {
+			return err
+		}
 		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
-			fmt.Fprintf(&b, "- **所属任务**：%s\n", desc)
+			if _, err := fmt.Fprintf(w, "- **所属任务**：%s\n", singleLineMarkdown(desc)); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintf(&b, "- **发现时间**：%s\n\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
+		if _, err := fmt.Fprintf(w, "- **发现时间**：%s\n\n", f.CreatedAt.Format("2006-01-02 15:04:05")); err != nil {
+			return err
+		}
 		if s := strings.TrimSpace(f.Summary); s != "" {
-			fmt.Fprintf(&b, "%s\n\n", s)
+			if _, err := fmt.Fprintf(w, "%s\n\n", s); err != nil {
+				return err
+			}
 		}
 		if e := strings.TrimSpace(f.Evidence); e != "" {
-			b.WriteString("**证据：**\n\n")
-			writeFencedEvidence(&b, e)
+			if _, err := io.WriteString(w, "**证据：**\n\n"); err != nil {
+				return err
+			}
+			if err := writeFencedEvidenceTo(w, e); err != nil {
+				return err
+			}
 		}
 		if rep := strings.TrimSpace(f.Report); rep != "" {
-			b.WriteString("**详细报告：**\n\n")
-			b.WriteString(rep)
-			b.WriteString("\n\n")
+			if _, err := io.WriteString(w, "**详细报告：**\n\n"); err != nil {
+				return err
+			}
+			if _, err := io.WriteString(w, rep); err != nil {
+				return err
+			}
+			if _, err := io.WriteString(w, "\n\n"); err != nil {
+				return err
+			}
 		}
-		b.WriteString(findingTrafficMarkdown(f, false))
-		b.WriteString("---\n\n")
+		if err := writeFindingTrafficMarkdown(w, f, false); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "---\n\n"); err != nil {
+			return err
+		}
 	}
-	return b.String()
+	return nil
 }
 
 // SingleFindingMarkdown 渲染单条漏洞为一份独立 Markdown(用于「一漏洞一文件」打包)。
 func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+	_ = WriteSingleFindingMarkdown(&b, f, generatedAt)
+	return b.String()
+}
+
+// WriteSingleFindingMarkdown 把单条漏洞报告直接写入 w。
+func WriteSingleFindingMarkdown(w io.Writer, f *db.DBFinding, generatedAt time.Time) error {
+	if _, err := fmt.Fprintf(w, "# [%s] %s\n\n", strings.ToUpper(singleLineMarkdown(nz(f.Severity, "info"))), singleLineMarkdown(findingTitle(f))); err != nil {
+		return err
+	}
 	if f.VulnClass != "" {
-		fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
+		if _, err := fmt.Fprintf(w, "- **类别**：%s\n", singleLineMarkdown(f.VulnClass)); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(&b, "- **严重等级**：%s\n", nz(f.Severity, "info"))
-	fmt.Fprintf(&b, "- **状态**：%s\n", nz(f.Status, "pending"))
+	if _, err := fmt.Fprintf(w, "- **严重等级**：%s\n", singleLineMarkdown(nz(f.Severity, "info"))); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "- **状态**：%s\n", singleLineMarkdown(nz(f.Status, "pending"))); err != nil {
+		return err
+	}
 	if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
-		fmt.Fprintf(&b, "- **所属任务**：%s\n", desc)
+		if _, err := fmt.Fprintf(w, "- **所属任务**：%s\n", singleLineMarkdown(desc)); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(&b, "- **发现时间**：%s\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
-	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", generatedAt.Format("2006-01-02 15:04:05"))
+	if _, err := fmt.Fprintf(w, "- **发现时间**：%s\n", f.CreatedAt.Format("2006-01-02 15:04:05")); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "- **生成时间**：%s\n\n", generatedAt.Format("2006-01-02 15:04:05")); err != nil {
+		return err
+	}
 	if s := strings.TrimSpace(f.Summary); s != "" {
-		fmt.Fprintf(&b, "## 概述\n\n%s\n\n", s)
+		if _, err := fmt.Fprintf(w, "## 概述\n\n%s\n\n", s); err != nil {
+			return err
+		}
 	}
 	if e := strings.TrimSpace(f.Evidence); e != "" {
-		b.WriteString("## 证据\n\n")
-		writeFencedEvidence(&b, e)
+		if _, err := io.WriteString(w, "## 证据\n\n"); err != nil {
+			return err
+		}
+		if err := writeFencedEvidenceTo(w, e); err != nil {
+			return err
+		}
 	}
 	if rep := strings.TrimSpace(f.Report); rep != "" {
-		b.WriteString("## 详细报告\n\n")
-		b.WriteString(rep)
-		b.WriteString("\n")
+		if _, err := io.WriteString(w, "## 详细报告\n\n"); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, rep); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "\n"); err != nil {
+			return err
+		}
 	}
-	b.WriteString(findingTrafficMarkdown(f, true))
-	return b.String()
+	return writeFindingTrafficMarkdown(w, f, true)
 }
 
 func isSafeFilenameASCII(b byte) bool {
@@ -202,6 +281,12 @@ func FindingFilename(f *db.DBFinding) string {
 			end--
 		}
 		name = name[:end]
+		if f.ExportCaseID > 0 {
+			name = strings.TrimRight(name, "._")
+		}
+	}
+	if name == "" {
+		name = "finding_" + strconv.FormatInt(f.ID, 10)
 	}
 	return name + suffix + ".md"
 }
@@ -209,14 +294,24 @@ func FindingFilename(f *db.DBFinding) string {
 // FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
 // 不含大段 report/evidence 全文,只放摘要类字段;需要全文用 Markdown/JSON 导出。
 func FindingsCSV(fs []*db.DBFinding) []byte {
+	var buf bytes.Buffer
+	buf.Grow(len(fs)*160 + 128)
+	_ = WriteFindingsCSV(&buf, fs)
+	return buf.Bytes()
+}
+
+// WriteFindingsCSV 把带 UTF-8 BOM 的 CSV 直接写入 w。
+func WriteFindingsCSV(out io.Writer, fs []*db.DBFinding) error {
 	items := append([]*db.DBFinding(nil), fs...)
 	sortFindingsForExport(items)
 
-	var buf bytes.Buffer
-	buf.Grow(len(items)*160 + 128)
-	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
-	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"})
+	if _, err := io.WriteString(out, "\xEF\xBB\xBF"); err != nil {
+		return err
+	}
+	w := csv.NewWriter(out)
+	if err := w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"}); err != nil {
+		return err
+	}
 	row := make([]string, 10)
 	for _, f := range items {
 		if f.ExportCaseID > 0 {
@@ -233,10 +328,12 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 		row[7] = csvCell(strings.TrimSpace(f.Summary))
 		row[8] = strconv.Itoa(len(f.TrafficBindings))
 		row[9] = findingTrafficIDs(f)
-		_ = w.Write(row)
+		if err := w.Write(row); err != nil {
+			return err
+		}
 	}
 	w.Flush()
-	return buf.Bytes()
+	return w.Error()
 }
 
 // isCSVNumber matches `^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`.
@@ -331,26 +428,47 @@ func findingTrafficIDs(f *db.DBFinding) string {
 	return b.String()
 }
 
-func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
+var (
+	inlineCodeReplacer = strings.NewReplacer("`", "%60", "\r", " ", "\n", " ")
+	singleLineReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+	crlfReplacer       = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+)
+
+func escapeInlineCode(s string) string { return inlineCodeReplacer.Replace(s) }
+func singleLineMarkdown(s string) string { return singleLineReplacer.Replace(s) }
+
+func writeFindingTrafficMarkdown(out io.Writer, f *db.DBFinding, attachments bool) error {
 	stale := f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion
 	if len(f.TrafficBindings) == 0 && !stale {
-		return ""
+		return nil
 	}
-	var out strings.Builder
-	out.WriteString("\n## 关联流量证据\n\n")
-	fmt.Fprintf(&out, "证据版本：%d；绑定数量：%d。\n\n", f.EvidenceVersion, len(f.TrafficBindings))
+	if _, err := io.WriteString(out, "\n## 关联流量证据\n\n"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "证据版本：%d；绑定数量：%d。\n\n", f.EvidenceVersion, len(f.TrafficBindings)); err != nil {
+		return err
+	}
 	if stale {
-		out.WriteString("证据已变更，详细报告待更新。\n\n")
+		if _, err := io.WriteString(out, "证据已变更，详细报告待更新。\n\n"); err != nil {
+			return err
+		}
 	}
 	for i, b := range f.TrafficBindings {
-		fmt.Fprintf(&out, "%d. **证据 #%d · %s** — `%s %s`，状态码 %d\n", i+1, b.ID, b.Role, b.Snapshot.Method, strings.ReplaceAll(b.Snapshot.URL, "`", "%60"), b.Snapshot.Status)
+		if _, err := fmt.Fprintf(out, "%d. **证据 #%d · %s** — `%s %s`，状态码 %d\n", i+1, b.ID, singleLineMarkdown(b.Role), escapeInlineCode(b.Snapshot.Method), escapeInlineCode(b.Snapshot.URL), b.Snapshot.Status); err != nil {
+			return err
+		}
 		if b.Note != "" {
-			fmt.Fprintf(&out, "   %s\n", strings.ReplaceAll(b.Note, "\n", "\n   "))
+			note := strings.ReplaceAll(crlfReplacer.Replace(b.Note), "\n", "\n   ")
+			if _, err := fmt.Fprintf(out, "   %s\n", note); err != nil {
+				return err
+			}
 		}
 		if attachments {
-			fmt.Fprintf(&out, "   [请求报文](evidence/%d/%d/request.http) · [响应报文](evidence/%d/%d/response.http)\n", f.ID, b.ID, f.ID, b.ID)
+			if _, err := fmt.Fprintf(out, "   [请求报文](evidence/%d/%d/request.http) · [响应报文](evidence/%d/%d/response.http)\n", f.ID, b.ID, f.ID, b.ID); err != nil {
+				return err
+			}
 		}
 	}
-	out.WriteString("\n")
-	return out.String()
+	_, err := io.WriteString(out, "\n")
+	return err
 }
