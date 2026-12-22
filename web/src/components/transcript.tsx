@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { api } from "@/lib/api";
 import { formatFullDateTime, formatShortDateTime } from "@/lib/date-format";
+import { fmtBytes } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
   computeVirtualWindow,
@@ -179,25 +180,38 @@ const InterceptCard = React.memo(function InterceptCard({
     };
   }, [step.seq, getDetail]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly reloads the same approval after a failed request.
+  const pendingSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
   React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const loadPending = React.useCallback(() => {
     if (!pendingId) return;
-    let live = true;
+    const seq = ++pendingSeqRef.current;
     api
       .interceptGetOne(pendingId)
       .then((p) => {
-        if (!live) return;
+        if (!mountedRef.current || seq !== pendingSeqRef.current) return;
         setPending(p);
         setStatusError("");
         if (p.status !== "pending") setDecided(p.status as "allowed" | "denied" | "timeout");
       })
       .catch((error) => {
-        if (live) setStatusError((error as Error).message || "审批详情加载失败");
+        if (mountedRef.current && seq === pendingSeqRef.current) {
+          setStatusError((error as Error).message || "审批详情加载失败");
+        }
       });
+  }, [pendingId]);
+
+  React.useEffect(() => {
+    loadPending();
     return () => {
-      live = false;
+      pendingSeqRef.current++;
     };
-  }, [pendingId, retry]);
+  }, [loadPending]);
 
   async function decide(decision: "allowed" | "denied") {
     if (step.inherited || !pendingId || deciding) return;
@@ -297,7 +311,14 @@ const InterceptCard = React.memo(function InterceptCard({
             ) : statusError ? (
               <div className="flex flex-wrap items-center gap-2 p-3" role="alert">
                 <span>{statusError}</span>
-                <Button variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    loadPending();
+                    setRetry((value) => value + 1);
+                  }}
+                >
                   {uiText("重试详情")}
                 </Button>
               </div>
@@ -529,13 +550,6 @@ const MessageBlock = React.memo(function MessageBlock({
 // it (intent=true) — same bubble, but a target icon instead of the human avatar.
 // summary is a truncated first line, so the full message is pulled from the detail
 // and shown in full (bubble is whitespace-pre-wrap, so long/multi-line text wraps).
-// fmtBytes renders a human file size for attachment chips.
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
 type MsgAttachment = { name: string; path: string; size: number };
 
 // parseUserBody splits a user turn's body into text + attachments. The backend stores

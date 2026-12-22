@@ -16,9 +16,15 @@ export function useApprovalFocus({ taskId, conversationId }: { taskId?: string; 
     error?: string;
     loading: boolean;
   } | null>(null);
-  const [revision, setRevision] = React.useState(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: revision is the explicit retry trigger.
+  const focusSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
   React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const loadFocus = React.useCallback(() => {
     const q = new URLSearchParams(window.location.search);
     const id = Number(q.get("approval"));
     const matches = conversationId ? q.get("c") === String(conversationId) : q.get("id") === taskId;
@@ -26,12 +32,12 @@ export function useApprovalFocus({ taskId, conversationId }: { taskId?: string; 
       setState(null);
       return;
     }
-    let cancelled = false;
+    const seq = ++focusSeqRef.current;
     setState({ id, loading: true });
     api
       .interceptExecution(id, conversationId)
       .then((source) => {
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== focusSeqRef.current) return;
         if (
           conversationId
             ? source.conversation_id !== conversationId
@@ -42,19 +48,24 @@ export function useApprovalFocus({ taskId, conversationId }: { taskId?: string; 
         setState({ id, source, loading: false });
       })
       .catch((e) => {
-        if (!cancelled) setState({ id, error: (e as Error).message || uiText("无法定位原始执行"), loading: false });
+        if (mountedRef.current && seq === focusSeqRef.current) {
+          setState({ id, error: (e as Error).message || uiText("无法定位原始执行"), loading: false });
+        }
       });
+  }, [taskId, conversationId, uiText]);
+  React.useEffect(() => {
+    loadFocus();
     return () => {
-      cancelled = true;
+      focusSeqRef.current++;
     };
-  }, [taskId, conversationId, revision]);
+  }, [loadFocus]);
   const close = React.useCallback(() => {
     const url = new URL(window.location.href);
     url.searchParams.delete("approval");
     window.history.replaceState(null, "", url);
     setState(null);
   }, []);
-  return { state, close, retry: () => setRevision((v) => v + 1) };
+  return { state, close, retry: loadFocus };
 }
 
 type HistoryPage = { items: Activity[]; hasMore: boolean };

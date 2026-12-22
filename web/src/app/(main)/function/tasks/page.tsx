@@ -122,6 +122,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { isArchiveRestoreMissingError } from "@/lib/archive-restore";
 import { isImeComposing } from "@/lib/chat-send-mode";
+import { fmtBytes, fmtDurationSec as fmtDuration } from "@/lib/format";
 import { getActiveLocale, tActive, useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
@@ -141,13 +142,6 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { startVisibilityPoll } from "@/lib/visibility-poll";
-
-// fmtBytes renders a human file size for the upload manifest.
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
 
 // UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
 // description, so re-uploads append under the same block instead of adding a new header.
@@ -176,19 +170,6 @@ function fmtTokens(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
   if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
   return String(n);
-}
-
-// fmtDuration renders a run duration in seconds as a compact human string.
-function fmtDuration(sec: number): string {
-  if (sec <= 0) return "—";
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
 }
 
 // Shared 1-second visibility-aware clock so running tasks tick inside small leaf
@@ -452,6 +433,7 @@ export default function TasksPage() {
   }, [filtered, sortDirection, sortField, sortNowSec]);
   const sortTasksBy = React.useCallback(
     (field: TaskSortField) => {
+      setPage(1);
       setSortPreference((current) => {
         if (current.field !== field) return { field, direction: "desc" };
         return { field, direction: current.direction === "asc" ? "desc" : "asc" };
@@ -459,11 +441,6 @@ export default function TasksPage() {
     },
     [setSortPreference],
   );
-  // reset to page 1 whenever filters or ordering change
-  // biome-ignore lint/correctness/useExhaustiveDependencies: both filters intentionally reset pagination.
-  React.useEffect(() => {
-    setPage(1);
-  }, [query, statusFilter, categoryFilter, sortField, sortDirection]);
   const paginated = React.useMemo(
     () => ordered.slice((page - 1) * pageSize, page * pageSize),
     [ordered, page, pageSize],
@@ -958,13 +935,19 @@ export default function TasksPage() {
                 <Input
                   placeholder={t("搜索描述 / 目标 / ID")}
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setPage(1);
+                  }}
                   className="pl-8"
                 />
                 {query && (
                   <button
                     type="button"
-                    onClick={() => setQuery("")}
+                    onClick={() => {
+                      setQuery("");
+                      setPage(1);
+                    }}
                     aria-label={t("清除搜索")}
                     className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2"
                   >
@@ -972,7 +955,13 @@ export default function TasksPage() {
                   </button>
                 )}
               </div>
-              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}>
+              <Select
+                value={statusFilter}
+                onValueChange={(v) => {
+                  setStatusFilter(v as TaskStatus | "all");
+                  setPage(1);
+                }}
+              >
                 <SelectTrigger className="w-36" aria-label={t("按任务状态筛选")}>
                   <SelectValue placeholder={t("状态")} />
                 </SelectTrigger>
@@ -987,7 +976,13 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
-              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+              <Select
+                value={categoryFilter}
+                onValueChange={(v) => {
+                  setCategoryFilter(v);
+                  setPage(1);
+                }}
+              >
                 <SelectTrigger className="w-40" aria-label={t("按任务分类筛选")}>
                   <SelectValue placeholder={t("任务分类")} />
                 </SelectTrigger>

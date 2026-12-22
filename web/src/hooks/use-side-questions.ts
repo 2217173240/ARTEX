@@ -5,18 +5,34 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { openEventStream } from "@/lib/event-stream";
+import { newClientRequestID } from "@/lib/format";
 import { isBtwCommand, type SideExchange, type SideHistory, sideAPI } from "@/lib/side-questions";
 import { nextSideStreamLive, type SideQuestionStreamEvent } from "@/lib/side-questions-poll";
 import { startVisibilityPoll } from "@/lib/visibility-poll";
 
-// crypto.randomUUID 仅在安全上下文可用(https/localhost);经 IP+http 访问时降级。
-function newSideRequestID(): string {
-  return (
-    globalThis.crypto?.randomUUID?.() ?? `btw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
-  );
-}
-
-function merge(old: SideExchange[], incoming: SideExchange[]) {
+export function mergeSideExchanges(old: SideExchange[], incoming: SideExchange[]): SideExchange[] {
+  if (incoming.length === 0) return old;
+  if (incoming.length === 1) {
+    const item = incoming[0];
+    const lastIdx = old.length - 1;
+    if (lastIdx >= 0 && old[lastIdx].id === item.id) {
+      if (old[lastIdx].sequence > item.sequence) return old;
+      const next = old.slice();
+      next[lastIdx] = item;
+      return next;
+    }
+    const existingIdx = old.findIndex((entry) => entry.id === item.id);
+    if (existingIdx >= 0) {
+      if (old[existingIdx].sequence > item.sequence) return old;
+      if (old[existingIdx].ordinal === item.ordinal) {
+        const next = old.slice();
+        next[existingIdx] = item;
+        return next;
+      }
+    } else if (lastIdx < 0 || item.ordinal >= old[lastIdx].ordinal) {
+      return old.concat(item);
+    }
+  }
   const byID = new Map(old.map((item) => [item.id, item]));
   for (const item of incoming) {
     if ((byID.get(item.id)?.sequence ?? -1) <= item.sequence) byID.set(item.id, item);
@@ -66,7 +82,7 @@ export function useSideQuestions(parent: string | null) {
       try {
         const data = await sideAPI.history(parent, before);
         if (version !== epoch.current) return;
-        setItems((old) => merge(old, data.items));
+        setItems((old) => mergeSideExchanges(old, data.items));
         restoreFailedDraft(data.items);
         setSnapshot(data.snapshot);
         setLoadError("");
@@ -106,7 +122,7 @@ export function useSideQuestions(parent: string | null) {
       .history(parent)
       .then((data) => {
         if (version !== epoch.current) return;
-        setItems((old) => merge(old, data.items));
+        setItems((old) => mergeSideExchanges(old, data.items));
         setSnapshot(data.snapshot);
         setNextCursor(data.next_cursor);
         cursor.current = data.next_cursor;
@@ -152,7 +168,7 @@ export function useSideQuestions(parent: string | null) {
             const item = JSON.parse(event.data) as SideExchange;
             if (item.id !== runningID) return;
             setStreamLive({ type: "snapshot", status: item.status });
-            setItems((old) => merge(old, [item]));
+            setItems((old) => mergeSideExchanges(old, [item]));
             restoreFailedDraft([item]);
             if (item.status !== "running") {
               stream.close();
@@ -199,11 +215,11 @@ export function useSideQuestions(parent: string | null) {
     setError("");
     setDraft(question);
     setOpen(true);
-    if (retry.current?.question !== question) retry.current = { question, id: newSideRequestID() };
+    if (retry.current?.question !== question) retry.current = { question, id: newClientRequestID("btw") };
     try {
       const item = await sideAPI.ask(parent, question, retry.current.id);
       if (version !== epoch.current) return;
-      setItems((old) => merge(old, [item]));
+      setItems((old) => mergeSideExchanges(old, [item]));
       accepted.current = { id: item.id, question };
       setDraft("");
       setError("");

@@ -43,6 +43,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { formatShortDateTimeWithSeconds } from "@/lib/date-format";
+import { fmtBytesUnit, statusTone as sharedStatusTone } from "@/lib/format";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
@@ -53,23 +54,9 @@ function fmtTime(ts: string) {
   return formatShortDateTimeWithSeconds(ts, getActiveLocale());
 }
 
-function fmtBytes(n: number) {
-  if (n <= 0) return "0 B";
-  // GB matters for the reclaimed-space figure a full purge reports; a capture-heavy
-  // instance can hand back several.
-  const units = ["B", "KB", "MB", "GB"];
-  const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
-  const v = n / 1024 ** i;
-  return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
-}
+const fmtBytes = (n: number) => fmtBytesUnit(n, { empty: "0 B", maxUnit: "GB" });
 
-function statusTone(status: number) {
-  if (status >= 500) return "text-red-700 dark:text-red-400";
-  if (status >= 400) return "text-amber-700 dark:text-amber-400";
-  if (status >= 300) return "text-blue-700 dark:text-blue-400";
-  if (status >= 200) return "text-emerald-700 dark:text-emerald-400";
-  return "text-muted-foreground";
-}
+const statusTone = (status: number) => sharedStatusTone(status, "contrast");
 
 function MethodBadge({ method }: { method: string }) {
   return <Badge className="shrink-0 font-mono">{method}</Badge>;
@@ -103,6 +90,20 @@ type HostCountSortDirection = "asc" | "desc";
 const SORT_FIELDS = ["ts", "status", "resp_len"] as const;
 type SortField = (typeof SORT_FIELDS)[number];
 const SORT_STORAGE_KEY = "traffic-sort";
+
+// Debounce text filters and reset to page 0 only when the trimmed value changes,
+// avoiding a stale-page fetch before resetting to page 0.
+function useDebouncedFilter(raw: string, committed: string, commit: (v: string) => void, resetPage: () => void) {
+  React.useEffect(() => {
+    const next = raw.trim();
+    if (next === committed) return;
+    const t = setTimeout(() => {
+      commit(next);
+      resetPage();
+    }, 300);
+    return () => clearTimeout(t);
+  }, [raw, committed, commit, resetPage]);
+}
 
 // Status-class buckets for the filter dropdown; the value is sent as `status`,
 // which the backend reads as either an exact code or an "Nxx" class band.
@@ -145,36 +146,24 @@ export default function TrafficPage() {
   const [hostCountSortDirection, setHostCountSortDirection] = React.useState<HostCountSortDirection>("desc");
   const trafficSeqRef = React.useRef(0);
   const hostsSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [deleteMode, setDeleteMode] = React.useState<"filter" | "selected" | "all" | null>(null); // null = dialog closed
   const [deleting, setDeleting] = React.useState(false);
-  const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
 
-  // Debounce both filters so we don't refetch on every keystroke.
-  React.useEffect(() => {
-    const t = setTimeout(() => setHostQ(host.trim()), 300);
-    return () => clearTimeout(t);
-  }, [host]);
-  React.useEffect(() => {
-    const t = setTimeout(() => setQueryQ(query.trim()), 300);
-    return () => clearTimeout(t);
-  }, [query]);
-  React.useEffect(() => {
-    const t = setTimeout(() => setBodyQ(body.trim()), 300);
-    return () => clearTimeout(t);
-  }, [body]);
-  React.useEffect(() => {
-    const t = setTimeout(() => setPathQ(path.trim()), 300);
-    return () => clearTimeout(t);
-  }, [path]);
-  React.useEffect(() => {
-    const t = setTimeout(() => setRespMinQ(respMin.trim()), 300);
-    return () => clearTimeout(t);
-  }, [respMin]);
-  React.useEffect(() => {
-    const t = setTimeout(() => setRespMaxQ(respMax.trim()), 300);
-    return () => clearTimeout(t);
-  }, [respMax]);
+  const resetPage = React.useCallback(() => setPage(0), []);
+  useDebouncedFilter(host, hostQ, setHostQ, resetPage);
+  useDebouncedFilter(query, queryQ, setQueryQ, resetPage);
+  useDebouncedFilter(body, bodyQ, setBodyQ, resetPage);
+  useDebouncedFilter(path, pathQ, setPathQ, resetPage);
+  useDebouncedFilter(respMin, respMinQ, setRespMinQ, resetPage);
+  useDebouncedFilter(respMax, respMaxQ, setRespMaxQ, resetPage);
 
   const hasAdvancedFilter = Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all";
   const resetAdvancedFilters = () => {
@@ -187,53 +176,51 @@ export default function TrafficPage() {
     setRespMinQ("");
     setRespMax("");
     setRespMaxQ("");
+    setPage(0);
   };
 
-  // Any filter/size/sort change resets to the first page.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these values intentionally trigger a page reset.
-  React.useEffect(() => {
-    setPage(0);
-  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+  // Load the current page of traffic. Auto-refresh only on page 0 (newest) so
+  // paging back through history isn't yanked out from under the user.
+  const loadTraffic = React.useCallback(() => {
+    const trafficSeq = ++trafficSeqRef.current;
+    api
+      .traffic(page, size, hostQ, method, queryQ, {
+        body: bodyQ,
+        path: pathQ,
+        status: statusFilter,
+        respMin: respMinQ,
+        respMax: respMaxQ,
+        sort: sort.field,
+        order: sort.direction,
+      })
+      .then((r) => {
+        if (mountedRef.current && trafficSeq === trafficSeqRef.current) setTraffic(r);
+      })
+      .catch(() => {
+        // Keep the last successful snapshot during transient refresh failures.
+      });
+  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
 
-  // Load the current page. Auto-refresh only on page 0 (newest) so paging back
-  // through history isn't yanked out from under the user.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
+  // Host counts take no filter/page parameters, so poll them independently of filters.
+  const loadHosts = React.useCallback(() => {
+    const hostsSeq = ++hostsSeqRef.current;
+    api
+      .trafficHosts()
+      .then((r) => {
+        if (mountedRef.current && hostsSeq === hostsSeqRef.current) setHosts(r.hosts ?? []);
+      })
+      .catch(() => {
+        // Keep the last successful host list during transient refresh failures.
+      });
+  }, []);
+
   React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      const trafficSeq = ++trafficSeqRef.current;
-      api
-        .traffic(page, size, hostQ, method, queryQ, {
-          body: bodyQ,
-          path: pathQ,
-          status: statusFilter,
-          respMin: respMinQ,
-          respMax: respMaxQ,
-          sort: sort.field,
-          order: sort.direction,
-        })
-        .then((r) => {
-          if (alive && trafficSeq === trafficSeqRef.current) setTraffic(r);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-      const hostsSeq = ++hostsSeqRef.current;
-      api
-        .trafficHosts()
-        .then((r) => {
-          if (alive && hostsSeq === hostsSeqRef.current) setHosts(r.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last successful host list during transient refresh failures.
-        });
-    };
-    const stop = startVisibilityPoll(load, 5000, { isPaused: () => page !== 0 });
-    return () => {
-      alive = false;
-      stop();
-    };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+    return startVisibilityPoll(loadTraffic, 5000, { isPaused: () => page !== 0 });
+  }, [loadTraffic, page]);
+
+  React.useEffect(() => {
+    return startVisibilityPoll(loadHosts, 5000, { isPaused: () => page !== 0 });
+  }, [loadHosts, page]);
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -286,7 +273,10 @@ export default function TrafficPage() {
           toast.success(uiText("已清空 {v0} 条流量{v1}", { v0: r.deleted, v1: freed }));
         }
         setPage(0);
-        setReloadTick((t) => t + 1);
+        if (page === 0) {
+          loadTraffic();
+          loadHosts();
+        }
       })
       .catch((e) => {
         // Keep the confirmation open so the user can retry a failed deletion.
@@ -322,12 +312,14 @@ export default function TrafficPage() {
 
   // Toggle direction when re-clicking the active column, else sort the new column
   // newest/largest-first.
-  const toggleSort = (field: SortField) =>
+  const toggleSort = (field: SortField) => {
+    setPage(0);
     setSort((prev) =>
       prev.field === field
         ? { field, direction: prev.direction === "asc" ? "desc" : "asc" }
         : { field, direction: "desc" },
     );
+  };
 
   const exchanges = React.useMemo(() => traffic?.exchanges ?? [], [traffic]);
   const total = traffic?.total ?? exchanges.length;
@@ -493,7 +485,13 @@ export default function TrafficPage() {
             className="h-8 pl-8"
           />
         </div>
-        <Select value={method} onValueChange={setMethod}>
+        <Select
+          value={method}
+          onValueChange={(v) => {
+            setPage(0);
+            setMethod(v);
+          }}
+        >
           <SelectTrigger size="sm" className="w-32" aria-label={uiText("按请求方法筛选")}>
             <SelectValue placeholder={uiText("方法")} />
           </SelectTrigger>
@@ -506,7 +504,13 @@ export default function TrafficPage() {
             ))}
           </SelectContent>
         </Select>
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
+        <Select
+          value={String(size)}
+          onValueChange={(v) => {
+            setPage(0);
+            setSize(Number(v));
+          }}
+        >
           <SelectTrigger size="sm" className="w-28" aria-label={uiText("每页条数")}>
             <SelectValue />
           </SelectTrigger>
@@ -568,7 +572,13 @@ export default function TrafficPage() {
             className="h-8"
           />
         </div>
-        <Select value={statusFilter} onValueChange={setStatusFilter}>
+        <Select
+          value={statusFilter}
+          onValueChange={(v) => {
+            setPage(0);
+            setStatusFilter(v);
+          }}
+        >
           <SelectTrigger size="sm" className="w-28" aria-label={uiText("按状态码筛选")}>
             <SelectValue placeholder={uiText("状态码")} />
           </SelectTrigger>

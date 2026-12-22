@@ -29,6 +29,7 @@ import type {
   FindingQuery,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 export function FindingSeverityCounts({
   counts,
@@ -144,44 +145,66 @@ export function FindingCaseMembers({
 }) {
   const { t: uiText } = useI18n();
   const [page, setPage] = React.useState(1);
+  const scopeKey = JSON.stringify([caseId, contextTask]);
+  const [prevScopeKey, setPrevScopeKey] = React.useState(scopeKey);
+  if (prevScopeKey !== scopeKey) {
+    setPrevScopeKey(scopeKey);
+    setPage(1);
+  }
+  const effectivePage = prevScopeKey !== scopeKey ? 1 : page;
   const [snapshot, setSnapshot] = React.useState<{ key: string; value: { items: Finding[]; total: number } } | null>(
     null,
   );
-  const requestKey = JSON.stringify([caseId, page, contextTask]);
+  const requestKey = JSON.stringify([caseId, effectivePage, contextTask]);
+  const reloadSig = `${requestKey}:${version}:${refreshToken}`;
   const data = snapshot?.key === requestKey ? snapshot.value : null;
   const [failure, setFailure] = React.useState<{ key: string; message: string } | null>(null);
-  const [retry, setRetry] = React.useState(0);
   const error = failure?.key === requestKey ? failure.message : "";
-  // biome-ignore lint/correctness/useExhaustiveDependencies: changing case context resets independent member pagination.
+  const memberSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
   React.useEffect(() => {
-    setPage(1);
-  }, [caseId, contextTask]);
-  React.useEffect(() => {
-    if (data && page > Math.max(1, Math.ceil(data.total / 20))) setPage(Math.max(1, Math.ceil(data.total / 20)));
-  }, [data, page]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: version and retry deliberately reload changed evidence.
-  React.useEffect(() => {
-    let active = true;
-    setFailure(null);
-    api
-      .findingCaseMembers(caseId, page, contextTask)
-      .then((v) => {
-        if (active) setSnapshot({ key: requestKey, value: v });
-      })
-      .catch((e) => {
-        if (active) setFailure({ key: requestKey, message: (e as Error).message });
-      });
+    mountedRef.current = true;
     return () => {
-      active = false;
+      mountedRef.current = false;
     };
-  }, [caseId, page, version, contextTask, retry, requestKey, refreshToken]);
+  }, []);
+  React.useEffect(() => {
+    if (data && effectivePage > Math.max(1, Math.ceil(data.total / 20))) {
+      setPage(Math.max(1, Math.ceil(data.total / 20)));
+    }
+  }, [data, effectivePage]);
+  const loadMembers = React.useCallback(
+    (expectedSig?: string) => {
+      const seq = ++memberSeqRef.current;
+      setFailure(null);
+      api
+        .findingCaseMembers(caseId, effectivePage, contextTask)
+        .then((v) => {
+          if (mountedRef.current && seq === memberSeqRef.current && (!expectedSig || expectedSig === reloadSig)) {
+            setSnapshot({ key: requestKey, value: v });
+          }
+        })
+        .catch((e) => {
+          if (mountedRef.current && seq === memberSeqRef.current && (!expectedSig || expectedSig === reloadSig)) {
+            setFailure({ key: requestKey, message: (e as Error).message });
+          }
+        });
+    },
+    [caseId, effectivePage, contextTask, requestKey, reloadSig],
+  );
+  React.useEffect(() => {
+    loadMembers(reloadSig);
+    return () => {
+      memberSeqRef.current++;
+    };
+  }, [loadMembers, reloadSig]);
   if (error && !data)
     return (
       <Alert>
         <AlertDescription>
           {uiText("成员加载失败：")}
           {error}
-          <Button variant="link" onClick={() => setRetry((v) => v + 1)}>
+          <Button variant="link" onClick={() => loadMembers()}>
             {uiText("重试")}
           </Button>
         </AlertDescription>
@@ -200,7 +223,7 @@ export function FindingCaseMembers({
           <AlertDescription>
             {uiText("成员加载失败：")}
             {error}
-            <Button variant="link" onClick={() => setRetry((v) => v + 1)}>
+            <Button variant="link" onClick={() => loadMembers()}>
               {uiText("重试")}
             </Button>
           </AlertDescription>
@@ -367,8 +390,7 @@ export function FindingCaseReviewPanel({
   const [historyOpen, setHistoryOpen] = React.useState(false);
   React.useEffect(() => {
     let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
+    const stop = startVisibilityPoll(async () => {
       try {
         const [s, r] = await Promise.all([api.findingCaseSuggestions(taskId), api.findingCaseReviewRuns()]);
         if (active) {
@@ -377,14 +399,11 @@ export function FindingCaseReviewPanel({
         }
       } catch (e) {
         if (active) setError((e as Error).message);
-      } finally {
-        if (active) timer = setTimeout(load, 5000);
       }
-    }
-    void load();
+    }, 5000);
     return () => {
       active = false;
-      clearTimeout(timer);
+      stop();
     };
   }, [taskId]);
   async function resolve(s: FindingCaseSuggestion, accept: boolean) {
@@ -507,40 +526,51 @@ export function FindingCaseList({
   const [snapshot, setSnapshot] = React.useState<{ key: string; value: FindingCasePage } | null>(null);
   const [failure, setFailure] = React.useState<{ key: string; message: string } | null>(null);
   const [open, setOpen] = React.useState<Set<string>>(() => new Set());
-  const [refresh, setRefresh] = React.useState(0);
   const key = JSON.stringify(query);
+  const [prevKey, setPrevKey] = React.useState(key);
+  if (prevKey !== key) {
+    setPrevKey(key);
+    setPage(1);
+  }
+  const effectivePage = prevKey !== key ? 1 : page;
   const originalRows = Boolean(renderRecords ?? renderCaseRows);
-  const requestKey = JSON.stringify([key, page, originalRows]);
+  const requestKey = JSON.stringify([key, effectivePage, originalRows]);
+  const reloadSig = `${requestKey}:${refreshToken}`;
   const data = snapshot?.key === requestKey ? snapshot.value : null;
   const error = failure?.key === requestKey ? failure.message : "";
   const cardRows = renderCaseRows ? [] : (data?.items ?? []);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset pagination when the filter fingerprint changes.
+  const casesSeqRef = React.useRef(0);
+  const casesMountedRef = React.useRef(true);
   React.useEffect(() => {
-    setPage(1);
-  }, [key]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh is an explicit reload requested after grouping/retry.
-  React.useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      try {
-        const v = await api.findingCases({ ...JSON.parse(key), page, pageSize: 20 }, originalRows);
-        if (active) {
-          setSnapshot({ key: requestKey, value: v });
-          setFailure(null);
-        }
-      } catch (e) {
-        if (active) setFailure({ key: requestKey, message: (e as Error).message });
-      } finally {
-        if (active) timer = setTimeout(load, 5000);
+    casesMountedRef.current = true;
+    return () => {
+      casesMountedRef.current = false;
+    };
+  }, []);
+  const loadCases = React.useCallback(async () => {
+    const seq = ++casesSeqRef.current;
+    const expectedSig = reloadSig;
+    try {
+      const v = await api.findingCases({ ...JSON.parse(key), page: effectivePage, pageSize: 20 }, originalRows);
+      if (casesMountedRef.current && seq === casesSeqRef.current && lastReloadSigRef.current === expectedSig) {
+        setSnapshot({ key: requestKey, value: v });
+        setFailure(null);
+      }
+    } catch (e) {
+      if (casesMountedRef.current && seq === casesSeqRef.current && lastReloadSigRef.current === expectedSig) {
+        setFailure({ key: requestKey, message: (e as Error).message });
       }
     }
-    void load();
+  }, [key, effectivePage, requestKey, originalRows, reloadSig]);
+  const lastReloadSigRef = React.useRef(reloadSig);
+  React.useEffect(() => {
+    lastReloadSigRef.current = reloadSig;
+    const stop = startVisibilityPoll(loadCases, 5000);
     return () => {
-      active = false;
-      clearTimeout(timer);
+      casesSeqRef.current++;
+      stop();
     };
-  }, [key, page, refresh, requestKey, refreshToken, originalRows]);
+  }, [loadCases, reloadSig]);
   React.useEffect(() => {
     onTotal?.(data?.matched_reports ?? 0);
   }, [data, onTotal]);
@@ -562,7 +592,7 @@ export function FindingCaseList({
           returnTask={returnTask}
           taskId={query.task === "all" ? undefined : query.task}
           returnTab={returnTab}
-          onChange={() => setRefresh((v) => v + 1)}
+          onChange={() => void loadCases()}
         />
       ) : null}
       {error ? (
@@ -570,7 +600,7 @@ export function FindingCaseList({
           <AlertDescription>
             {uiText("加载失败：")}
             {error}
-            <Button variant="link" onClick={() => setRefresh((v) => v + 1)}>
+            <Button variant="link" onClick={() => void loadCases()}>
               {uiText("重试")}
             </Button>
           </AlertDescription>

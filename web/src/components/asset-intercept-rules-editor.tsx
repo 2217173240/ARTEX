@@ -37,13 +37,23 @@ export function AssetInterceptRulesEditor({
   onChange: (v: AssetInterceptRuleInput[]) => void;
 }) {
   const { t: uiText } = useI18n();
+  const nextKeyRef = React.useRef(0);
+  const keysRef = React.useRef<number[]>([]);
+  while (keysRef.current.length < value.length) {
+    keysRef.current.push(++nextKeyRef.current);
+  }
+  if (keysRef.current.length > value.length) {
+    keysRef.current.length = value.length;
+  }
   function update(i: number, patch: Partial<AssetInterceptRuleInput>) {
     onChange(value.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
   }
   function remove(i: number) {
+    keysRef.current.splice(i, 1);
     onChange(value.filter((_, idx) => idx !== i));
   }
   function add() {
+    keysRef.current.push(++nextKeyRef.current);
     onChange([...value, { action: "block", kind: "fuzzy_domain", pattern: "", note: "", enabled: true }]);
   }
   return (
@@ -51,8 +61,7 @@ export function AssetInterceptRulesEditor({
       {value.map((r, i) => {
         const ph = ASSET_INTERCEPT_KIND_OPTIONS.find((o) => o.value === r.kind)?.placeholder ?? "";
         return (
-          // biome-ignore lint/suspicious/noArrayIndexKey: 行无稳定 id，按索引受控即可
-          <div key={i} className="flex items-center gap-2">
+          <div key={keysRef.current[i]} className="flex items-center gap-2">
             <NativeSelect
               size="sm"
               className="w-[84px] shrink-0"

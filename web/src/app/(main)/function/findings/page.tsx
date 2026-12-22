@@ -217,12 +217,11 @@ export default function FindingsPage() {
   activeView.current = view;
   const groups = groupList.queryKey === groupsQueryKey ? groupList.items : [];
 
-  // 一个轻量请求覆盖所有行/视图，避免逐行拉取完整复测历史；等待上一轮完成再轮询。
+  // 一个轻量请求覆盖所有行/视图，避免逐行拉取完整复测历史；使用可见性感知轮询。
   React.useEffect(() => {
     let disposed = false;
     let failed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refreshRetests() {
+    const stop = startVisibilityPoll(async () => {
       const version = retestRefreshVersion.current;
       try {
         const rows = await api.activeFindingRetests();
@@ -232,14 +231,11 @@ export default function FindingsPage() {
       } catch (error) {
         if (!disposed && !failed) toast.error(uiText("加载复测状态失败：{v0}", { v0: (error as Error).message }));
         failed = true;
-      } finally {
-        if (!disposed) timer = setTimeout(() => void refreshRetests(), 3000);
       }
-    }
-    void refreshRetests();
+    }, 3000);
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      stop();
     };
   }, [uiText]);
 

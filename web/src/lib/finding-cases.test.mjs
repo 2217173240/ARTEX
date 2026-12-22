@@ -42,7 +42,7 @@ const page = (id, total = 1) => ({
 });
 
 test("case query changes hide old snapshots and late successes cannot restore them", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const totals = [],
     onTotal = (total) => totals.push(total),
     h = await harness(t, "FindingCaseList", { query: { severity: "all" }, readOnly: true, onTotal });
@@ -61,7 +61,7 @@ test("case query changes hide old snapshots and late successes cannot restore th
 });
 
 test("case refresh failures retain evidence and offer retry; unmounted requests are ignored", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const h = await harness(t, "FindingCaseList", { query: {}, readOnly: true });
   await h.resolve(0, page("retained"));
   await h.poll();
@@ -134,7 +134,7 @@ test("finished review history is collapsed and failures are never duplicated", a
 });
 
 test("case pages render one shared table for all standalone reports and retain mixed API order", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const calls = [];
   const renderCaseRows = (rows) => {
     calls.push(rows);

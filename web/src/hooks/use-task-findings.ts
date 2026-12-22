@@ -8,6 +8,7 @@ import { api } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 export function useTaskFindings(taskId: string) {
   const { t: uiText } = useI18n();
@@ -16,23 +17,19 @@ export function useTaskFindings(taskId: string) {
 
   React.useEffect(() => {
     let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
+    const stop = startVisibilityPoll(async () => {
       const version = ++requestVersion.current;
       try {
         const rows = await api.findings(taskId);
         if (active && version === requestVersion.current) setFindings(rows);
       } catch {
         // Keep the last successful snapshot during transient refresh failures.
-      } finally {
-        if (active) timer = setTimeout(load, 3000);
       }
-    }
-    void load();
+    }, 3000);
     return () => {
       active = false;
       requestVersion.current++;
-      clearTimeout(timer);
+      stop();
     };
   }, [taskId]);
 

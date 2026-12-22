@@ -93,12 +93,7 @@ function resolutionLabel(r: TaskLLMResolution): string {
   return r.name || r.model || "未命名配置";
 }
 
-// fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
+import { fmtBytes, fmtDurationMs as fmtDuration, newClientRequestID } from "@/lib/format";
 
 // ── Reliability model (see docs/task-session-history-sse-remediation.md) ──────────
 // The task's activity is NO LONGER one unbounded `allActivity` array replayed from
@@ -114,12 +109,7 @@ function fmtBytes(n: number): string {
 const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
 const MAX_WORKER_MESSAGE_CHARS = 4000;
 
-function newWorkerMessageRequestID(): string {
-  return (
-    globalThis.crypto?.randomUUID?.() ??
-    `worker-message-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
-  );
-}
+const newWorkerMessageRequestID = () => newClientRequestID("worker-message");
 
 function workerMessageCharCount(value: string): number {
   return Array.from(value).length;
@@ -185,16 +175,6 @@ const TokenMetrics = React.forwardRef<
   );
 });
 TokenMetrics.displayName = "TokenMetrics";
-
-// fmtDuration renders an elapsed milliseconds span compactly (90s → 1m30s).
-function fmtDuration(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h${String(m % 60).padStart(2, "0")}m`;
-}
 
 const roleMeta = {
   mainagent: { label: "主 Agent", icon: UserIcon },
@@ -1034,27 +1014,41 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
   const workerSessions = React.useMemo(() => allIntents.map(intentToSession), [allIntents]);
 
+  const intentMetaCacheRef = React.useRef(
+    new Map<string, { payload: string; title: string; parsedPayload: unknown }>(),
+  );
   // For each worker session (intent), derive the display title from the intent
   // payload summary. Also store the full TaskNode for the hover-JSON tooltip.
   const sessionMeta = React.useMemo(() => {
+    const cache = intentMetaCacheRef.current;
+    const activeIds = new Set(allIntents.map((node) => node.id));
+    for (const id of cache.keys()) {
+      if (!activeIds.has(id)) cache.delete(id);
+    }
     const map = new Map<string, { title: string; json: unknown; deleted: boolean; deleteReason: string }>();
     for (const node of allIntents) {
-      let title = `Intent ${node.id}`;
-      let parsedPayload: unknown = node.payload;
+      const rawPayload = node.payload ?? "";
+      let cached = cache.get(node.id);
+      if (!cached || cached.payload !== rawPayload) {
+        let title = `Intent ${node.id}`;
+        let parsedPayload: unknown = node.payload;
+        if (node.payload) {
+          try {
+            const p = JSON.parse(node.payload);
+            parsedPayload = p;
+            if (p?.summary) title = String(p.summary);
+          } catch {
+            title = node.payload.trim() || title;
+          }
+        }
+        cached = { payload: rawPayload, title, parsedPayload };
+        cache.set(node.id, cached);
+      }
       // 假删除:意图 state='deleted',删除原因在独立字段 delete_reason 上。
       const deleted = node.state === "deleted";
       const deleteReason = node.delete_reason ?? "";
-      if (node.payload) {
-        try {
-          const p = JSON.parse(node.payload);
-          parsedPayload = p;
-          if (p?.summary) title = String(p.summary);
-        } catch {
-          title = node.payload.trim() || title;
-        }
-      }
-      const json = { ...node, payload: parsedPayload };
-      map.set(node.id, { title, json, deleted, deleteReason });
+      const json = { ...node, payload: cached.parsedPayload };
+      map.set(node.id, { title: cached.title, json, deleted, deleteReason });
     }
     return map;
   }, [allIntents]);

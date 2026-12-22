@@ -1,10 +1,5 @@
 "use client";
 
-import { formatFullDateTime } from "@/lib/date-format";
-import { getActiveLocale, useI18n } from "@/lib/i18n";
-
-("use no memo");
-
 import * as React from "react";
 
 import {
@@ -24,6 +19,9 @@ import {
   useEdgesState,
   useNodesState,
 } from "@xyflow/react";
+
+import { formatFullDateTime } from "@/lib/date-format";
+import { getActiveLocale, useI18n } from "@/lib/i18n";
 import "@xyflow/react/dist/style.css";
 
 import {
@@ -247,7 +245,7 @@ function collapseDigestGraph(nodes: TaskNode[], edges: Edge[]): { viewNodes: Tas
 const COL_W = 360;
 const ROW_H = 140;
 
-type ExploreNodeData = { node: TaskNode };
+type ExploreNodeData = { node: TaskNode; summary: string };
 type ExploreRFNode = RFNode<ExploreNodeData, "explore">;
 
 function pushMap(m: Map<string, string[]>, k: string, v: string) {
@@ -361,7 +359,7 @@ function computeLayout(nodes: TaskNode[], edges: Edge[]): Map<string, { x: numbe
 }
 
 // Dify-style node card.
-function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
+const ExploreNode = React.memo(function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
   const { t: uiText } = useI18n();
   const n = data.node;
   const kind = viewKind(n);
@@ -409,7 +407,7 @@ function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
           )}
         </div>
         <div className="line-clamp-3 px-3 pb-2 text-[13px] leading-snug text-neutral-500 dark:text-neutral-400">
-          {nodeSummary(n) || uiText(meta.label)}
+          {data.summary || uiText(meta.label)}
         </div>
         <div className="flex items-center justify-between gap-2 px-3 pb-2.5">
           {n.inherited && n.source_task_id ? (
@@ -441,7 +439,7 @@ function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
       </div>
     </div>
   );
-}
+});
 
 const nodeTypes = { explore: ExploreNode };
 
@@ -686,33 +684,77 @@ function ExplorationGraphInner({
   const { viewNodes, viewEdges } = React.useMemo(() => collapseDigestGraph(nodes, edges), [nodes, edges]);
   const isEmpty = viewNodes.length === 0;
 
+  const summaryCacheRef = React.useRef(
+    new Map<string, { payload: string; type: string; state: string; summary: string }>(),
+  );
   React.useEffect(() => {
     setSelected((cur) => (cur ? (nodesById.get(cur.id) ?? cur) : cur));
     const liveTargets = new Set(
       viewNodes.filter((n) => !n.inherited && n.type === "intent" && n.state === "running").map((n) => n.id),
     );
+    const cache = summaryCacheRef.current;
+    const activeIds = new Set(viewNodes.map((n) => n.id));
+    for (const id of cache.keys()) {
+      if (!activeIds.has(id)) cache.delete(id);
+    }
+    const getSummary = (n: TaskNode): string => {
+      const payload = n.payload ?? "";
+      const hit = cache.get(n.id);
+      if (hit && hit.payload === payload && hit.type === n.type && hit.state === n.state) return hit.summary;
+      const summary = nodeSummary(n);
+      cache.set(n.id, { payload, type: n.type, state: n.state, summary });
+      return summary;
+    };
     setRfNodes((prev) => {
-      const prevPos = new Map(prev.map((p) => [p.id, p.position]));
-      const needsLayout = viewNodes.some((n) => !prevPos.has(n.id));
+      const prevById = new Map(prev.map((p) => [p.id, p]));
+      const needsLayout = viewNodes.some((n) => !prevById.has(n.id));
       const layout = needsLayout ? computeLayout(viewNodes, viewEdges) : null;
-      return viewNodes.map((n) => ({
-        id: n.id,
-        type: "explore" as const,
-        position: prevPos.get(n.id) ?? layout?.get(n.id) ?? { x: 0, y: 0 },
-        data: { node: n },
-        sourcePosition: Position.Right,
-        targetPosition: Position.Left,
-      }));
+      let changed = prev.length !== viewNodes.length;
+      const next = viewNodes.map((n, index) => {
+        const existing = prevById.get(n.id);
+        const summary = getSummary(n);
+        if (existing && existing.data.node === n && existing.data.summary === summary) {
+          if (prev[index] !== existing) changed = true;
+          return existing;
+        }
+        changed = true;
+        return {
+          id: n.id,
+          type: "explore" as const,
+          position: existing?.position ?? layout?.get(n.id) ?? { x: 0, y: 0 },
+          data: { node: n, summary },
+          sourcePosition: Position.Right,
+          targetPosition: Position.Left,
+        };
+      });
+      return changed ? next : prev;
     });
-    setRfEdges(
-      viewEdges.map((e, i) => {
+    setRfEdges((prev) => {
+      const prevById = new Map(prev.map((e) => [e.id, e]));
+      let changed = prev.length !== viewEdges.length;
+      const next = viewEdges.map((e, index) => {
+        const id = `${e.src}-${e.rel}-${e.dst}`;
         const color = relColor[e.rel] ?? "#94a3b8";
         const animated = liveTargets.has(e.dst);
+        const label = uiText(relLabel[e.rel] ?? e.rel);
+        const existing = prevById.get(id);
+        if (
+          existing &&
+          existing.source === e.src &&
+          existing.target === e.dst &&
+          existing.label === label &&
+          existing.animated === animated &&
+          existing.style?.stroke === color
+        ) {
+          if (prev[index] !== existing) changed = true;
+          return existing;
+        }
+        changed = true;
         return {
-          id: `e${i}-${e.src}-${e.dst}`,
+          id,
           source: e.src,
           target: e.dst,
-          label: uiText(relLabel[e.rel] ?? e.rel),
+          label,
           type: "default",
           animated,
           labelShowBg: false,
@@ -720,8 +762,9 @@ function ExplorationGraphInner({
           style: { stroke: color, strokeWidth: 2, strokeOpacity: animated ? 0.9 : 0.55 },
           markerEnd: { type: MarkerType.ArrowClosed, color, width: 14, height: 14 },
         } satisfies RFEdge;
-      }),
-    );
+      });
+      return changed ? next : prev;
+    });
   }, [viewNodes, viewEdges, nodesById, setRfNodes, setRfEdges, uiText]);
 
   return (
