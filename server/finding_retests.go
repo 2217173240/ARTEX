@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"slices"
@@ -169,7 +171,14 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 						}
 					}
 				}
-				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
+				// The recorded proof traffic (when the finding carries any) gives the
+				// retester the exact bound proof request(s) and response metadata so it
+				// can replay real bytes rather than reconstructing from prose.
+				return jsonResult(map[string]any{
+					"retest":              r,
+					"current_constraints": constraints,
+					"proof_traffic":       s.retestProofTraffic(ctx, r.FindingID),
+				})
 			}),
 		wrTool("record_finding_retest_result", "为当前复测会话保存唯一结论；原漏洞证据与报告保持不变。会话成功结束且结论为 fixed 时，系统自动将漏洞状态改为已修复；其他结论保留原状态。必须提供本次实际检查的证据，无法确认时写明阻塞原因。reproduced / fixed 结论必须填写 negative_control 记录等价正常对照请求/命令与输出，未提供将被拒绝；无法执行对照请使用 inconclusive。",
 			objSchema(map[string]any{
@@ -244,4 +253,85 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
 	}
+}
+
+const (
+	retestCtxMaxBindings = 12
+	retestCtxMaxReqBody  = 32 << 10
+	retestCtxMaxRespHead = 2 << 10
+)
+
+func (s *Server) retestProofTraffic(ctx context.Context, findingID int64) []map[string]any {
+	ft, err := s.m.pg.GetFindingTraffic(ctx, findingID)
+	if err != nil || ft == nil || len(ft.Bindings) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(ft.Bindings))
+	for i, b := range ft.Bindings {
+		if i >= retestCtxMaxBindings {
+			break
+		}
+		snap := b.Snapshot
+		resp := map[string]any{"status": snap.Status, "length": snap.RespLen}
+		if snap.ContentType != "" {
+			resp["content_type"] = snap.ContentType
+		}
+		if head := truncateForContext(snap.RespHead, retestCtxMaxRespHead); head != "" {
+			resp["headers"] = head
+		}
+		item := map[string]any{
+			"role":              b.Role,
+			"method":            snap.Method,
+			"url":               snap.URL,
+			"request_headers":   snap.ReqHead,
+			"request_body_len":  snap.ReqLen,
+			"recorded_response": resp,
+		}
+		if b.Note != "" {
+			item["note"] = b.Note
+		}
+		if snap.ReqLen > 0 {
+			if body, truncated, binary := s.openRetestReqBody(snap); binary {
+				item["request_body"] = fmt.Sprintf("(binary body, %d bytes — load from evidence if needed)", snap.ReqLen)
+			} else if body != "" {
+				item["request_body"] = body
+				if truncated {
+					item["request_body_truncated"] = true
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) openRetestReqBody(snap db.TrafficEvidenceSnapshot) (body string, truncated, binary bool) {
+	f, _, err := s.evidenceStore().OpenBody(snap, "request")
+	if err != nil {
+		return "", false, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, retestCtxMaxReqBody+1))
+	if err != nil || len(raw) == 0 {
+		return "", false, false
+	}
+	if len(raw) > retestCtxMaxReqBody {
+		raw = raw[:retestCtxMaxReqBody]
+		truncated = true
+	}
+	if !utf8.Valid(raw) {
+		return "", false, true
+	}
+	return string(raw), truncated, false
+}
+
+func truncateForContext(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	end := max
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "\n…(truncated)"
 }
