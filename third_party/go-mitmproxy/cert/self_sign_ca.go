@@ -41,14 +41,31 @@ type SelfSignCA struct {
 	cacheMu sync.Mutex
 }
 
+func randomCertSerial() (*big.Int, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return nil, err
+	}
+	raw[0] &= 0x7f
+	serial := new(big.Int).SetBytes(raw[:])
+	if serial.Sign() <= 0 {
+		serial.SetInt64(1)
+	}
+	return serial, nil
+}
+
 func createCert() (*rsa.PrivateKey, *x509.Certificate, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, nil, err
 	}
+	serial, err := randomCertSerial()
+	if err != nil {
+		return nil, nil, err
+	}
 
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano() / 100000),
+		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   "mitmproxy",
 			Organization: []string{"mitmproxy"},
@@ -332,8 +349,12 @@ func (ca *SelfSignCA) GetCert(commonName string) (*tls.Certificate, error) {
 // TODO: 是否应该支持多个 SubjectAltName
 func (ca *SelfSignCA) DummyCert(commonName string) (*tls.Certificate, error) {
 	log.Debugf("ca DummyCert: %v", commonName)
+	serial, err := randomCertSerial()
+	if err != nil {
+		return nil, err
+	}
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano() / 100000),
+		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   commonName,
 			Organization: []string{"mitmproxy"},

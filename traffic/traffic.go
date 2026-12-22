@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -110,6 +111,11 @@ const (
 	// maxDecodeResponseBytes bounds on-demand decompression in traffic_get so
 	// reading a compressed text response cannot expand an unbounded payload.
 	maxDecodeResponseBytes = 2 * 1024 * 1024
+	// maxLegacyHTTPBytes bounds reads from pre-migration on-disk .http files.
+	maxLegacyHTTPBytes = 16 * 1024 * 1024
+	// maxExchangeSeq is the largest 9-digit sequence number that preserves
+	// lexicographic ordering in "<sec>-<seq>" exchange IDs.
+	maxExchangeSeq = 999_999_999
 	// autoVacuumIncremental is SQLite's numeric value for auto_vacuum=incremental.
 	autoVacuumIncremental = 2
 	// reclaimChunkPages bounds how much index space one locked step returns to the
@@ -146,8 +152,10 @@ type Traffic struct {
 	dir   string
 	addr  string
 	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
+	wmu     sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	lastSec int64      // guarded by wmu; monotonic ID floor second
+	lastSeq int64      // guarded by wmu; monotonic ID floor sequence
+	seq     atomic.Int64
 	proxy *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
@@ -332,12 +340,101 @@ func (t *Traffic) initIndex() error {
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
 		return err
 	}
+	if err := t.seedIDFloor(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		log.Printf("[traffic] 全文索引不可用，正文搜索将被禁用（元数据搜索不受影响）：%v", err)
 		return nil
 	}
 	t.fts = true
 	return nil
+}
+
+func parseExchangeID(id string) (sec, seq int64, ok bool) {
+	secStr, seqStr, found := strings.Cut(id, "-")
+	if !found || secStr == "" || seqStr == "" {
+		return 0, 0, false
+	}
+	for i := range len(secStr) {
+		if secStr[i] < '0' || secStr[i] > '9' {
+			return 0, 0, false
+		}
+	}
+	for i := range len(seqStr) {
+		if seqStr[i] < '0' || seqStr[i] > '9' {
+			return 0, 0, false
+		}
+	}
+	sec, err := strconv.ParseInt(secStr, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	seq, err = strconv.ParseInt(seqStr, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return sec, seq, true
+}
+
+func (t *Traffic) advanceIDFloorLocked(id string) {
+	sec, seq, ok := parseExchangeID(id)
+	if !ok {
+		return
+	}
+	if seq >= maxExchangeSeq {
+		if sec < math.MaxInt64 && sec+1 > t.lastSec {
+			t.lastSec = sec + 1
+			t.lastSeq = 0
+			t.seq.Store(0)
+		}
+		return
+	}
+	if sec > t.lastSec {
+		t.lastSec = sec
+		t.lastSeq = seq
+		t.seq.Store(seq)
+	} else if sec == t.lastSec && seq > t.lastSeq {
+		t.lastSeq = seq
+		t.seq.Store(seq)
+	}
+}
+
+func (t *Traffic) nextIDLocked(nowUnix int64) string {
+	sec := nowUnix
+	if sec < t.lastSec {
+		sec = t.lastSec
+	}
+	n := t.seq.Load() + 1
+	if sec == t.lastSec && n <= t.lastSeq {
+		n = t.lastSeq + 1
+	}
+	if n > maxExchangeSeq {
+		if sec < math.MaxInt64 {
+			sec++
+		}
+		n = 1
+	}
+	t.seq.Store(n)
+	t.lastSec = sec
+	t.lastSeq = n
+	return fmt.Sprintf("%d-%09d", sec, n)
+}
+
+func (t *Traffic) seedIDFloor(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT id FROM exchanges WHERE id GLOB '[0-9]*-[0-9]*'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		t.advanceIDFloorLocked(id)
+	}
+	return rows.Err()
 }
 
 // hostOnly strips an optional :port, so passthrough keys match whether the host
@@ -579,9 +676,8 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%09d", now.Unix(), n)
+	id := t.nextIDLocked(now.Unix())
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -603,11 +699,11 @@ func (t *Traffic) record(f *mproxy.Flow) {
 		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
 		return
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	defer func() { _ = tx.Rollback() }()
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body))
@@ -621,7 +717,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		return
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+	if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
@@ -693,21 +789,22 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		return storedBody{inline: body, index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
-	info, err := os.Stat(blobPath)
+	info, err := os.Lstat(blobPath)
 	if os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+		if err := writeFileAtomic(blobDir, blobPath, body, 0o644); err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: body, index: indexText()}
 		}
+		t.invalidateVerifiedBlob(h)
 	} else if err != nil {
 		log.Printf("[traffic] 检查 blob %s 失败：%v", h, err)
 		return storedBody{inline: body, index: indexText()}
 	} else if !info.Mode().IsRegular() || info.Size() != int64(len(body)) {
-		// An earlier failed write can leave a partial file. A directory at the
-		// hash path is also not a blob, even though Stat succeeded.
+		// An earlier failed write can leave a partial file. A directory or symlink
+		// at the hash path is also not a blob, even though Lstat succeeded.
 		log.Printf("[traffic] blob %s 不是完整正文文件，改为内联保存", h)
 		return storedBody{inline: body, index: indexText()}
-	} else if _, err := readArchiveBlob(blobPath, h); err != nil {
+	} else if _, err := verifyBlobFileStream(blobPath, h); err != nil {
 		// Equal length does not prove identity. Preserve this fresh capture in
 		// full when an existing hash file is corrupt or is a symlink.
 		log.Printf("[traffic] 校验 blob %s 失败，改为内联保存：%v", h, err)
@@ -1255,15 +1352,54 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	}
 
 	var rel string
-	if err = t.db.QueryRow(`SELECT path, ts FROM exchanges WHERE id=?`, id).Scan(&rel, &tsNull); err != nil {
+	if err = t.db.QueryRow(`SELECT path, resp_len, ts FROM exchanges WHERE id=?`, id).Scan(&rel, &respLen, &tsNull); err != nil {
 		return "", "", 0, err
 	}
 	if strings.TrimSpace(rel) == "" {
 		return "", "", 0, fmt.Errorf("exchange %s 无正文记录", id)
 	}
-	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
-	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
+	if !filepath.IsLocal(rel) {
+		return "", "", 0, fmt.Errorf("invalid legacy traffic path %q", rel)
+	}
+	rb, err := readLegacyHTTPFile(filepath.Join(t.dir, rel, "request.http"))
+	if err != nil {
+		return "", "", 0, err
+	}
+	pb, err := readLegacyHTTPFile(filepath.Join(t.dir, rel, "response.http"))
+	if err != nil && !(errors.Is(err, os.ErrNotExist) && respLen == 0) {
+		return "", "", 0, err
+	}
 	return string(rb), string(pb), tsNull.Int64, nil
+}
+
+func readLegacyHTTPFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("legacy traffic file is not regular: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || !os.SameFile(info, st) {
+		return nil, fmt.Errorf("legacy traffic file changed while opening: %s", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxLegacyHTTPBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxLegacyHTTPBytes {
+		return nil, fmt.Errorf("legacy traffic file exceeds %d bytes: %s", maxLegacyHTTPBytes, path)
+	}
+	return data, nil
 }
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body
@@ -1402,7 +1538,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	defer func() { _ = tx.Rollback() }()
 	n, err := t.deleteWhere(tx, `host LIKE ? ESCAPE '\'`, like)
 	if err != nil {
 		return 0, err
@@ -1454,7 +1590,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	defer func() { _ = tx.Rollback() }()
 	if deleted, err = t.deleteWhere(tx, `1=1`); err != nil {
 		return 0, 0, err
 	}
@@ -1984,7 +2120,7 @@ func (t *Traffic) deleteArchivedHosts(hosts []string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer func() { _ = tx.Rollback() }()
 	if _, err := t.deleteHostsChunked(tx, hosts); err != nil {
 		return err
 	}

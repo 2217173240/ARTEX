@@ -126,9 +126,10 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 		}
 		b.calls++
 		msg, stop, usage, err := b.service.Provider.Complete(ctx, req)
-		if err != nil && isThinkingBetweenToolsErr(err) {
+		if err != nil && isThinkingBetweenToolsErr(err) && ctx.Err() == nil && req.Thinking != "between_tools" && b.calls < 12 {
 			b.usage.Add(usage)
 			req.Thinking = "between_tools"
+			b.calls++
 			msg, stop, usage, err = b.service.Provider.Complete(ctx, req)
 		}
 		b.usage.Add(usage)
@@ -299,12 +300,14 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 	if err := b.foldHistory(ctx, count); err != nil {
 		return req, err
 	}
+	toolsCost := toolsTokenCost(req.Tools)
 	for {
 		candidate := assemble(req, base, b.memory.History, b.recent, question)
-		if EstimateInputTokens(candidate) <= limit && !force {
+		est := estimateInputTokensWithTools(candidate, toolsCost)
+		if est <= limit && !force {
 			b.info.RecentExchanges = len(b.recent)
 			b.info.HistorySummarized = b.memory.History != ""
-			b.info.EstimatedInputTokens = EstimateInputTokens(candidate)
+			b.info.EstimatedInputTokens = est
 			return candidate, nil
 		}
 		if force || len(b.recent) <= 2 {
@@ -315,27 +318,28 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 		}
 	}
 	static := assemble(req, nil, b.memory.History, b.recent, question)
-	available := limit - EstimateInputTokens(static) - 2400
+	available := limit - estimateInputTokensWithTools(static, toolsCost) - 2400
 	if available < 0 {
 		return req, ErrContextBudget
 	}
-	data, _ := json.Marshal(snapshot)
-	hash := sha256.Sum256(data)
+	h := sha256.New()
+	_ = json.NewEncoder(h).Encode(snapshot)
 	keepTokens := min(8000, available/2)
 	if force {
 		keepTokens /= 2
 	}
-	base, err = b.compactSnapshot(ctx, base, keepTokens, hex.EncodeToString(hash[:]))
+	base, err = b.compactSnapshot(ctx, base, keepTokens, hex.EncodeToString(h.Sum(nil)))
 	if err != nil {
 		return req, err
 	}
 	req = assemble(req, base, b.memory.History, b.recent, question)
-	if EstimateInputTokens(req) > limit {
+	est := estimateInputTokensWithTools(req, toolsCost)
+	if est > limit {
 		return req, ErrContextBudget
 	}
 	b.info.RecentExchanges, b.info.HistorySummarized = len(b.recent), b.memory.History != ""
 	b.info.SnapshotSummarized = true
-	b.info.EstimatedInputTokens = EstimateInputTokens(req)
+	b.info.EstimatedInputTokens = est
 	return req, nil
 }
 
@@ -367,11 +371,11 @@ func (s SideQuestionService) Respond(ctx context.Context, snapshot Snapshot, que
 		if err != nil {
 			return
 		}
-		if attempt > 0 && EstimateInputTokens(req) >= previousSize {
+		if attempt > 0 && b.info.EstimatedInputTokens >= previousSize {
 			err = errors.New("旁路压缩未能进一步缩减上下文，已停止重试")
 			return
 		}
-		previousSize = EstimateInputTokens(req)
+		previousSize = b.info.EstimatedInputTokens
 		b.progress("answering")
 		out, err = s.Answer(ctx, req, snapshot.Model.Streaming, func(a Answer) {
 			a.Usage.Add(b.usage)

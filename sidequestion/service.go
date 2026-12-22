@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -22,14 +23,19 @@ type Answer struct {
 func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionRequest, streaming bool, update func(Answer)) (out Answer, err error) {
 	if streaming {
 		complete := false
+		var sb strings.Builder
+		var lastUpdate time.Time
+		const streamUpdateInterval = 50 * time.Millisecond
 		for ev, streamErr := range s.Provider.Stream(ctx, req) {
 			if streamErr != nil {
 				err = streamErr
 				break
 			}
+			isText := false
 			switch ev.Type {
 			case llm.SETextDelta:
-				out.Text += ev.Text
+				sb.WriteString(ev.Text)
+				isText = true
 			case llm.SEToolUseStart:
 				out.ToolUse = true
 			case llm.SEMessageStart, llm.SEMessageDelta:
@@ -37,7 +43,9 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 			case llm.SEMessageStop:
 				complete = true
 			}
-			if update != nil {
+			if update != nil && (!isText || lastUpdate.IsZero() || time.Since(lastUpdate) >= streamUpdateInterval) {
+				out.Text = sb.String()
+				lastUpdate = time.Now()
 				update(out)
 			}
 			if ctx.Err() != nil {
@@ -45,6 +53,7 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 				break
 			}
 		}
+		out.Text = sb.String()
 		if err == nil && !complete {
 			err = errors.New("模型响应中断，请重新提问")
 		}

@@ -5,6 +5,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -51,8 +52,8 @@ func parseFinding(n *db.Node) findingView {
 // Markdown renders the report.
 func Markdown(in Input) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", nz(in.Title, "未命名任务"))
-	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
+	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", singleLineMarkdown(nz(in.Title, "未命名任务")))
+	fmt.Fprintf(&b, "- **任务目标**：%s\n", singleLineMarkdown(nz(in.Goal, "（未指定）")))
 	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
 	fs := make([]findingView, 0, len(in.Findings))
@@ -97,7 +98,7 @@ func Markdown(in Input) string {
 	} else {
 		sort.SliceStable(fs, func(i, j int) bool { return db.SeverityRank(fs[i].Severity) > db.SeverityRank(fs[j].Severity) })
 		for i, f := range fs {
-			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
+			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(singleLineMarkdown(nz(f.Severity, "info"))), singleLineMarkdown(nz(f.Name, nz(f.VulnClass, "未分类"))))
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
 			if f.PoC != "" {
 				b.WriteString("**PoC / 证据：**\n\n")
@@ -112,6 +113,10 @@ func Markdown(in Input) string {
 // Use a fence longer than every backtick run in the evidence, so captured text
 // cannot close the code block and become report structure.
 func writeFencedEvidence(b *strings.Builder, evidence string) {
+	_ = writeFencedEvidenceTo(b, evidence)
+}
+
+func writeFencedEvidenceTo(w io.Writer, evidence string) error {
 	longest, run := 2, 0
 	for i := 0; i < len(evidence); i++ {
 		if evidence[i] == '`' {
@@ -124,7 +129,8 @@ func writeFencedEvidence(b *strings.Builder, evidence string) {
 		}
 	}
 	fence := strings.Repeat("`", longest+1)
-	fmt.Fprintf(b, "%s\n%s\n%s\n\n", fence, evidence, fence)
+	_, err := fmt.Fprintf(w, "%s\n%s\n%s\n\n", fence, evidence, fence)
+	return err
 }
 
 func nz(s, d string) string {

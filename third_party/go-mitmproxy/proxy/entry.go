@@ -87,8 +87,8 @@ func (c *wrapClientConn) Close() error {
 		addon.ClientDisconnected(c.connCtx.ClientConn)
 	}
 
-	if c.connCtx.ServerConn != nil && c.connCtx.ServerConn.Conn != nil {
-		c.connCtx.ServerConn.Conn.Close()
+	if sc := c.connCtx.markClientClosed(); sc != nil && sc.Conn != nil {
+		sc.Conn.Close()
 	}
 
 	return c.closeErr
@@ -121,11 +121,15 @@ func (c *wrapServerConn) Close() error {
 		addon.ServerDisconnected(c.connCtx)
 	}
 
-	if !c.connCtx.ClientConn.Tls {
-		c.connCtx.ClientConn.Conn.(*wrapClientConn).Conn.(*net.TCPConn).CloseRead()
+	if !c.connCtx.isClientTLS() {
+		if wc, ok := c.connCtx.ClientConn.Conn.(*wrapClientConn); ok {
+			if tcp, ok := wc.Conn.(*net.TCPConn); ok {
+				_ = tcp.CloseRead()
+			}
+		}
 	} else {
 		// if keep-alive connection close
-		if !c.connCtx.closeAfterResponse {
+		if !c.connCtx.shouldCloseAfterResponse() {
 			c.connCtx.ClientConn.Conn.Close()
 		}
 	}
@@ -340,7 +344,7 @@ func (e *entry) httpsDialFirstAttack(res http.ResponseWriter, req *http.Request,
 	}
 
 	if helper.IsTls(peek) {
-		f.ConnContext.ClientConn.Tls = true
+		f.ConnContext.setClientTLS(true)
 		proxy.attacker.httpsTlsDial(req.Context(), cconn, conn)
 		return
 	}
@@ -392,7 +396,7 @@ func (e *entry) httpsDialLazyAttack(res http.ResponseWriter, req *http.Request, 
 	}
 
 	if helper.IsTls(peek) {
-		f.ConnContext.ClientConn.Tls = true
+		f.ConnContext.setClientTLS(true)
 		proxy.attacker.httpsLazyAttack(req.Context(), cconn, req)
 		return
 	}
