@@ -53,8 +53,35 @@ type ToolStat struct {
 // filtered set, not the page currently on screen.
 func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
 	where, args, _ := commandFilter(expID, q)
-
-	rows, err := d.Query(`
+	var query string
+	if q == "" {
+		// Unfiltered tally touches every tool_use row: resolve the latest
+		// tool_result per (exploration_id, tool_use_id) in a single pass
+		// instead of one lateral index probe per row.
+		resExpFilter := ""
+		if expID != nil {
+			resExpFilter = ` AND exploration_id = $1`
+		}
+		query = `
+WITH latest_result AS (
+    SELECT DISTINCT ON (exploration_id, tool_use_id)
+           exploration_id, tool_use_id, is_error
+    FROM activity
+    WHERE kind = 'tool_result' AND tool_use_id IS NOT NULL` + resExpFilter + `
+    ORDER BY exploration_id, tool_use_id, id DESC
+)
+SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
+       COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
+FROM activity u
+LEFT JOIN latest_result r
+  ON r.exploration_id = u.exploration_id AND r.tool_use_id = u.tool_use_id
+` + where + `
+GROUP BY 1
+ORDER BY total DESC, tool ASC`
+	} else {
+		// Selective text search narrows tool_use rows first; lateral index
+		// probes avoid materializing unrelated tool_result rows.
+		query = `
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
@@ -65,9 +92,12 @@ LEFT JOIN LATERAL (
       AND result.kind = 'tool_result'
     ORDER BY result.id DESC LIMIT 1
 ) r ON true
-`+where+`
+` + where + `
 GROUP BY 1
-ORDER BY total DESC, tool ASC`, args...)
+ORDER BY total DESC, tool ASC`
+	}
+
+	rows, err := d.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +379,7 @@ type LLMTask struct {
 // first — powers the LLM-records page's task picker.
 func (d *DB) LLMTasks() ([]LLMTask, error) {
 	rows, err := d.Query(`SELECT task_id, COUNT(*) AS n FROM llm_records
-WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
+WHERE task_id IS NOT NULL AND task_id <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +398,15 @@ WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same
 // match the page's task picker/filter uses. Returns rows deleted.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
-	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
+	var (
+		res sql.Result
+		err error
+	)
+	if task == "" {
+		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id IS NULL OR task_id = ''`)
+	} else {
+		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id = $1`, task)
+	}
 	if err != nil {
 		return 0, err
 	}

@@ -467,52 +467,89 @@ func lockCompanyScopeMutation(tx *sql.Tx) error {
 func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason string) (
 	added, skipped int, needsAttribution bool, err error,
 ) {
+	if len(rules) == 0 {
+		return 0, 0, false, nil
+	}
+	var (
+		domains, domainRaws     []string
+		netKinds, nets, netRaws []string
+		icpVals, icpRaws        []string
+		kwVals, kwRaws          []string
+	)
 	for _, rule := range rules {
-		inserted, insertErr := insertScopeRuleTx(tx, companyID, rule, reason)
-		if insertErr != nil {
-			return 0, 0, false, insertErr
+		switch rule.Kind {
+		case "domain":
+			domains = append(domains, rule.Domain)
+			domainRaws = append(domainRaws, rule.Raw)
+		case "ip", "cidr":
+			netKinds = append(netKinds, rule.Kind)
+			nets = append(nets, rule.Net)
+			netRaws = append(netRaws, rule.Raw)
+		case "icp":
+			icpVals = append(icpVals, rule.Value)
+			icpRaws = append(icpRaws, rule.Raw)
+		case "keyword":
+			kwVals = append(kwVals, rule.Value)
+			kwRaws = append(kwRaws, rule.Raw)
+		default:
+			return 0, 0, false, fmt.Errorf("unsupported company scope kind %q", rule.Kind)
 		}
-		if !inserted {
-			skipped++
-			continue
+	}
+	execBatch := func(total int, affectsAttr bool, query string, args ...any) error {
+		if total == 0 {
+			return nil
 		}
-		added++
-		needsAttribution = needsAttribution || rule.Kind != "keyword"
+		res, execErr := tx.Exec(query, args...)
+		if execErr != nil {
+			return execErr
+		}
+		n, _ := res.RowsAffected()
+		added += int(n)
+		skipped += total - int(n)
+		if affectsAttr && n > 0 {
+			needsAttribution = true
+		}
+		return nil
+	}
+	if err := execBatch(len(domains), true, `
+INSERT INTO company_scope(company_id, kind, domain, raw, reason)
+SELECT $1, 'domain', t.domain, t.raw, $4
+FROM unnest($2::text[], $3::text[]) AS t(domain, raw)
+ON CONFLICT ON CONSTRAINT uq_sv2_domain DO NOTHING`,
+		companyID, domains, domainRaws, reason); err != nil {
+		return 0, 0, false, err
+	}
+	if err := execBatch(len(nets), true, `
+INSERT INTO company_scope(company_id, kind, net, raw, reason)
+SELECT $1, t.kind, t.net::cidr, t.raw, $5
+FROM unnest($2::text[], $3::text[], $4::text[]) AS t(kind, net, raw)
+ON CONFLICT ON CONSTRAINT uq_sv2_net DO NOTHING`,
+		companyID, netKinds, nets, netRaws, reason); err != nil {
+		return 0, 0, false, err
+	}
+	if err := execBatch(len(icpVals), true, `
+INSERT INTO company_scope(company_id, kind, value, raw, reason)
+SELECT $1, 'icp', t.value, t.raw, $4
+FROM unnest($2::text[], $3::text[]) AS t(value, raw)
+ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
+		companyID, icpVals, icpRaws, reason); err != nil {
+		return 0, 0, false, err
+	}
+	if err := execBatch(len(kwVals), false, `
+INSERT INTO company_scope(company_id, kind, value, raw, reason)
+SELECT $1, 'keyword', t.value, t.raw, $4
+FROM unnest($2::text[], $3::text[]) AS t(value, raw)
+ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
+		companyID, kwVals, kwRaws, reason); err != nil {
+		return 0, 0, false, err
 	}
 	return added, skipped, needsAttribution, nil
 }
 
-// insertScopeRuleTx inserts a scope rule. inserted=false means a duplicate was
-// ignored by ON CONFLICT, not an error.
+// insertScopeRuleTx inserts a single scope rule (retained for single-rule callers/tests).
 func insertScopeRuleTx(tx *sql.Tx, companyID int64, rule ParsedScope, reason string) (inserted bool, err error) {
-	var res interface{ RowsAffected() (int64, error) }
-	switch rule.Kind {
-	case "domain":
-		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, domain, raw, reason)
-VALUES ($1, 'domain', $2, $3, $4)
-ON CONFLICT ON CONSTRAINT uq_sv2_domain DO NOTHING`,
-			companyID, rule.Domain, rule.Raw, reason)
-	case "ip", "cidr":
-		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, net, raw, reason)
-VALUES ($1, $2, $3::cidr, $4, $5)
-ON CONFLICT ON CONSTRAINT uq_sv2_net DO NOTHING`,
-			companyID, rule.Kind, rule.Net, rule.Raw, reason)
-	case "icp", "keyword":
-		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, value, raw, reason)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
-			companyID, rule.Kind, rule.Value, rule.Raw, reason)
-	default:
-		return false, fmt.Errorf("unsupported company scope kind %q", rule.Kind)
-	}
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	added, _, _, err := insertScopeRulesTx(tx, companyID, []ParsedScope{rule}, reason)
+	return added > 0, err
 }
 
 // RecomputeAttribution rebuilds only scope-derived ownership. Explicit company

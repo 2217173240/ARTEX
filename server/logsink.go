@@ -109,42 +109,97 @@ func logFailureReason(err error) string {
 	return "failed"
 }
 
+const maxLogBatchSize = 128
+
 func (s *logSinkT) persistLogs(ctx context.Context, pg *db.DB, ch <-chan dbWriteReq) {
 	defer func() {
 		s.mu.Lock()
 		s.dbCh = nil
 		s.mu.Unlock()
 	}()
+	batch := make([]dbWriteReq, 0, maxLogBatchSize)
+	entries := make([]db.LogEntry, 0, maxLogBatchSize)
 	for ctx.Err() == nil {
+		var first dbWriteReq
+		var ok bool
 		select {
-		case req, ok := <-ch:
+		case first, ok = <-ch:
 			if !ok {
 				return
 			}
-			writeCtx, cancel := context.WithTimeout(ctx, logDatabaseTimeout)
-			id, err := pg.InsertLogContext(writeCtx, req.ll.Level, req.ll.Tag, req.ll.Text)
-			cancel()
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				fmt.Fprintf(s.out, "[logsink] db write: %s seq=%d\n", logFailureReason(err), req.seq)
-				continue
-			}
-			s.stampDBID(req.seq, id)
 		case <-ctx.Done():
 			return
 		}
+		batch = append(batch[:0], first)
+	drain:
+		for len(batch) < maxLogBatchSize {
+			select {
+			case req, ok := <-ch:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, req)
+			default:
+				break drain
+			}
+		}
+		entries = entries[:0]
+		for _, req := range batch {
+			entries = append(entries, db.LogEntry{Level: req.ll.Level, Tag: req.ll.Tag, Text: req.ll.Text})
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, logDatabaseTimeout)
+		ids, err := pg.InsertLogsBatchContext(writeCtx, entries)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if len(batch) == 1 {
+				fmt.Fprintf(s.out, "[logsink] db write: %s seq=%d\n", logFailureReason(err), batch[0].seq)
+			} else {
+				fmt.Fprintf(s.out, "[logsink] db write: %s seq=%d..%d\n", logFailureReason(err), batch[0].seq, batch[len(batch)-1].seq)
+			}
+			continue
+		}
+		s.stampDBIDs(batch, ids)
 	}
 }
 
 func (s *logSinkT) stampDBID(seq, id int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.ring {
+	for i := len(s.ring) - 1; i >= 0; i-- {
 		if s.ring[i].Seq == seq {
 			s.ring[i].DBID = id
 			break
+		}
+	}
+}
+
+func (s *logSinkT) stampDBIDs(batch []dbWriteReq, ids []int64) {
+	if len(batch) == 0 || len(batch) != len(ids) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := len(s.ring) - 1
+	var prevSeq int64
+	hasPrev := false
+	for b := len(batch) - 1; b >= 0; b-- {
+		seq := batch[b].seq
+		// Concurrent writers enqueue after unlocking s.mu, so batches can
+		// arrive slightly out of order; rewind to the tail when seq rises.
+		if hasPrev && seq > prevSeq {
+			idx = len(s.ring) - 1
+		}
+		hasPrev = true
+		prevSeq = seq
+		for idx >= 0 && s.ring[idx].Seq > seq {
+			idx--
+		}
+		if idx >= 0 && s.ring[idx].Seq == seq {
+			s.ring[idx].DBID = ids[b]
+			idx--
 		}
 	}
 }

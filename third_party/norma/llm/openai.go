@@ -38,29 +38,41 @@ type oaImageURL struct {
 // MarshalJSON picks the content shape per message: parts array when images are
 // present, plain string otherwise (preserving empty "" content for role:tool).
 func (m oaMessage) MarshalJSON() ([]byte, error) {
-	type wire struct {
-		Role             string       `json:"role"`
-		Content          any          `json:"content"`
-		ReasoningContent string       `json:"reasoning_content,omitempty"`
-		ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
-		ToolCallID       string       `json:"tool_call_id,omitempty"`
+	if len(m.Parts) == 0 {
+		type wireStr struct {
+			Role             string       `json:"role"`
+			Content          string       `json:"content"`
+			ReasoningContent string       `json:"reasoning_content,omitempty"`
+			ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
+			ToolCallID       string       `json:"tool_call_id,omitempty"`
+		}
+		return json.Marshal(wireStr{
+			Role:             m.Role,
+			Content:          m.Content,
+			ReasoningContent: m.ReasoningContent,
+			ToolCalls:        m.ToolCalls,
+			ToolCallID:       m.ToolCallID,
+		})
 	}
-	w := wire{
+	type wireParts struct {
+		Role             string          `json:"role"`
+		Content          []oaContentPart `json:"content"`
+		ReasoningContent string          `json:"reasoning_content,omitempty"`
+		ToolCalls        []oaToolCall    `json:"tool_calls,omitempty"`
+		ToolCallID       string          `json:"tool_call_id,omitempty"`
+	}
+	parts := make([]oaContentPart, 0, len(m.Parts)+1)
+	if m.Content != "" {
+		parts = append(parts, oaContentPart{Type: "text", Text: m.Content})
+	}
+	parts = append(parts, m.Parts...)
+	return json.Marshal(wireParts{
 		Role:             m.Role,
-		Content:          m.Content,
+		Content:          parts,
 		ReasoningContent: m.ReasoningContent,
 		ToolCalls:        m.ToolCalls,
 		ToolCallID:       m.ToolCallID,
-	}
-	if len(m.Parts) > 0 {
-		parts := make([]oaContentPart, 0, len(m.Parts)+1)
-		if m.Content != "" {
-			parts = append(parts, oaContentPart{Type: "text", Text: m.Content})
-		}
-		parts = append(parts, m.Parts...)
-		w.Content = parts
-	}
-	return json.Marshal(w)
+	})
 }
 
 type oaToolCall struct {

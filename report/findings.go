@@ -5,8 +5,8 @@ import (
 	"encoding/csv"
 	"fmt"
 	"path"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -130,7 +130,41 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	return b.String()
 }
 
-var unsafeFilenameChars = regexp.MustCompile(`[^\p{L}\p{M}\p{N}._-]+`)
+func isSafeFilenameASCII(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+func isSafeFilenameRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r)
+}
+
+func appendSanitizedFilename(b *strings.Builder, s string, prevUnsafe *bool) {
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if isSafeFilenameASCII(c) {
+				b.WriteByte(c)
+				*prevUnsafe = false
+			} else if !*prevUnsafe {
+				b.WriteByte('_')
+				*prevUnsafe = true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if unicode.Is(unicode.Bidi_Control, r) {
+			continue
+		}
+		if isSafeFilenameRune(r) {
+			b.WriteRune(r)
+			*prevUnsafe = false
+		} else if !*prevUnsafe {
+			b.WriteByte('_')
+			*prevUnsafe = true
+		}
+	}
+}
 
 // FindingFilename 为「一漏洞一文件」生成安全的 .md 文件名,形如
 // `critical_SQL注入__123.md`。为真实 finding/case ID 保留字节预算，
@@ -138,25 +172,27 @@ var unsafeFilenameChars = regexp.MustCompile(`[^\p{L}\p{M}\p{N}._-]+`)
 func FindingFilename(f *db.DBFinding) string {
 	sev := nz(f.Severity, "info")
 	title := findingTitle(f)
-	name := fmt.Sprintf("%s_%s", sev, title)
-	suffix := fmt.Sprintf("__%d", f.ID)
+	suffix := "__" + strconv.FormatInt(f.ID, 10)
+	var b strings.Builder
+	b.Grow(len(sev) + len(title) + 24)
+	prevUnsafe := false
 	if f.ExportCaseID > 0 {
-		name = fmt.Sprintf("case_%d_%s", f.ExportCaseID, name)
+		b.WriteString("case_")
+		b.WriteString(strconv.FormatInt(f.ExportCaseID, 10))
+		b.WriteByte('_')
 		suffix = ""
 	}
-	name = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Bidi_Control, r) {
-			return -1
-		}
-		return r
-	}, name)
-	name = unsafeFilenameChars.ReplaceAllString(name, "_")
-	name = strings.TrimLeft(name, "._")
+	appendSanitizedFilename(&b, sev, &prevUnsafe)
+	b.WriteByte('_')
+	prevUnsafe = false
+	appendSanitizedFilename(&b, title, &prevUnsafe)
+
+	name := strings.TrimLeft(b.String(), "._")
 	if f.ExportCaseID > 0 {
 		name = strings.TrimRight(name, "._")
 	}
 	if name == "" {
-		name = fmt.Sprintf("finding_%d", f.ID)
+		name = "finding_" + strconv.FormatInt(f.ID, 10)
 	}
 	// 防御性:再剥一层路径,杜绝 zip slip。
 	name = path.Base(name)
@@ -177,54 +213,122 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	sortFindingsForExport(items)
 
 	var buf bytes.Buffer
+	buf.Grow(len(items)*160 + 128)
 	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
 	w := csv.NewWriter(&buf)
 	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"})
+	row := make([]string, 10)
 	for _, f := range items {
-		id := fmt.Sprintf("%d", f.ID)
 		if f.ExportCaseID > 0 {
-			id = fmt.Sprintf("case:%d", f.ExportCaseID)
+			row[0] = "case:" + strconv.FormatInt(f.ExportCaseID, 10)
+		} else {
+			row[0] = strconv.FormatInt(f.ID, 10)
 		}
-		_ = w.Write([]string{
-			id,
-			csvCell(findingTitle(f)),
-			csvCell(f.VulnClass),
-			csvCell(nz(f.Severity, "info")),
-			csvCell(nz(f.Status, "pending")),
-			csvCell(f.TaskDescription),
-			f.CreatedAt.Format("2006-01-02 15:04:05"),
-			csvCell(strings.TrimSpace(f.Summary)),
-			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
-		})
+		row[1] = csvCell(findingTitle(f))
+		row[2] = csvCell(f.VulnClass)
+		row[3] = csvCell(nz(f.Severity, "info"))
+		row[4] = csvCell(nz(f.Status, "pending"))
+		row[5] = csvCell(f.TaskDescription)
+		row[6] = f.CreatedAt.Format("2006-01-02 15:04:05")
+		row[7] = csvCell(strings.TrimSpace(f.Summary))
+		row[8] = strconv.Itoa(len(f.TrafficBindings))
+		row[9] = findingTrafficIDs(f)
+		_ = w.Write(row)
 	}
 	w.Flush()
 	return buf.Bytes()
 }
 
-var csvNumber = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+// isCSVNumber matches `^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`.
+func isCSVNumber(s string) bool {
+	i := 0
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	intDigits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+		intDigits++
+	}
+	fracDigits := 0
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+			fracDigits++
+		}
+	}
+	if intDigits == 0 && fracDigits == 0 {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+			expDigits++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return i == len(s)
+}
 
 // CSV quoting preserves delimiters; an apostrophe prevents spreadsheet formula
 // interpretation, including after leading whitespace or invisible controls.
 func csvCell(s string) string {
-	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
-	})
-	first, _ := utf8.DecodeRuneInString(trimmed)
-	if trimmed != "" && strings.ContainsRune("=+-@＝＋－＠", first) && !csvNumber.MatchString(trimmed) {
-		return "'" + s
+	if len(s) == 0 {
+		return s
 	}
-	if len(s) > 0 && (s[0] == '\t' || s[0] == '\r' || s[0] == '\n' || s[0] == 0) {
+	i := 0
+	for i < len(s) {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b <= ' ' || b == 0x7f {
+				i++
+				continue
+			}
+			if (b == '=' || b == '+' || b == '-' || b == '@') && !isCSVNumber(s[i:]) {
+				return "'" + s
+			}
+			break
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			i += size
+			continue
+		}
+		if r == '＝' || r == '＋' || r == '－' || r == '＠' {
+			return "'" + s
+		}
+		break
+	}
+	if s[0] == '\t' || s[0] == '\r' || s[0] == '\n' || s[0] == 0 {
 		return "'" + s
 	}
 	return s
 }
 
 func findingTrafficIDs(f *db.DBFinding) string {
-	ids := make([]string, 0, len(f.TrafficBindings))
-	for _, b := range f.TrafficBindings {
-		ids = append(ids, fmt.Sprint(b.ID))
+	n := len(f.TrafficBindings)
+	if n == 0 {
+		return ""
 	}
-	return strings.Join(ids, ",")
+	if n == 1 {
+		return strconv.FormatInt(f.TrafficBindings[0].ID, 10)
+	}
+	var b strings.Builder
+	b.Grow(n * 8)
+	for i, binding := range f.TrafficBindings {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(binding.ID, 10))
+	}
+	return b.String()
 }
 
 func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {

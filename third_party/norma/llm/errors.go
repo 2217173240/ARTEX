@@ -169,7 +169,7 @@ func ClassifyFields(status int, code, typ, message string) ErrorKind {
 	case status == 408 || status >= 500:
 		return KindTransient
 	case status == 429:
-		if IsQuotaExhaustedText(message) {
+		if isQuotaExhaustedLower(strings.ToLower(message)) {
 			return KindQuotaExhausted
 		}
 		return KindRateLimit
@@ -189,7 +189,7 @@ func ClassifyFields(status int, code, typ, message string) ErrorKind {
 		return KindContextOverflow
 	case containsAny(contentPolicyPhrases):
 		return KindContentPolicy
-	case IsQuotaExhaustedText(message):
+	case isQuotaExhaustedLower(lower):
 		return KindQuotaExhausted
 	case containsAny(rateLimitPhrases):
 		return KindRateLimit
@@ -202,9 +202,36 @@ func ClassifyFields(status int, code, typ, message string) ErrorKind {
 	return KindUnknown
 }
 
-// legacyStatus extracts the HTTP status from the legacy
-// "<provider>: status NNN: <body>" text of a non-typed error.
-var legacyStatus = regexp.MustCompile(`\bstatus (\d{3})\b`)
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// extractLegacyStatus extracts the first HTTP status matching `\bstatus (\d{3})\b`
+// from the legacy "<provider>: status NNN: <body>" text without regex overhead.
+func extractLegacyStatus(msg string) (status int, afterEnd int, ok bool) {
+	const prefix = "status "
+	offset := 0
+	for {
+		idx := strings.Index(msg[offset:], prefix)
+		if idx < 0 {
+			return 0, 0, false
+		}
+		start := offset + idx
+		end := start + len(prefix) + 3
+		if (start == 0 || !isWordByte(msg[start-1])) &&
+			end <= len(msg) &&
+			msg[start+len(prefix)] >= '0' && msg[start+len(prefix)] <= '9' &&
+			msg[start+len(prefix)+1] >= '0' && msg[start+len(prefix)+1] <= '9' &&
+			msg[start+len(prefix)+2] >= '0' && msg[start+len(prefix)+2] <= '9' &&
+			(end == len(msg) || !isWordByte(msg[end])) {
+			n := int(msg[start+len(prefix)]-'0')*100 +
+				int(msg[start+len(prefix)+1]-'0')*10 +
+				int(msg[start+len(prefix)+2]-'0')
+			return n, end, true
+		}
+		offset = start + 1
+	}
+}
 
 // Classify returns the HTTP status (0 when unknown) and kind of err. Typed
 // *APIError values are authoritative. Only errors without one (third-party
@@ -229,11 +256,11 @@ func Classify(err error) (status int, kind ErrorKind) {
 		return 0, KindTransient
 	}
 	msg := err.Error()
-	if loc := legacyStatus.FindStringSubmatchIndex(msg); loc != nil {
-		status, _ = strconv.Atoi(msg[loc[2]:loc[3]])
+	if st, afterEnd, ok := extractLegacyStatus(msg); ok {
+		status = st
 		// The legacy text is "<prefix>: status NNN: <body>": decode the body's
 		// structured code/type the same way the typed boundary does.
-		body := strings.TrimPrefix(strings.TrimSpace(msg[loc[1]:]), ":")
+		body := strings.TrimPrefix(strings.TrimSpace(msg[afterEnd:]), ":")
 		if kind := NewHTTPError("", status, []byte(strings.TrimSpace(body))).Kind; kind != KindInvalidRequest && kind != KindUnknown {
 			return status, kind
 		}
@@ -255,8 +282,9 @@ func isTransientNetErr(err error) bool {
 
 // Quota-text matchers. Semantics are owned here; the host's
 // IsQuotaExhaustedMessage delegates to IsQuotaExhaustedText.
+// Patterns match pre-lowercased input inside isQuotaExhaustedLower.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
-var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+var transientQuotaLimit = regexp.MustCompile(`(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
 
 var quotaExhaustedMarkers = []string{
 	"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted", "quota has been exhausted",
@@ -268,34 +296,59 @@ var quotaExhaustedMarkers = []string{
 	"余额不足", "额度不足", "额度已用尽", "欠费",
 }
 
+func mayMatchTransientQuotaLimit(lower string) bool {
+	return strings.Contains(lower, "rpm") ||
+		strings.Contains(lower, "tpm") ||
+		strings.Contains(lower, "rpd") ||
+		strings.Contains(lower, "qps") ||
+		strings.Contains(lower, "metric") ||
+		strings.Contains(lower, "rate") ||
+		strings.Contains(lower, "too many") ||
+		strings.Contains(lower, "per") ||
+		strings.Contains(lower, "/")
+}
+
 // IsQuotaExhaustedText deliberately recognizes only explicit balance, billing,
 // credit, quota, or account/plan usage-limit exhaustion signals. Generic
 // 429/rate-limit text, authentication failures, network errors, and server
 // failures are excluded.
 func IsQuotaExhaustedText(message string) bool {
-	message = strings.ToLower(message)
+	return isQuotaExhaustedLower(strings.ToLower(message))
+}
+
+func isQuotaExhaustedLower(message string) bool {
+	matched := false
+	for _, marker := range quotaExhaustedMarkers {
+		if strings.Contains(message, marker) {
+			matched = true
+			break
+		}
+	}
+	isResourceExhausted := false
+	if !matched {
+		// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
+		// request-rate limiting. Preserve it as an explicit exhaustion signal only
+		// when the same error does not identify a transient rate limit.
+		if !strings.Contains(message, "resource_exhausted") ||
+			strings.Contains(message, "rate limit") ||
+			strings.Contains(message, "too many requests") {
+			return false
+		}
+		isResourceExhausted = true
+	}
 	// Authentication/authorization and provider-side 5xx failures never rotate,
 	// even when a gateway happens to echo a quota-looking phrase in the body.
-	if nonFailoverHTTPStatus.MatchString(message) {
+	if (strings.Contains(message, "status") || strings.Contains(message, "http")) &&
+		nonFailoverHTTPStatus.MatchString(message) {
 		return false
 	}
 	// Provider APIs frequently describe an ordinary rate limit as "quota
 	// exceeded", especially Google-style responses containing a quota metric.
 	// These limits recover with time and must stay on the current provider.
-	if transientQuotaLimit.MatchString(message) {
+	if mayMatchTransientQuotaLimit(message) && transientQuotaLimit.MatchString(message) {
 		return false
 	}
-	for _, marker := range quotaExhaustedMarkers {
-		if strings.Contains(message, marker) {
-			return true
-		}
-	}
-	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
-	// request-rate limiting. Preserve it as an explicit exhaustion signal only
-	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	return matched || isResourceExhausted
 }
 
 // NewHTTPError builds the typed error for a non-200 provider response. It

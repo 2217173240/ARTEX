@@ -288,39 +288,76 @@ func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenc
 
 func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest string) error {
 	for _, v := range snapshots {
-		for _, side := range []string{"request", "response"} {
-			if err := func() error {
-				f, length, err := s.OpenBody(v, side)
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				hash := v.ReqHash
-				if side == "response" {
-					hash = v.RespHash
-				}
-				target, err := hashPath(dest, hash)
-				if err != nil {
-					return err
-				}
-				if err = os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-					return err
-				}
-				out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-				if os.IsExist(err) {
-					return verifyFile(target, hash, length)
-				}
-				if err != nil {
-					return err
-				}
-				_, copyErr := io.Copy(out, f)
-				syncErr := out.Sync()
-				closeErr := out.Close()
-				return errors.Join(copyErr, syncErr, closeErr)
-			}(); err != nil {
+		for _, body := range []struct {
+			hash   string
+			length int64
+		}{{v.ReqHash, v.ReqLen}, {v.RespHash, v.RespLen}} {
+			if err := s.copySingleBlob(dest, body.hash, body.length); err != nil {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// copySingleBlob reads, hashes, and writes a content-addressed evidence blob in
+// a single pass (staging via temp file + atomic rename) instead of reading the
+// source twice through verifyFile + io.Copy.
+func (s *Store) copySingleBlob(dest, hash string, length int64) error {
+	srcPath, err := hashPath(s.Dir, hash)
+	if err != nil {
+		return err
+	}
+	target, err := hashPath(dest, hash)
+	if err != nil {
+		return err
+	}
+	if _, err = os.Stat(target); err == nil {
+		if err = verifyFile(srcPath, hash, length); err != nil {
+			return err
+		}
+		return verifyFile(target, hash, length)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if err = os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".copy-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), src)
+	if copyErr != nil {
+		return copyErr
+	}
+	if n != length || hex.EncodeToString(h.Sum(nil)) != hash {
+		return fmt.Errorf("证据正文校验失败: %s", hash)
+	}
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	cleanupTmp = false
+	if err = errors.Join(syncErr, closeErr); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err = os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return err
 	}
 	return nil
 }

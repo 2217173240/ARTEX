@@ -1204,7 +1204,7 @@ type rowsQuerier interface {
 // transaction path so asset/anchor writes stay locked until the task delete is
 // committed.
 func hostsForTaskDeletion(q rowsQuerier, taskID, explorationID int64) ([]string, error) {
-	rows, err := q.Query(`
+	curRows, err := q.Query(`
 WITH current_assets AS (
   SELECT id FROM assets WHERE $1 = ANY(task_ids)
   UNION
@@ -1212,11 +1212,76 @@ WITH current_assets AS (
   FROM exploration_anchors ea
   JOIN exploration_nodes n ON n.id=ea.node_id
   WHERE n.exploration_id=$2
-),
-other_assets AS (
-  SELECT DISTINCT a.id
-  FROM assets a
-  WHERE EXISTS (
+)
+SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
+FROM assets a JOIN current_assets c ON c.id=a.id`, taskID, explorationID)
+	if err != nil {
+		return nil, err
+	}
+	defer curRows.Close()
+
+	candidates := make(map[string]struct{})
+	add := func(dst map[string]struct{}, raw string) {
+		raw = strings.TrimSpace(strings.ToLower(raw))
+		if raw != "" {
+			dst[raw] = struct{}{}
+		}
+	}
+	for curRows.Next() {
+		var domain, ip, rawURL string
+		if err := curRows.Scan(&domain, &ip, &rawURL); err != nil {
+			return nil, err
+		}
+		add(candidates, domain)
+		add(candidates, ip)
+		if u, err := url.Parse(rawURL); err == nil {
+			add(candidates, u.Hostname())
+		}
+	}
+	if err := curRows.Err(); err != nil {
+		return nil, err
+	}
+	if err := curRows.Close(); err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return []string{}, nil
+	}
+
+	candidateList := make([]string, 0, len(candidates))
+	for host := range candidates {
+		candidateList = append(candidateList, host)
+	}
+
+	// Filter assets strictly to rows that can match a candidate host (passing
+	// non-ASCII strings and unusual URLs through so Go handles Unicode folding
+	// and url.Parse identically), then run the cross-task EXISTS checks only on
+	// those matching rows instead of every asset in the database.
+	otherRows, err := q.Query(`
+SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
+FROM assets a
+WHERE (
+  (a.domain IS NOT NULL AND a.domain <> '' AND (
+    lower(btrim(a.domain)) = ANY($2::text[])
+    OR octet_length(a.domain) <> char_length(a.domain)
+  ))
+  OR (a.ip IS NOT NULL AND a.ip <> '' AND (
+    lower(btrim(a.ip)) = ANY($2::text[])
+    OR octet_length(a.ip) <> char_length(a.ip)
+  ))
+  OR (a.url IS NOT NULL AND a.url <> '' AND (
+    lower(btrim(trim(both '[]' from COALESCE(
+      substring(a.url FROM '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#]*@)?(\[[^\]]+\]|[^:/?#]+)'),
+      ''
+    )))) = ANY($2::text[])
+    OR octet_length(a.url) <> char_length(a.url)
+    OR position('%' in a.url) > 0
+    OR position('\' in a.url) > 0
+    OR position('://' in a.url) = 0
+  ))
+)
+AND (
+  EXISTS (
     SELECT 1 FROM tasks t
     WHERE t.id<>$1 AND t.deleted_at IS NULL AND t.id=ANY(a.task_ids)
   ) OR EXISTS (
@@ -1226,42 +1291,25 @@ other_assets AS (
     JOIN tasks t ON t.exploration_id=n.exploration_id
     WHERE ea.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
   )
-)
-SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,''), true
-FROM assets a JOIN current_assets c ON c.id=a.id
-UNION ALL
-SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,''), false
-FROM assets a JOIN other_assets o ON o.id=a.id`, taskID, explorationID)
+)`, taskID, candidateList)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer otherRows.Close()
 
-	candidates := make(map[string]struct{})
 	protected := make(map[string]struct{})
-	add := func(dst map[string]struct{}, raw string) {
-		raw = strings.TrimSpace(strings.ToLower(raw))
-		if raw != "" {
-			dst[raw] = struct{}{}
-		}
-	}
-	for rows.Next() {
+	for otherRows.Next() {
 		var domain, ip, rawURL string
-		var candidate bool
-		if err := rows.Scan(&domain, &ip, &rawURL, &candidate); err != nil {
+		if err := otherRows.Scan(&domain, &ip, &rawURL); err != nil {
 			return nil, err
 		}
-		dst := protected
-		if candidate {
-			dst = candidates
-		}
-		add(dst, domain)
-		add(dst, ip)
+		add(protected, domain)
+		add(protected, ip)
 		if u, err := url.Parse(rawURL); err == nil {
-			add(dst, u.Hostname())
+			add(protected, u.Hostname())
 		}
 	}
-	if err := rows.Err(); err != nil {
+	if err := otherRows.Err(); err != nil {
 		return nil, err
 	}
 	out := make([]string, 0, len(candidates))
