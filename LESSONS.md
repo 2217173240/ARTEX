@@ -28,9 +28,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-003] LLM Failover, Quota Classification & Thinking Budget Regressions
 - **Status**: `PROMOTED -> L1/L2:third_party/norma/llm/errors.go (*llm.APIError) + llmpool/typed_error_test.go + agent/harness_ablation_eval_test.go`
-- **Seen**: 13× (2026-10-16, 2026-11-03, 2026-11-10, 2026-11-18, 2026-11-27, 2026-12-04, 2026-12-05, 2026-12-09, 2026-12-11, 2026-12-12)
+- **Seen**: 14× (2026-10-16, 2026-11-03, 2026-11-10, 2026-11-18, 2026-11-27, 2026-12-04, 2026-12-05, 2026-12-09, 2026-12-11, 2026-12-12, 2026-12-17)
 - **Incidents**: `fe1a38c9`, `f9b38938`, `8bb73ddb`, `fad1557e`, `689c4f5e`, `86d25b35`, `4a37835e`, `f2ecb28d`, `127d2e7c`, `8650565a`
-- **Paired Eval / Fixture**: `third_party/norma/llm/errors_test.go`, `llmpool/typed_error_test.go`, `llmpool/pool_test.go` (`TestShouldFailoverNilContextDoesNotPanic`), `agent/harness_ablation_eval_test.go` (`TestAblationTypedErrorClassification`), `sidequestion/context_test.go` (`TestSideSummaryRetriesBetweenTools`), `agent/compaction_thinking_test.go` (`TestCompactorCompressRejectsTruncatedStopReason`), `server/llm_test_fallback_test.go` (`TestLLMTestProfileIDBackfillsAllFields`), `server/structural_invariants_test.go` (`TestNoHardcodedDisabledThinkingInCompletions`)
+- **Paired Eval / Fixture**: `third_party/norma/llm/errors_test.go`, `llmpool/typed_error_test.go`, `llmpool/pool_test.go` (`TestShouldFailoverNilContextDoesNotPanic`, `TestLLMPoolFailsOverOnTransportTimeoutWithLiveCallerCtx`, `TestLLMPoolRealStreamIdleTimeoutFailoverAndEOF`), `agent/harness_ablation_eval_test.go` (`TestAblationTypedErrorClassification`), `agent/llm_timeout_test.go`, `agent/openai_content_compat_test.go`, `sidequestion/context_test.go` (`TestSideSummaryRetriesBetweenTools`), `agent/compaction_thinking_test.go` (`TestCompactorCompressRejectsTruncatedStopReason`), `server/llm_test_fallback_test.go` (`TestLLMTestProfileIDBackfillsAllFields`), `server/task_llm_test.go` (`TestTaskLLMStreamHandlesProviderTimeoutsSafely`), `server/structural_invariants_test.go` (`TestNoHardcodedDisabledThinkingInCompletions`)
 - **Ablation Trigger**: Ablate remaining legacy error-text fallback helpers once all third-party provider adapters emit structured `*llm.APIError` exclusively.
 
 ### [L-004] Archive, Path Traversal, Symlink & Rooted FS Escapes
@@ -63,9 +63,9 @@ Run `make nocturnal-review` to inspect the last 30 non-merge commits. The read-o
 
 ### [L-008] Proxy & DB Credential Leakage and Secret Binding
 - **Status**: `PROMOTED -> L2:server/structural_invariants_test.go + internal/httpsecurity`
-- **Seen**: 8× (2026-11-05, 2026-11-19, 2026-11-24, 2026-11-27, 2026-12-03, 2026-12-05, 2026-12-07, 2026-12-10)
+- **Seen**: 9× (2026-11-05, 2026-11-19, 2026-11-24, 2026-11-27, 2026-12-03, 2026-12-05, 2026-12-07, 2026-12-10, 2026-12-17)
 - **Incidents**: `8760e89b`, `38b39a51`, `88b588b8`, `3548ccf4`, `1c84e646`, `f2ecb28d`, `49287145`
-- **Paired Eval / Fixture**: `server/traffic_proxy_mask_test.go` (traffic response), `cmd/artex/doctor_test.go` (database diagnostics), `server/llm_key_endpoint_test.go` (stored key binding), `mcphttp/client_url_test.go` (`TestParseMCPURLDoesNotEchoTheValue`), `server/structural_invariants_test.go` (`TestAllMCPSaveHandlersValidateHTTPURL`).
+- **Paired Eval / Fixture**: `server/traffic_proxy_mask_test.go` (traffic response), `server/auth_credentials_unix_test.go` (`TestLoadOrCreateJWTKeyTightensLooseFileAndAcceptsOwnerOnly`), `cmd/artex/doctor_test.go` (database diagnostics), `server/llm_key_endpoint_test.go` (stored key binding), `mcphttp/client_url_test.go` (`TestParseMCPURLDoesNotEchoTheValue`), `server/structural_invariants_test.go` (`TestAllMCPSaveHandlersValidateHTTPURL`).
 - **Ablation Trigger**: Remove manual credential-scrubbing reminders once redacted URL/secret wrapper types prevent raw credential serialization at compile time.
 
 ### [L-009] UI Narrow-Viewport Overflow, A11y & i18n Leaks

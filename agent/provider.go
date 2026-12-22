@@ -293,10 +293,17 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	if limiter == nil {
 		limiter = &RequestLimiter{}
 	}
+	// Keep timeout protection and OpenAI chunk compat outside quotaAwareTransport
+	// so quotaAwareHTTPClient preserves *http.Transport as base and LLM recording
+	// still captures raw provider responses.
+	transport := newLLMTimeoutTransport(client.Transport, LLMResponseHeaderTimeout(), LLMStreamIdleTimeout())
+	if c.Format == llm.FormatOpenAI {
+		transport = openAIContentCompatTransport{base: transport}
+	}
 	// The attempt limiter surrounds the existing session/capture/quota transport;
 	// every SDK retry passes through it, and cancelled waiters never reach it.
 	clientCopy := *client
-	clientCopy.Transport = rateLimitedTransport{base: client.Transport, limiter: limiter}
+	clientCopy.Transport = rateLimitedTransport{base: transport, limiter: limiter}
 	lc := llm.Config{
 		Format:     c.Format,
 		BaseURL:    c.BaseURL,
@@ -432,6 +439,7 @@ func quotaAwareHTTPClientWithTransport(proxy, sessionHeaderKey string, customTra
 		transport = customTransport
 	} else {
 		transport = http.DefaultTransport.(*http.Transport).Clone()
+		ApplyLLMTransportTimeouts(transport)
 		proxy = strings.TrimSpace(proxy)
 		if proxy == "" {
 			transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量

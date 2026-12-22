@@ -305,7 +305,11 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.invalidateAgentCache()
+	return nil
 }
 
 func (d *DB) RecoverFindingRetests() error {
@@ -354,5 +358,9 @@ func (d *DB) SeedFindingRetesterAgent(ctx context.Context, defaultPrompt string)
 	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.invalidateAgentCache()
+	return nil
 }
