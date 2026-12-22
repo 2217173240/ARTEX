@@ -4461,5 +4461,5 @@
   "✕ 失败": "✕ Failed",
   "（加载失败）": "(Failed to load)",
   "【{label}】": "[{label}]",
-  "最多 255 个字符": "At most 255 characters"
+  "最多 1024 个字符": "At most 1024 characters"
 }

@@ -42,6 +42,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { formatShortDateTimeWithSeconds } from "@/lib/date-format";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
@@ -49,13 +50,7 @@ import { cn } from "@/lib/utils";
 import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString(getActiveLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return formatShortDateTimeWithSeconds(ts, getActiveLocale());
 }
 
 function fmtBytes(n: number) {
@@ -145,9 +140,11 @@ export default function TrafficPage() {
   const [detailLoading, setDetailLoading] = React.useState(false);
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
-  const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]); // checked in picker
+  const [selectedHosts, setSelectedHosts] = React.useState<Set<string>>(() => new Set()); // checked in picker
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [hostCountSortDirection, setHostCountSortDirection] = React.useState<HostCountSortDirection>("desc");
+  const trafficSeqRef = React.useRef(0);
+  const hostsSeqRef = React.useRef(0);
 
   const [deleteMode, setDeleteMode] = React.useState<"filter" | "selected" | "all" | null>(null); // null = dialog closed
   const [deleting, setDeleting] = React.useState(false);
@@ -204,6 +201,7 @@ export default function TrafficPage() {
   React.useEffect(() => {
     let alive = true;
     const load = () => {
+      const trafficSeq = ++trafficSeqRef.current;
       api
         .traffic(page, size, hostQ, method, queryQ, {
           body: bodyQ,
@@ -215,15 +213,16 @@ export default function TrafficPage() {
           order: sort.direction,
         })
         .then((r) => {
-          if (alive) setTraffic(r);
+          if (alive && trafficSeq === trafficSeqRef.current) setTraffic(r);
         })
         .catch(() => {
           // Keep the last successful snapshot during transient refresh failures.
         });
+      const hostsSeq = ++hostsSeqRef.current;
       api
         .trafficHosts()
         .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
+          if (alive && hostsSeq === hostsSeqRef.current) setHosts(r.hosts ?? []);
         })
         .catch(() => {
           // Keep the last successful host list during transient refresh failures.
@@ -238,7 +237,7 @@ export default function TrafficPage() {
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
-  const allSelected = hosts.length > 0 && hosts.every((h) => selectedHosts.includes(h.host));
+  const allSelected = hosts.length > 0 && hosts.every((h) => selectedHosts.has(h.host));
   const sortedHosts = React.useMemo(
     () =>
       [...hosts].sort((a, b) => {
@@ -254,7 +253,7 @@ export default function TrafficPage() {
   const deleteTitle = deleteMode
     ? {
         all: uiText("清空全部流量记录？"),
-        selected: uiText("删除选中的 {v0} 个目标的全部流量？", { v0: selectedHosts.length }),
+        selected: uiText("删除选中的 {v0} 个目标的全部流量？", { v0: selectedHosts.size }),
         filter: uiText("删除该目标的全部流量？"),
       }[deleteMode]
     : "";
@@ -263,7 +262,7 @@ export default function TrafficPage() {
   // report the row count alone.
   const requestDelete = (mode: "filter" | "selected" | "all"): Promise<{ deleted: number; reclaimed?: number }> => {
     if (mode === "all") return api.trafficDeleteAll();
-    if (mode === "selected") return api.trafficDeleteHosts(selectedHosts);
+    if (mode === "selected") return api.trafficDeleteHosts([...selectedHosts]);
     return api.trafficDeleteHost(hostQ);
   };
 
@@ -277,7 +276,7 @@ export default function TrafficPage() {
         setSelected(null);
         setDetail(null);
         if (mode !== "filter") {
-          setSelectedHosts([]);
+          setSelectedHosts(new Set());
           setPickerOpen(false);
         }
         if (mode === "all") {
@@ -369,9 +368,7 @@ export default function TrafficPage() {
           <PopoverTrigger asChild>
             <Button variant="outline" size="sm" className="h-8">
               <ListChecksIcon className="size-3.5" />
-              {selectedHosts.length > 0
-                ? uiText("选择目标（{v0}）", { v0: selectedHosts.length })
-                : uiText("选择目标…")}
+              {selectedHosts.size > 0 ? uiText("选择目标（{v0}）", { v0: selectedHosts.size }) : uiText("选择目标…")}
             </Button>
           </PopoverTrigger>
           <PopoverContent
@@ -409,7 +406,7 @@ export default function TrafficPage() {
                     variant="ghost"
                     size="sm"
                     className="h-6 px-2 text-xs"
-                    onClick={() => setSelectedHosts(allSelected ? [] : hosts.map((h) => h.host))}
+                    onClick={() => setSelectedHosts(allSelected ? new Set() : new Set(hosts.map((h) => h.host)))}
                   >
                     {allSelected ? uiText("取消全选") : uiText("全选")}
                   </Button>
@@ -428,11 +425,13 @@ export default function TrafficPage() {
                   >
                     <Checkbox
                       id={`traffic-host-${index}`}
-                      checked={selectedHosts.includes(h.host)}
+                      checked={selectedHosts.has(h.host)}
                       onCheckedChange={() =>
-                        setSelectedHosts((prev) =>
-                          prev.includes(h.host) ? prev.filter((x) => x !== h.host) : [...prev, h.host],
-                        )
+                        setSelectedHosts((prev) => {
+                          const next = new Set(prev);
+                          if (!next.delete(h.host)) next.add(h.host);
+                          return next;
+                        })
                       }
                     />
                     <span className="truncate font-mono">{h.host}</span>
@@ -446,14 +445,14 @@ export default function TrafficPage() {
                 variant="destructive"
                 size="sm"
                 className="w-full"
-                disabled={selectedHosts.length === 0}
+                disabled={selectedHosts.size === 0}
                 onClick={() => {
                   setDeleteMode("selected");
                   setPickerOpen(false);
                 }}
               >
                 {uiText("删除选中（")}
-                {selectedHosts.length}）
+                {selectedHosts.size}）
               </Button>
             </div>
           </PopoverContent>
@@ -825,10 +824,10 @@ export default function TrafficPage() {
               {deleteMode === "selected" && (
                 <>
                   {uiText("将永久删除")}
-                  <span className="font-semibold tabular-nums">{selectedHosts.length}</span> {uiText("个目标（")}
+                  <span className="font-semibold tabular-nums">{selectedHosts.size}</span> {uiText("个目标（")}
                   <span className="font-mono">
-                    {selectedHosts.slice(0, 3).join("、")}
-                    {selectedHosts.length > 3 ? "…" : ""}
+                    {[...selectedHosts].slice(0, 3).join("、")}
+                    {selectedHosts.size > 3 ? "…" : ""}
                   </span>
                   {uiText("）的所有流量记录（含请求/响应原文），此操作不可撤销。")}
                 </>

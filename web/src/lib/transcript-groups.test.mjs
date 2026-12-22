@@ -206,4 +206,62 @@ describe("computeVirtualWindow", () => {
     assert.ok(focused.startIndex <= 42 && 42 < focused.endIndex);
     assert.equal(groupContainsSeq(groups[42], 43), true);
   });
+
+  it("cached measureVer offsets match uncached reference across scroll ticks, height updates, and map replacements", () => {
+    const rng = makeRng(0x5eed1234);
+    const groups = makeGroups(600);
+    const heights = new Map();
+    for (let i = 0; i < groups.length; i++) {
+      if (rng() < 0.7) heights.set(groupKeyOf(groups[i]), 24 + Math.floor(rng() * 140));
+    }
+
+    let measureVer = 0;
+    for (let tick = 0; tick < 80; tick++) {
+      const scrollTop = Math.floor(rng() * 45_000);
+      const viewportHeight = tick % 10 === 0 ? 0 : 400 + Math.floor(rng() * 600);
+      const focusIndex = tick % 7 === 0 ? Math.floor(rng() * groups.length) : -1;
+      const cached = computeVirtualWindow({
+        groups,
+        measuredHeights: heights,
+        scrollTop,
+        viewportHeight,
+        focusIndex,
+        measureVer,
+      });
+      const reference = computeVirtualWindow({
+        groups,
+        measuredHeights: heights,
+        scrollTop,
+        viewportHeight,
+        focusIndex,
+      });
+      assert.deepEqual(cached, reference, `mismatch on tick=${tick} ver=${measureVer}`);
+
+      if (tick === 25) {
+        // Mutate existing key in place and bump measureVer.
+        heights.set(groupKeyOf(groups[10]), 480);
+        measureVer++;
+      } else if (tick === 50) {
+        // Replace map reference without bumping measureVer.
+        const copy = new Map(heights);
+        copy.set(groupKeyOf(groups[20]), 320);
+        const replaced = computeVirtualWindow({
+          groups,
+          measuredHeights: copy,
+          scrollTop,
+          viewportHeight,
+          focusIndex,
+          measureVer,
+        });
+        const replacedRef = computeVirtualWindow({
+          groups,
+          measuredHeights: copy,
+          scrollTop,
+          viewportHeight,
+          focusIndex,
+        });
+        assert.deepEqual(replaced, replacedRef);
+      }
+    }
+  });
 });

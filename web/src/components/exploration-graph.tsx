@@ -1,5 +1,6 @@
 "use client";
 
+import { formatFullDateTime } from "@/lib/date-format";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
 
 ("use no memo");
@@ -473,16 +474,23 @@ function NodeDetailSheet({
   const copyTimerRef = React.useRef<number | null>(null);
   const meta = node ? (typeMeta[viewKind(node)] ?? typeMeta.intent) : null;
   const Icon = meta?.icon;
-  const raw = node ? JSON.stringify(node, null, 2) : "";
-  const memberIds = node
-    ? Array.from(
-        new Set([
-          ...digestMemberIds(node),
-          ...edges.filter((edge) => edge.rel === "covers" && edge.src === node.id).map((edge) => edge.dst),
-        ]),
-      )
-    : [];
-  const members = memberIds.map((id) => nodesById.get(id)).filter((m): m is TaskNode => !!m);
+  const raw = React.useMemo(() => (node ? JSON.stringify(node, null, 2) : ""), [node]);
+  const memberIds = React.useMemo(
+    () =>
+      node
+        ? Array.from(
+            new Set([
+              ...digestMemberIds(node),
+              ...edges.filter((edge) => edge.rel === "covers" && edge.src === node.id).map((edge) => edge.dst),
+            ]),
+          )
+        : [],
+    [node, edges],
+  );
+  const members = React.useMemo(
+    () => memberIds.map((id) => nodesById.get(id)).filter((m): m is TaskNode => !!m),
+    [memberIds, nodesById],
+  );
 
   React.useEffect(() => {
     return () => {
@@ -568,7 +576,7 @@ function NodeDetailSheet({
                       </span>
                     </DetailRow>
                   )}
-                  <DetailRow label={uiText("时间")}>{new Date(node.ts).toLocaleString(getActiveLocale())}</DetailRow>
+                  <DetailRow label={uiText("时间")}>{formatFullDateTime(node.ts, getActiveLocale())}</DetailRow>
                 </section>
 
                 <EvidenceNodeDetails node={node} nodesById={nodesById} onSelect={onSelect} taskId={taskId} />
@@ -683,13 +691,14 @@ function ExplorationGraphInner({
     const liveTargets = new Set(
       viewNodes.filter((n) => !n.inherited && n.type === "intent" && n.state === "running").map((n) => n.id),
     );
-    const layout = computeLayout(viewNodes, viewEdges);
     setRfNodes((prev) => {
       const prevPos = new Map(prev.map((p) => [p.id, p.position]));
+      const needsLayout = viewNodes.some((n) => !prevPos.has(n.id));
+      const layout = needsLayout ? computeLayout(viewNodes, viewEdges) : null;
       return viewNodes.map((n) => ({
         id: n.id,
         type: "explore" as const,
-        position: prevPos.get(n.id) ?? layout.get(n.id) ?? { x: 0, y: 0 },
+        position: prevPos.get(n.id) ?? layout?.get(n.id) ?? { x: 0, y: 0 },
         data: { node: n },
         sourcePosition: Position.Right,
         targetPosition: Position.Left,

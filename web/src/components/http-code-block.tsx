@@ -101,10 +101,18 @@ function MarkupBody({ body }: { body: string }) {
 
 type BodyFormat = "json" | "markup" | "plain";
 
-function detectBodyFormat(body: string): BodyFormat {
-  const trimmed = body.trimStart();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return "json";
-  if (trimmed.startsWith("<")) return "markup";
+function detectBodyFormatFromLines(lines: ReadonlyArray<{ text: string }>, startIndex: number): BodyFormat {
+  for (let i = startIndex; i < lines.length; i++) {
+    const text = lines[i].text;
+    for (let j = 0; j < text.length; j++) {
+      const ch = text.charCodeAt(j);
+      // Skip whitespace (space, tab, CR, LF, etc.) without joining/copying the body.
+      if (ch <= 32) continue;
+      if (ch === 123 /* { */ || ch === 91 /* [ */) return "json";
+      if (ch === 60 /* < */) return "markup";
+      return "plain";
+    }
+  }
   return "plain";
 }
 
@@ -134,15 +142,7 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
       }
     }
     const largeBody = bodyChars > MAX_HIGHLIGHT_BODY_CHARS;
-    const bodyFormat =
-      separator >= 0 && !largeBody
-        ? detectBodyFormat(
-            sourceLines
-              .slice(separator + 1)
-              .map((item) => item.text)
-              .join("\n"),
-          )
-        : "plain";
+    const bodyFormat = separator >= 0 && !largeBody ? detectBodyFormatFromLines(sourceLines, separator + 1) : "plain";
 
     return sourceLines.map((item, index) => {
       let content: React.ReactNode;

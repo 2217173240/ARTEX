@@ -620,6 +620,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // first-load effect and the active-session effect both want "main" on mount (the
   // former also opens the SSE, so it must not be pre-empted).
   const loadingKeysRef = React.useRef<Set<string>>(new Set());
+  const deferredMainReleaseRef = React.useRef<string | null>(null);
+  const taskGuardRef = React.useRef<{ taskId: string; alive: boolean }>({ taskId, alive: true });
 
   // ── store helpers ──────────────────────────────────────────────────────────────
   const patchStore = React.useCallback((key: string, fn: (s: SessionState) => SessionState) => {
@@ -717,6 +719,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     (key: string, viewport: () => HTMLElement | null) => {
       const st = store[key];
       if (!st || st.loadingMore || !st.hasMore || !st.earliestSeq) return;
+      const guard = taskGuardRef.current;
       const vp = viewport();
       const prevH = vp?.scrollHeight ?? 0;
       const prevTop = vp?.scrollTop ?? 0;
@@ -724,6 +727,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       api
         .activityHistory(taskId, key, st.earliestSeq, PAGE)
         .then((r) => {
+          if (taskGuardRef.current !== guard || !guard.alive) return;
           patchStore(key, (s) => {
             const items = mergeBySeq(r.items, s.items);
             return {
@@ -735,11 +739,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             };
           });
           requestAnimationFrame(() => {
+            if (taskGuardRef.current !== guard || !guard.alive) return;
             const v = viewport();
             if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
           });
         })
         .catch(() => {
+          if (taskGuardRef.current !== guard || !guard.alive) return;
           patchStore(key, (s) => ({ ...s, loadingMore: false }));
         });
     },
@@ -850,6 +856,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     // Reserve the initial main key so the active-session effect (which fires for main on
     // mount) won't double-load it and pre-empt the SSE opened here.
     loadingKeysRef.current = new Set([mainSessionKey(0)]);
+    deferredMainReleaseRef.current = null;
+    const guard = { taskId, alive: true };
+    taskGuardRef.current = guard;
     let alive = true;
 
     // MOCK demo: no SSE backend — pull one activity snapshot and bucket by session.
@@ -941,7 +950,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         setMainSegs(segs);
         setCurrentSeg(ms.current);
         bootKey = mainSessionKey(ms.current);
-        if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
+        if (bootKey !== mainSessionKey(0)) {
+          // Hold main:0 until activeKey commits to bootKey so we don't trigger a wasted segment-0 fetch.
+          deferredMainReleaseRef.current = bootKey;
+        }
         loadingKeysRef.current.add(bootKey);
         setActiveId(mainSessionId(ms.current));
         patchStore(bootKey, (s) => ({ ...s, loading: true }));
@@ -966,8 +978,12 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         const stream = openEventStream(
           `/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`,
           {
-            onOpen: () => setSseLive(true),
-            onError: () => setSseLive(false), // EventSource auto-reconnects; DB compensates the gap
+            onOpen: () => {
+              if (alive) setSseLive(true);
+            },
+            onError: () => {
+              if (alive) setSseLive(false);
+            }, // EventSource auto-reconnects; DB compensates the gap
             onMessage: (e) => {
               let a: Activity;
               try {
@@ -1009,6 +1025,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
     return () => {
       alive = false;
+      guard.alive = false;
       sseBatcher.cancel();
       esRef.current?.close();
       esRef.current = null;
@@ -1042,21 +1059,32 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return map;
   }, [allIntents]);
 
-  // Returns true if any pending intercept belongs to this session.
+  // Precompute pending intercept ownership once per update so session list rendering is O(1) per row.
   // Worker agent_name format: "work#N · #intentID". Main/planner match by role key.
+  const pendingInterceptIndex = React.useMemo(() => {
+    let main = false;
+    let planner = false;
+    const intentIds = new Set<string>();
+    for (const r of pendingIntercepts) {
+      if (r.agent_name === "mainagent") main = true;
+      else if (r.agent_name === "planner") planner = true;
+      else {
+        const m = r.agent_name.match(/·\s*#(\d+)$/);
+        if (m) intentIds.add(m[1]);
+      }
+    }
+    return { main, planner, intentIds };
+  }, [pendingIntercepts]);
+
+  // Returns true if any pending intercept belongs to this session.
   const hasPendingForSession = React.useCallback(
     (s: Session): boolean => {
       if (s.inherited) return false;
-      if (!pendingIntercepts.length) return false;
-      if (s.role === "mainagent") return pendingIntercepts.some((r) => r.agent_name === "mainagent");
-      if (s.role === "planner") return pendingIntercepts.some((r) => r.agent_name === "planner");
-      // Worker: extract intent ID from "work#N · #<intentID>"
-      return pendingIntercepts.some((r) => {
-        const m = r.agent_name.match(/·\s*#(\d+)$/);
-        return m ? m[1] === s.intent_id : false;
-      });
+      if (s.role === "mainagent") return pendingInterceptIndex.main;
+      if (s.role === "planner") return pendingInterceptIndex.planner;
+      return s.intent_id ? pendingInterceptIndex.intentIds.has(s.intent_id) : false;
     },
-    [pendingIntercepts],
+    [pendingInterceptIndex],
   );
 
   // Liveness from each session's last-seen activity time (kept fresh by the 1.5s tick).
@@ -1165,6 +1193,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // + clear unread whenever the active session changes.
   React.useEffect(() => {
     activeKeyRef.current = activeKey;
+    if (deferredMainReleaseRef.current !== null && activeKey === deferredMainReleaseRef.current) {
+      loadingKeysRef.current.delete(mainSessionKey(0));
+      deferredMainReleaseRef.current = null;
+    }
     const st = storeRef.current[activeKey];
     if (!st || (!st.loaded && !st.loading)) {
       loadSession(activeKey);
@@ -1210,6 +1242,24 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     if (approvalFocus.state) atBottomRef.current = false;
   }, [approvalFocus.state]);
 
+  // Keep the synthetic worker intent item referentially stable across SSE frames
+  // so updateGroupedSteps() takes the incremental O(1) prefix path and React.memo
+  // skips re-rendering untouched history rows.
+  const intentTitle = active.role === "worker" ? (sessionMeta.get(active.id)?.title ?? active.title) : "";
+  const firstWorker = activeState?.items[0]?.worker ?? active.id;
+  const intentMsg = React.useMemo<Activity>(
+    () => ({
+      seq: -1, // sorts/leads before any real step (real seq ≥ 0)
+      worker: firstWorker, // reuse the lane so no worker chips appear
+      ts: active.last_activity || "",
+      kind: "intent", // LLM-generated objective — rendered as a distinct (non-human) bubble
+      summary: intentTitle,
+      source_task_id: active.source_task_id,
+      inherited: active.inherited,
+    }),
+    [firstWorker, active.last_activity, intentTitle, active.source_task_id, active.inherited],
+  );
+
   // Main agent is the human↔orchestrator CONSOLE: only the conversation (user msgs +
   // the main agent's own replies/steps). Planner session shows planner steps; a
   // worker session shows only its intent's activity, led by the intent objective.
@@ -1223,29 +1273,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     if (isPlanner || isSystem) return items;
     // Worker session: the intent leads the transcript as a right-aligned "user"-style
     // message (the task handed to this worker), followed by its execution steps.
-    const intentTitle = sessionMeta.get(active.id)?.title ?? active.title;
-    const intentMsg: Activity = {
-      seq: -1, // sorts/leads before any real step (real seq ≥ 0)
-      worker: items[0]?.worker ?? active.id, // reuse the lane so no worker chips appear
-      ts: active.last_activity || "",
-      kind: "intent", // LLM-generated objective — rendered as a distinct (non-human) bubble
-      summary: intentTitle,
-      source_task_id: active.source_task_id,
-      inherited: active.inherited,
-    };
     return [intentMsg, ...items];
-  }, [
-    isMain,
-    isPlanner,
-    isSystem,
-    activeState,
-    active.id,
-    active.title,
-    active.last_activity,
-    active.source_task_id,
-    active.inherited,
-    sessionMeta,
-  ]);
+  }, [isMain, isPlanner, isSystem, activeState, intentMsg]);
 
   // seq of this session's most-recent TodoWrite call — for the Todo popover.
   const latestTodoSeq = React.useMemo(() => {
@@ -1300,13 +1329,24 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // Run duration = span from this session's first step to its last (for a live
   // session, "now" so it ticks up — the 1.5s setTick above re-renders it).
   const runDuration = React.useMemo(() => {
-    let min = Infinity,
-      max = 0;
-    for (const a of activity) {
-      const t = Date.parse(a.ts);
-      if (!Number.isFinite(t)) continue;
+    const n = activity.length;
+    if (n === 0) return null;
+    let min = Infinity;
+    let max = 0;
+    const consider = (ts: string) => {
+      const t = Date.parse(ts);
+      if (!Number.isFinite(t)) return false;
       if (t < min) min = t;
       if (t > max) max = t;
+      return true;
+    };
+    consider(activity[0].ts);
+    const startIdx = activity[0].kind === "intent" ? 1 : 0;
+    for (let i = startIdx; i < n; i++) {
+      if (consider(activity[i].ts)) break;
+    }
+    for (let i = n - 1; i >= startIdx; i--) {
+      if (consider(activity[i].ts)) break;
     }
     if (!Number.isFinite(min) || max === 0) return null;
     const end = active.live ? Date.now() : max;
