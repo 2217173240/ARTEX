@@ -938,6 +938,9 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if err != nil {
 			return false
 		}
+		if ctx.Err() != nil {
+			return false
+		}
 		if !resolved {
 			detail, err := i.db.GetInterceptDetail(pendingID)
 			return err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))

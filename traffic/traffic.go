@@ -581,7 +581,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n)
+	id := fmt.Sprintf("%d-%09d", now.Unix(), n)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()

@@ -428,16 +428,18 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	)
 
 	// Load the full exploration snapshot once so lineage, hot/cold revival,
-	// counts, lists, and active digests share a single PG round-trip pair
-	// instead of 15+ separate queries. Fall back to targeted queries if the
-	// full-node read fails so partial degradation preserves uncovered views.
+	// lists, and active digests share a single PG round-trip pair instead of
+	// 12+ separate list/graph queries, while keeping authoritative SQL counts
+	// (`Stats`, `RunningIntents`, `CountOpenIntents`) independent so partial
+	// SQL errors surface per-field in `query_errors`.
 	if allNodes, nodesErr := t.ts.Nodes(allRows); nodesErr == nil {
 		allEdges, allEdgesErr := t.ts.Edges(allRows)
-		evidenceTotals = make(map[string]int)
+		evidenceTotals, evidenceErr = t.ts.Stats()
+		running, runningTotal, runningErr = t.ts.RunningIntents(runningIntentsCap)
+		frontierOpen, openTotalErr = t.ts.CountOpenIntents()
 		activeDigestSet := make(map[int64]bool)
 		cgNodes := make([]cgNode, 0, len(allNodes))
 		for _, n := range allNodes {
-			evidenceTotals[n.Kind]++
 			cgNodes = append(cgNodes, cgNode{ID: n.ID, Kind: n.Kind, State: n.State})
 			if n.Kind == db.KindDigest && n.State == db.StateDigestActive {
 				activeDigestSet[n.ID] = true
@@ -465,11 +467,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				switch n.State {
 				case "open":
 					openAll = append(openAll, n)
-				case "running":
-					runningTotal++
-					if len(running) < runningIntentsCap {
-						running = append(running, n)
-					}
 				case "done", "blocked", "exhausted":
 					doneIntentsTotal++
 				}
@@ -491,7 +488,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				}
 			}
 		}
-		frontierOpen = len(openAll)
 		sort.Slice(openAll, func(i, j int) bool {
 			if openAll[i].Priority != openAll[j].Priority {
 				return openAll[i].Priority > openAll[j].Priority

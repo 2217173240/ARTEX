@@ -422,8 +422,8 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "更新或回滚正在进行中，无法回滚")
 		return
 	}
-	defer updHub.endRollback()
 	if err := rollbackFn(); err != nil {
+		updHub.endRollback()
 		writeErr(w, 400, err.Error())
 		return
 	}

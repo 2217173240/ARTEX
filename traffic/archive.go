@@ -229,11 +229,14 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 			return 0, err
 		}
 		destination := filepath.Join(bucketDir, hash+".bin")
-		if info, err := os.Lstat(destination); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Lstat(destination); err == nil {
+			if !info.Mode().IsRegular() {
+				return 0, fmt.Errorf("traffic archive: blob destination %s is not a regular file", destination)
+			}
 			if _, verifyErr := readArchiveBlob(destination, hash); verifyErr == nil {
 				continue
 			}
-		} else if err != nil && !os.IsNotExist(err) {
+		} else if !os.IsNotExist(err) {
 			return 0, err
 		}
 		if err := os.Rename(stagedPath, destination); err != nil {

@@ -34,8 +34,11 @@ func TestExchangeIDNoWrapAt10000(t *testing.T) {
 	if err := tr.DB().QueryRow(`SELECT id FROM exchanges WHERE host='nowrap.example'`).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	if strings.HasSuffix(id, "-0001") {
-		t.Fatalf("record() wrapped seq 10001 to %q", id)
+	if !strings.HasSuffix(id, "-000010001") {
+		t.Fatalf("record() expected zero-padded monotonic seq 10001, got %q", id)
+	}
+	if fmt.Sprintf("%d-%09d", 1700000123, 10001) <= fmt.Sprintf("%d-%09d", 1700000123, 9999) {
+		t.Fatal("padded exchange IDs failed lexicographic ordering past 9999")
 	}
 	_ = time.Unix(1700000123, 0)
 }

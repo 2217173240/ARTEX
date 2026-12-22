@@ -42,6 +42,7 @@ export default function LogsPage() {
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
   const pendingLogsRef = React.useRef<LogLine[]>([]);
+  const linesRef = React.useRef<LogLine[]>([]);
   const rafRef = React.useRef<number | null>(null);
   const logIndexRef = React.useRef<LiveLogIndex | null>(null);
   if (logIndexRef.current === null) {
@@ -64,7 +65,11 @@ export default function LogsPage() {
     if (process.env.NEXT_PUBLIC_MOCK === "1") {
       let active = true;
       void import("@/lib/mock/handler").then(({ MOCK_LOGS }) => {
-        if (active) setLines(MOCK_LOGS);
+        if (active) {
+          linesRef.current = MOCK_LOGS;
+          logIndex.sync(MOCK_LOGS);
+          setLines(MOCK_LOGS);
+        }
       });
       return () => {
         active = false;
@@ -74,13 +79,18 @@ export default function LogsPage() {
       rafRef.current = null;
       const batch = pendingLogsRef.current.splice(0);
       if (!batch.length) return;
-      setLines((prev) => {
-        const cap = Math.max(
-          LIVE_LOGS_MAX,
-          prev.length + batch.length > HISTORY_LOGS_MAX ? HISTORY_LOGS_MAX : prev.length,
-        );
-        return logIndex.append(prev, batch, cap);
-      });
+      // Compute next state outside setLines so React StrictMode double-invocation
+      // cannot mutate LiveLogIndex twice and drop SSE batches.
+      const prev = linesRef.current;
+      const cap = Math.max(
+        LIVE_LOGS_MAX,
+        prev.length + batch.length > HISTORY_LOGS_MAX ? HISTORY_LOGS_MAX : prev.length,
+      );
+      const next = logIndex.append(prev, batch, cap);
+      if (next !== prev) {
+        linesRef.current = next;
+        setLines(next);
+      }
     };
     const stream = openEventStream("/api/logs/stream?since=0", {
       onMessage: (e) => {
@@ -118,11 +128,10 @@ export default function LogsPage() {
     try {
       const data = await api.logsHistory({ before: minDbId > 0 ? minDbId : undefined, limit: 200 });
       if (data.items?.length) {
-        setLines((prev) => {
-          const next = prependOlderLogLines(prev, data.items, HISTORY_LOGS_MAX);
-          logIndex.sync(next);
-          return next;
-        });
+        const next = prependOlderLogLines(linesRef.current, data.items, HISTORY_LOGS_MAX);
+        logIndex.sync(next);
+        linesRef.current = next;
+        setLines(next);
       }
       setHasMore(data.has_more ?? false);
     } catch {
@@ -205,6 +214,7 @@ export default function LogsPage() {
                 cancelAnimationFrame(rafRef.current);
                 rafRef.current = null;
               }
+              linesRef.current = [];
               logIndex.clear();
               setLines([]);
             }}
