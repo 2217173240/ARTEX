@@ -204,3 +204,40 @@ func TestWorkspaceUnavailableInternalStorageKeepsOrdinaryFilesUsable(t *testing.
 		}
 	}
 }
+
+func TestWorkspaceDeniesInternalTranscriptsAndNoa(t *testing.T) {
+	s, dir := workspaceServer(t)
+	targets := []string{
+		"transcripts/session.jsonl",
+		"noa/state.json",
+	}
+	for _, rel := range targets {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		workspacePut(t, filepath.Join(dir, rel), "internal-secret")
+	}
+	for _, rel := range []string{
+		"transcripts",
+		"TRANSCRIPTS/session.jsonl",
+		"transcripts/session.jsonl",
+		"noa",
+		"noa/state.json",
+	} {
+		for _, op := range []struct {
+			method  string
+			handler http.HandlerFunc
+		}{
+			{http.MethodGet, s.wsRead},
+			{http.MethodPost, s.wsWrite},
+			{http.MethodDelete, s.wsDelete},
+		} {
+			if w := workspaceRequest(t, op.handler, op.method, rel, "overwrite"); w.Code < 400 {
+				t.Fatalf("%s %q succeeded (%d), want refusal", op.method, rel, w.Code)
+			}
+		}
+	}
+	for _, rel := range targets {
+		workspaceAssertFile(t, filepath.Join(dir, rel), "internal-secret")
+	}
+}

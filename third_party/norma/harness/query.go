@@ -859,8 +859,9 @@ func (b *toolStreamBuffer) closeLegacy() *llm.ContentBlock {
 func (b *toolStreamBuffer) add(ev llm.StreamEvent) *llm.ContentBlock {
 	var ready *llm.ContentBlock
 	// Metadata carries no block-completion boundary, even when it targets a
-	// different call. Indexed input also cannot complete a legacy call.
-	if ev.Type != llm.SEToolInputJSON && ev.Type != llm.SEToolUseSignature && ev.Type != llm.SEThinkingSignature {
+	// different call. Indexed tool_use_stop also cannot close a legacy call.
+	if ev.Type != llm.SEToolInputJSON && ev.Type != llm.SEToolUseSignature && ev.Type != llm.SEThinkingSignature &&
+		!(ev.Type == llm.SEToolUseStop && ev.ToolIndex != nil) {
 		ready = b.closeLegacy()
 	}
 	if ev.Type == llm.SEToolUseStart {

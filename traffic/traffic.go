@@ -2513,5 +2513,5 @@ func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n... [截断，共 %d 字节；完整在流量文件树] ...", len(s))
+	return truncateUTF8([]byte(s), max) + fmt.Sprintf("\n... [截断，共 %d 字节；完整在流量文件树] ...", len(s))
 }
