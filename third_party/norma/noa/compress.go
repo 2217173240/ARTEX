@@ -132,8 +132,15 @@ func ApplyCompression(in ApplyInput) ApplyResult {
 		}
 	}
 
+	// Build once per call so size-gate and block assembly do O(1) lookups
+	// instead of O(R*M) linear scans, preserving first-match semantics.
+	var msgByID map[string]*CoreMessage
+	if resolvable > 0 {
+		msgByID = buildMessageIndex(in.Messages)
+	}
+
 	// ---- Stage C: the atomic size gate.
-	if msg, rejected := checkSizeGate(entries, in, count, unknownCount, consumedCount, resolvable); rejected {
+	if msg, rejected := checkSizeGate(entries, in, msgByID, count, unknownCount, consumedCount, resolvable); rejected {
 		res.Errors = append(res.Errors, msg)
 		return res
 	}
@@ -156,7 +163,7 @@ func ApplyCompression(in ApplyInput) ApplyResult {
 		if e.skipped {
 			continue
 		}
-		blk, content, warns, surviving, err := buildBlock(e.req, e.resolved, &working, in, count, preExisting)
+		blk, content, warns, surviving, err := buildBlock(e.req, e.resolved, &working, in, msgByID, count, preExisting)
 		res.Warnings = append(res.Warnings, warns...)
 		for _, id := range surviving {
 			if !containsString(res.SurvivingBlockIDs, id) {
@@ -222,7 +229,7 @@ func ApplyCompression(in ApplyInput) ApplyResult {
 // Rejecting the batch whole rather than range-by-range is deliberate: a model
 // that gets a partial success has no way to tell which half landed, and tends
 // to resubmit the entire batch.
-func checkSizeGate(entries []rangeEntry, in ApplyInput, count TokenCountFn,
+func checkSizeGate(entries []rangeEntry, in ApplyInput, msgByID map[string]*CoreMessage, count TokenCountFn,
 	unknownCount, consumedCount, resolvable int) (string, bool) {
 	minChars := in.Config.Compress.MinCompressRange
 	if minChars <= 0 {
@@ -242,7 +249,7 @@ func checkSizeGate(entries []rangeEntry, in ApplyInput, count TokenCountFn,
 			continue
 		}
 		for _, id := range e.resolved.MessageIDs {
-			if m := findMessage(in.Messages, id); m != nil {
+			if m := msgByID[id]; m != nil {
 				totalChars += jsLen(m.Text)
 			}
 		}
@@ -296,6 +303,16 @@ func liveHint(state CompressionState) string {
 	return fmt.Sprintf("Active blocks: %s..%s.", active[0].BlockID, active[len(active)-1].BlockID)
 }
 
+func buildMessageIndex(msgs []CoreMessage) map[string]*CoreMessage {
+	idx := make(map[string]*CoreMessage, len(msgs))
+	for i := range msgs {
+		if _, exists := idx[msgs[i].ID]; !exists {
+			idx[msgs[i].ID] = &msgs[i]
+		}
+	}
+	return idx
+}
+
 func findMessage(msgs []CoreMessage, id string) *CoreMessage {
 	for i := range msgs {
 		if msgs[i].ID == id {
@@ -308,7 +325,7 @@ func findMessage(msgs []CoreMessage, id string) *CoreMessage {
 // buildBlock turns one resolved range into a block and its archive content,
 // without touching durable state.
 func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in ApplyInput,
-	count TokenCountFn, preExisting map[string]bool) (CompressionBlock, []byte, []string, []string, error) {
+	msgByID map[string]*CoreMessage, count TokenCountFn, preExisting map[string]bool) (CompressionBlock, []byte, []string, []string, error) {
 
 	var warnings []string
 	var surviving []string
@@ -370,7 +387,7 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 	// (4) Hard-protected messages, and the other half of their exchanges.
 	protectedCallIDs := collectProtectedToolCallIDs(msgs, cfg)
 	for id := range direct {
-		m := findMessage(msgs, id)
+		m := msgByID[id]
 		if m != nil && isMessageProtectedWithPairing(*m, cfg, protectedCallIDs) {
 			delete(direct, id)
 			delete(effective, id)
@@ -444,7 +461,7 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 	// (10) Assemble.
 	compressed := 0
 	for id := range direct {
-		if m := findMessage(msgs, id); m != nil {
+		if m := msgByID[id]; m != nil {
 			compressed += CountMessageTokens(*m, count)
 		}
 	}
@@ -550,13 +567,21 @@ func archiveEntries(msgs []CoreMessage, start, end int, direct map[string]bool,
 // sortedByRef orders ids by their ref number, so archives and block spans read
 // chronologically. Ids without a ref sort last, stably.
 func sortedByRef(set map[string]bool, refs MessageRefMap) []string {
-	out := make([]string, 0, len(set))
-	for id := range set {
-		out = append(out, id)
+	type keyedID struct {
+		id  string
+		idx int
 	}
-	sort.SliceStable(out, func(a, b int) bool {
-		return refIndexOf(out[a], refs) < refIndexOf(out[b], refs)
+	pairs := make([]keyedID, 0, len(set))
+	for id := range set {
+		pairs = append(pairs, keyedID{id: id, idx: refIndexOf(id, refs)})
+	}
+	sort.SliceStable(pairs, func(a, b int) bool {
+		return pairs[a].idx < pairs[b].idx
 	})
+	out := make([]string, len(pairs))
+	for i, p := range pairs {
+		out[i] = p.id
+	}
 	return out
 }
 
