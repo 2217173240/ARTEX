@@ -223,7 +223,7 @@ func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	var name, description, goal, status, categoryName string
 	var categoryID *int64
 	var paused, queued bool
@@ -336,7 +336,7 @@ func (d *DB) QueueTaskArchiveDelete(id int64) (*TaskArchive, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	var taskID int64
 	if err := tx.QueryRow(`SELECT task_id FROM task_archives WHERE id=$1 AND state IN ('ready','delete_failed') FOR UPDATE`, id).Scan(&taskID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -383,7 +383,7 @@ func (d *DB) ClaimTaskArchiveJob(ctx context.Context) (*TaskArchive, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	var id int64
 	var queuedState string
 	err = tx.QueryRowContext(ctx, `SELECT id,state FROM task_archives
@@ -568,8 +568,8 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := coordinateWithSchemaMigration(tx); err != nil {
+	defer tx.Rollback()
+	if err := coordinateWithSchemaMigrationShared(tx); err != nil {
 		return nil, err
 	}
 	var expID int64

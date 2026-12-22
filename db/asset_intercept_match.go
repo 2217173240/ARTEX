@@ -142,26 +142,20 @@ func normalizeDomainForMatch(raw string) string {
 // malformed targets so target matching stays lenient; pattern validation on
 // write lives in ValidInterceptDomain.
 func CanonicalInterceptDomain(s string) string {
-	d := strings.TrimSuffix(toLowerASCIIFast(strings.TrimSpace(s)), ".")
-	if d == "" {
-		return ""
-	}
-	if isPlainASCIIDomain(d) {
-		return d
-	}
-	if ascii, err := idna.Lookup.ToASCII(d); err == nil && ascii != "" {
-		return toLowerASCIIFast(ascii)
-	}
+	d, _ := canonicalInterceptDomain(s)
 	return d
 }
 
 func canonicalInterceptDomain(s string) (d string, mapped bool) {
-	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	d = strings.TrimSuffix(toLowerASCIIFast(strings.TrimSpace(s)), ".")
 	if d == "" {
 		return "", false
 	}
+	if isPlainASCIIDomain(d) {
+		return d, true
+	}
 	if ascii, err := idna.Lookup.ToASCII(d); err == nil && ascii != "" {
-		return strings.ToLower(ascii), true
+		return toLowerASCIIFast(ascii), true
 	}
 	return d, false
 }

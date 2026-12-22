@@ -228,7 +228,7 @@ func (d *DB) SetTasksCategory(taskIDs []int64, categoryID *int64) ([]int64, *Tas
 	if err != nil {
 		return nil, nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 
 	// Checking the category inside the transaction keeps a concurrent delete from
 	// turning the UPDATE below into a foreign key violation.

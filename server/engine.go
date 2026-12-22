@@ -152,7 +152,7 @@ type Engine struct {
 	wakeMu sync.Mutex
 	wakeCh map[string]chan struct{}
 
-	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	plannerRound sync.Map // taskID -> *atomic.Int64, planner round counter (for UI round separators)
 
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling     sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
@@ -187,10 +187,11 @@ type workExecution struct {
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
 func (e *Engine) nextPlannerRound(taskID string) int {
-	v, _ := e.plannerRound.LoadOrStore(taskID, 0)
-	n := v.(int) + 1
-	e.plannerRound.Store(taskID, n)
-	return n
+	v, ok := e.plannerRound.Load(taskID)
+	if !ok {
+		v, _ = e.plannerRound.LoadOrStore(taskID, &atomic.Int64{})
+	}
+	return int(v.(*atomic.Int64).Add(1))
 }
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run

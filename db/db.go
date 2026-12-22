@@ -89,6 +89,15 @@ func coordinateWithSchemaMigration(tx *sql.Tx) error {
 	return nil
 }
 
+// coordinateWithSchemaMigrationShared allows read-only archive snapshots to run
+// concurrently while remaining mutually exclusive with startup DDL.
+func coordinateWithSchemaMigrationShared(tx *sql.Tx) error {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, schemaMigrationLockKey); err != nil {
+		return fmt.Errorf("coordinate with schema migration (shared): %w", err)
+	}
+	return nil
+}
+
 // DSN resolves the PostgreSQL connection string and reports where it came from.
 // Precedence: env ARTEX_PG_DSN > config file (config.json). There is no
 // built-in default — it errors if neither source is configured.

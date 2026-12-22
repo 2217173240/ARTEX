@@ -350,11 +350,13 @@ target AS (
   UNION
   SELECT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
-  FROM scope_rows ts JOIN assets a ON (
-       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-  )
-  WHERE ts.kind='icp'
+  FROM scope_rows ts JOIN assets a ON lower(regexp_replace(a.icp, '[[:space:]]+', '', 'g')) = ts.value
+  WHERE ts.kind='icp' AND COALESCE(a.icp,'') <> ''
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scope_rows ts JOIN assets a ON lower(regexp_replace(a.app_icp, '[[:space:]]+', '', 'g')) = ts.value
+  WHERE ts.kind='icp' AND COALESCE(a.app_icp,'') <> ''
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id

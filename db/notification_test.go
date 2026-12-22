@@ -106,7 +106,7 @@ func TestRecordNotificationEventTxUnwindsOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback() //nolint:errcheck // 撤销临时约束，见函数注释
+	defer tx.Rollback()
 
 	// NOT VALID：只约束此后写入的行，不去校验库里已有的历史事件
 	// （否则存量行违规会导致约束加不上）。

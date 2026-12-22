@@ -2,8 +2,8 @@ package server
 
 import (
 	"fmt"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -159,13 +159,17 @@ func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	case "exact_url", "fuzzy_ip", "fuzzy_url":
 		// free-form, no format check
 	case "exact_ip":
-		if net.ParseIP(req.Pattern) == nil {
+		canonical := db.CanonicalInterceptIP(req.Pattern)
+		if canonical == "" {
 			return fmt.Errorf("exact_ip 不是有效 IP 地址：%s", req.Pattern)
 		}
+		req.Pattern = canonical
 	case "cidr":
-		if _, _, err := net.ParseCIDR(req.Pattern); err != nil {
+		prefix, err := netip.ParsePrefix(req.Pattern)
+		if err != nil {
 			return fmt.Errorf("cidr 不是有效网段（形如 192.168.0.0/16）：%s", req.Pattern)
 		}
+		req.Pattern = prefix.Masked().String()
 	default:
 		return fmt.Errorf("kind 无效：%s", req.Kind)
 	}

@@ -1087,6 +1087,7 @@ func ownedBackendDirs() []string {
 		filepath.Join("..", "mcphttp"),
 		filepath.Join("..", "evidence"),
 		filepath.Join("..", "config"),
+		filepath.Join("..", "cmd", "artex"),
 	}
 }
 
@@ -1735,5 +1736,242 @@ func TestAllMCPSaveHandlersValidateHTTPURL(t *testing.T) {
 	})
 	if checked < 3 {
 		t.Fatalf("expected >=3 SaveMCP callers in server/, got %d", checked)
+	}
+}
+
+// TestNoJSONMarshalUnderMutexLock enforces L-005 in hot pub/sub files so JSON
+// serialization never extends mu.Lock() critical sections on log/activity fanout.
+func TestNoJSONMarshalUnderMutexLock(t *testing.T) {
+	t.Parallel()
+	lockExprKey := func(expr ast.Expr) string {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok || (sel.Sel.Name != "Lock" && sel.Sel.Name != "Unlock") {
+			return ""
+		}
+		var b strings.Builder
+		var write func(ast.Expr)
+		write = func(e ast.Expr) {
+			switch v := e.(type) {
+			case *ast.Ident:
+				b.WriteString(v.Name)
+			case *ast.SelectorExpr:
+				write(v.X)
+				b.WriteByte('.')
+				b.WriteString(v.Sel.Name)
+			}
+		}
+		write(sel.X)
+		return b.String()
+	}
+	isJSONMarshal := func(call *ast.CallExpr) bool {
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		pkg, ok := sel.X.(*ast.Ident)
+		return ok && pkg.Name == "json" && (sel.Sel.Name == "Marshal" || sel.Sel.Name == "MarshalIndent" || sel.Sel.Name == "NewEncoder")
+	}
+	var walkStmts func(fset *token.FileSet, path string, stmts []ast.Stmt, held map[string]bool)
+	walkStmts = func(fset *token.FileSet, path string, stmts []ast.Stmt, held map[string]bool) {
+		for _, stmt := range stmts {
+			switch st := stmt.(type) {
+			case *ast.ExprStmt:
+				if call, ok := st.X.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						if key := lockExprKey(sel); key != "" {
+							if sel.Sel.Name == "Lock" {
+								held[key] = true
+								continue
+							}
+							if sel.Sel.Name == "Unlock" {
+								delete(held, key)
+								continue
+							}
+						}
+					}
+				}
+				if len(held) > 0 {
+					ast.Inspect(st, func(n ast.Node) bool {
+						if call, ok := n.(*ast.CallExpr); ok && isJSONMarshal(call) {
+							pos := fset.Position(call.Pos())
+							t.Errorf("%s:%d calls json marshaling while holding mutex lock", path, pos.Line)
+						}
+						return true
+					})
+				}
+			case *ast.DeferStmt:
+				// defer mu.Unlock() keeps the lock held until function return.
+				continue
+			case *ast.IfStmt:
+				if len(held) > 0 && st.Cond != nil {
+					ast.Inspect(st.Cond, func(n ast.Node) bool {
+						if call, ok := n.(*ast.CallExpr); ok && isJSONMarshal(call) {
+							pos := fset.Position(call.Pos())
+							t.Errorf("%s:%d calls json marshaling while holding mutex lock", path, pos.Line)
+						}
+						return true
+					})
+				}
+				if st.Body != nil {
+					sub := make(map[string]bool, len(held))
+					for k, v := range held {
+						sub[k] = v
+					}
+					walkStmts(fset, path, st.Body.List, sub)
+				}
+				if st.Else != nil {
+					sub := make(map[string]bool, len(held))
+					for k, v := range held {
+						sub[k] = v
+					}
+					if blk, ok := st.Else.(*ast.BlockStmt); ok {
+						walkStmts(fset, path, blk.List, sub)
+					} else {
+						walkStmts(fset, path, []ast.Stmt{st.Else}, sub)
+					}
+				}
+			case *ast.ForStmt:
+				if st.Body != nil {
+					walkStmts(fset, path, st.Body.List, held)
+				}
+			case *ast.BlockStmt:
+				walkStmts(fset, path, st.List, held)
+			default:
+				if len(held) > 0 {
+					ast.Inspect(st, func(n ast.Node) bool {
+						if _, isLit := n.(*ast.FuncLit); isLit {
+							return false
+						}
+						if call, ok := n.(*ast.CallExpr); ok && isJSONMarshal(call) {
+							pos := fset.Position(call.Pos())
+							t.Errorf("%s:%d calls json marshaling while holding mutex lock", path, pos.Line)
+						}
+						return true
+					})
+				}
+			}
+		}
+	}
+	checked := 0
+	for _, name := range []string{"logsink.go", "broadcast.go"} {
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		checked++
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+				walkStmts(fset, name, fn.Body.List, map[string]bool{})
+			}
+		}
+	}
+	if checked != 2 {
+		t.Fatalf("expected 2 pub/sub files checked, got %d", checked)
+	}
+}
+
+// TestCanonicalInterceptAndSeedURLInvariants enforces L-010: exact_ip/cidr save
+// validation canonicalizes stored values, and Server.seed routes URL assembly
+// through formatTargetURL (using net.JoinHostPort for IPv6 hosts).
+func TestCanonicalInterceptAndSeedURLInvariants(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	interceptFile, err := parser.ParseFile(fset, "asset_intercept.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse asset_intercept.go: %v", err)
+	}
+	var sawIP, sawCIDR bool
+	for _, decl := range interceptFile.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "validateAssetInterceptRuleReq" || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			cc, ok := n.(*ast.CaseClause)
+			if !ok || len(cc.List) != 1 {
+				return true
+			}
+			lit, ok := cc.List[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			switch lit.Value {
+			case `"exact_ip"`:
+				hasCanon, hasAssign := false, false
+				for _, st := range cc.Body {
+					ast.Inspect(st, func(x ast.Node) bool {
+						if sel, ok := x.(*ast.SelectorExpr); ok && sel.Sel.Name == "CanonicalInterceptIP" {
+							hasCanon = true
+						}
+						if as, ok := x.(*ast.AssignStmt); ok && len(as.Lhs) == 1 {
+							if sel, ok := as.Lhs[0].(*ast.SelectorExpr); ok && sel.Sel.Name == "Pattern" {
+								hasAssign = true
+							}
+						}
+						return true
+					})
+				}
+				sawIP = hasCanon && hasAssign
+			case `"cidr"`:
+				hasParse, hasMasked, hasAssign := false, false, false
+				for _, st := range cc.Body {
+					ast.Inspect(st, func(x ast.Node) bool {
+						if sel, ok := x.(*ast.SelectorExpr); ok {
+							if sel.Sel.Name == "ParsePrefix" {
+								hasParse = true
+							}
+							if sel.Sel.Name == "Masked" {
+								hasMasked = true
+							}
+						}
+						if as, ok := x.(*ast.AssignStmt); ok && len(as.Lhs) == 1 {
+							if sel, ok := as.Lhs[0].(*ast.SelectorExpr); ok && sel.Sel.Name == "Pattern" {
+								hasAssign = true
+							}
+						}
+						return true
+					})
+				}
+				sawCIDR = hasParse && hasMasked && hasAssign
+			}
+			return true
+		})
+	}
+	if !sawIP || !sawCIDR {
+		t.Fatalf("validateAssetInterceptRuleReq must canonicalize exact_ip (%v) and cidr (%v)", sawIP, sawCIDR)
+	}
+
+	serverFile, err := parser.ParseFile(fset, "server.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse server.go: %v", err)
+	}
+	var seedUsesHelper, helperUsesJoin bool
+	for _, decl := range serverFile.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		if fn.Name.Name == "seed" {
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "formatTargetURL" {
+						seedUsesHelper = true
+					}
+				}
+				return true
+			})
+		}
+		if fn.Name.Name == "formatTargetURL" {
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "JoinHostPort" {
+					helperUsesJoin = true
+				}
+				return true
+			})
+		}
+	}
+	if !seedUsesHelper || !helperUsesJoin {
+		t.Fatalf("Server.seed must call formatTargetURL (%v) using net.JoinHostPort (%v)", seedUsesHelper, helperUsesJoin)
 	}
 }

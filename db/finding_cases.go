@@ -298,17 +298,36 @@ func (d *DB) mergeFindingCase(ctx context.Context, taskID int64, ids []int64, ti
 			}
 		}
 		groupSet := map[int64]bool{}
-		for _, id := range ids {
+		seenFindings := make(map[int64]bool, len(ids))
+		frows, err := tx.Query(`SELECT f.id, f.task_id, COALESCE(m.case_id,0) FROM findings f LEFT JOIN finding_case_members m ON m.finding_id=f.id WHERE f.id = ANY($1::bigint[])`, ids)
+		if err != nil {
+			return err
+		}
+		for frows.Next() {
+			var fid int64
 			var tid sql.NullInt64
 			var group int64
-			if err := tx.QueryRow(`SELECT f.task_id,COALESCE(m.case_id,0) FROM findings f LEFT JOIN finding_case_members m ON m.finding_id=f.id WHERE f.id=$1`, id).Scan(&tid, &group); err != nil {
+			if err := frows.Scan(&fid, &tid, &group); err != nil {
+				frows.Close()
 				return err
 			}
 			if !tid.Valid || tid.Int64 != taskID {
+				frows.Close()
 				return errors.New("只能归并同一任务的漏洞")
 			}
+			seenFindings[fid] = true
 			if group > 0 {
 				groupSet[group] = true
+			}
+		}
+		err = frows.Err()
+		frows.Close()
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if !seenFindings[id] {
+				return sql.ErrNoRows
 			}
 		}
 		groups := []int64{}
@@ -320,8 +339,8 @@ func (d *DB) mergeFindingCase(ctx context.Context, taskID int64, ids []int64, ti
 		for _, id := range ids {
 			all[id] = true
 		}
-		for _, g := range groups {
-			rows, err := tx.Query(`SELECT finding_id FROM finding_case_members WHERE case_id=$1`, g)
+		if len(groups) > 0 {
+			rows, err := tx.Query(`SELECT finding_id FROM finding_case_members WHERE case_id = ANY($1::bigint[])`, groups)
 			if err != nil {
 				return err
 			}
@@ -357,7 +376,7 @@ func (d *DB) mergeFindingCase(ctx context.Context, taskID int64, ids []int64, ti
 		}
 		raw, _ := json.Marshal(ids)
 		var blocked bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_case_blocks WHERE left_id IN(SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb)) AND right_id IN(SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb)))`, string(raw)).Scan(&blocked); err != nil {
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_case_blocks WHERE left_id = ANY($1::bigint[]) AND right_id = ANY($1::bigint[]))`, ids).Scan(&blocked); err != nil {
 			return err
 		}
 		if blocked {
@@ -370,20 +389,20 @@ func (d *DB) mergeFindingCase(ctx context.Context, taskID int64, ids []int64, ti
 				return err
 			}
 		}
-		var changed int64
-		for _, id := range ids {
-			res, err := tx.Exec(`INSERT INTO finding_case_members(finding_id,case_id) VALUES($1,$2) ON CONFLICT(finding_id) DO UPDATE SET case_id=EXCLUDED.case_id WHERE finding_case_members.case_id<>EXCLUDED.case_id`, id, cid)
-			if err != nil {
-				return err
-			}
-			n, _ := res.RowsAffected()
-			changed += n
+		res, err := tx.Exec(`INSERT INTO finding_case_members(finding_id,case_id) SELECT unnest($1::bigint[]), $2 ON CONFLICT(finding_id) DO UPDATE SET case_id=EXCLUDED.case_id WHERE finding_case_members.case_id<>EXCLUDED.case_id`, ids, cid)
+		if err != nil {
+			return err
 		}
-		for _, g := range groups {
-			if g != cid {
-				if _, err := tx.Exec(`UPDATE finding_cases SET active=false,version=version+1 WHERE id=$1`, g); err != nil {
-					return err
+		changed, _ := res.RowsAffected()
+		if len(groups) > 1 {
+			retired := make([]int64, 0, len(groups)-1)
+			for _, g := range groups {
+				if g != cid {
+					retired = append(retired, g)
 				}
+			}
+			if _, err := tx.Exec(`UPDATE finding_cases SET active=false,version=version+1 WHERE id = ANY($1::bigint[])`, retired); err != nil {
+				return err
 			}
 		}
 		if changed > 0 {
@@ -394,7 +413,7 @@ func (d *DB) mergeFindingCase(ctx context.Context, taskID int64, ids []int64, ti
 				return err
 			}
 		}
-		_, err := tx.Exec(`UPDATE finding_case_suggestions SET state='accepted' WHERE state='pending' AND left_id IN(SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb)) AND right_id IN(SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb))`, string(raw))
+		_, err = tx.Exec(`UPDATE finding_case_suggestions SET state='accepted' WHERE state='pending' AND left_id = ANY($1::bigint[]) AND right_id = ANY($1::bigint[])`, ids)
 		return err
 	})
 	return cid, err

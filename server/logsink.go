@@ -1,15 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -47,9 +49,10 @@ type logSinkT struct {
 	ring    []LogLine
 	cap     int
 	seq     int64
-	subs    map[chan LogLine]struct{}
-	encSubs map[chan encodedLogLine]struct{}
-	out     io.Writer // passthrough (stderr)
+	subs        map[chan LogLine]struct{}
+	encSubs     map[chan encodedLogLine]struct{}
+	encSubCount atomic.Int64
+	out         io.Writer // passthrough (stderr)
 
 	dbOnce sync.Once
 	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
@@ -71,23 +74,22 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 	}
 	s.dbOnce.Do(func() {
 		ch := make(chan dbWriteReq, 2000)
-		s.mu.Lock()
-		s.dbCh = ch
-		s.mu.Unlock()
 
-		// Restore last 100 rows from DB → prepend to ring as history context.
+		// Restore last 100 rows from DB → prepend to ring as history context
+		// before exposing s.dbCh so sequence numbers stay strictly monotonic.
 		readCtx, cancel := context.WithTimeout(ctx, logDatabaseTimeout)
 		logs, err := pg.RecentLogsContext(readCtx, 100)
 		cancel()
 		if err != nil && ctx.Err() == nil {
 			fmt.Fprintf(s.out, "[logsink] db restore: %s\n", logFailureReason(err))
-		} else if len(logs) > 0 {
-			s.mu.Lock()
+		}
+		s.mu.Lock()
+		if len(logs) > 0 {
+			shift := int64(len(logs))
 			restored := make([]LogLine, 0, len(logs))
-			for _, l := range logs {
-				s.seq++
+			for i, l := range logs {
 				restored = append(restored, LogLine{
-					Seq:   s.seq,
+					Seq:   int64(i + 1),
 					DBID:  l.ID,
 					TS:    l.CreatedAt.Format(time.RFC3339),
 					Level: l.Level,
@@ -95,13 +97,22 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 					Text:  l.Text,
 				})
 			}
-			// Prepend history before any in-memory startup logs already in ring.
-			s.ring = append(restored, s.ring...)
-			if len(s.ring) > s.cap {
-				s.ring = s.ring[len(s.ring)-s.cap:]
+			// Shift startup-only entries forward so historical rows occupy 1..M
+			// and the combined ring remains strictly increasing by Seq.
+			for i := range s.ring {
+				s.ring[i].Seq += shift
 			}
-			s.mu.Unlock()
+			s.seq += shift
+			combined := make([]LogLine, 0, len(restored)+len(s.ring))
+			combined = append(combined, restored...)
+			combined = append(combined, s.ring...)
+			if len(combined) > s.cap {
+				combined = combined[len(combined)-s.cap:]
+			}
+			s.ring = combined
 		}
+		s.dbCh = ch
+		s.mu.Unlock()
 
 		// Async writer: picks from channel and inserts into server_logs.
 		// Uses s.out directly to report errors and avoids recursive log calls.
@@ -172,17 +183,6 @@ func (s *logSinkT) persistLogs(ctx context.Context, pg *db.DB, ch <-chan dbWrite
 	}
 }
 
-func (s *logSinkT) stampDBID(seq, id int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := len(s.ring) - 1; i >= 0; i-- {
-		if s.ring[i].Seq == seq {
-			s.ring[i].DBID = id
-			break
-		}
-	}
-}
-
 func (s *logSinkT) stampDBIDs(batch []dbWriteReq, ids []int64) {
 	if len(batch) == 0 || len(batch) != len(ids) {
 		return
@@ -222,39 +222,67 @@ func (s *logSinkT) Write(p []byte) (int, error) {
 }
 
 func (s *logSinkT) add(l LogLine) {
-	s.mu.Lock()
-	s.seq++
-	l.Seq = s.seq
-	s.ring = append(s.ring, l)
-	if len(s.ring) > s.cap {
-		s.ring = s.ring[len(s.ring)-s.cap:]
-	}
-	ch := s.dbCh
-	// 发布与移除订阅共用锁；满缓冲区继续丢弃，发送不会等待消费者。
-	for sub := range s.subs {
-		select {
-		case sub <- l:
-		default:
+	var bodySuffix []byte
+	if s.encSubCount.Load() > 0 {
+		// Marshal outside s.mu; LogLine starts with {"seq":0 so we can splice the
+		// assigned sequence inside the lock without holding mu across encoding/json.
+		raw, _ := json.Marshal(l)
+		if rest, ok := bytes.CutPrefix(raw, []byte(`{"seq":0`)); ok {
+			bodySuffix = rest
 		}
 	}
-	if len(s.encSubs) > 0 {
-		data, _ := json.Marshal(l)
-		enc := encodedLogLine{seq: l.Seq, data: data}
-		for sub := range s.encSubs {
+	sentRaw := false
+	for {
+		s.mu.Lock()
+		if !sentRaw {
+			s.seq++
+			l.Seq = s.seq
+			s.ring = append(s.ring, l)
+			if len(s.ring) > s.cap {
+				s.ring = s.ring[len(s.ring)-s.cap:]
+			}
+			// 发布与移除订阅共用锁；满缓冲区继续丢弃，发送不会等待消费者。
+			for sub := range s.subs {
+				select {
+				case sub <- l:
+				default:
+				}
+			}
+			sentRaw = true
+		}
+		ch := s.dbCh
+		if len(s.encSubs) > 0 && len(bodySuffix) == 0 {
+			s.mu.Unlock()
+			raw, _ := json.Marshal(l)
+			if rest, ok := bytes.CutPrefix(raw, []byte(`{"seq":`+fmt.Sprint(l.Seq))); ok {
+				bodySuffix = rest
+			} else {
+				bodySuffix = raw
+			}
+			continue
+		}
+		if len(s.encSubs) > 0 {
+			data := make([]byte, 0, len(bodySuffix)+28)
+			data = fmt.Appendf(data, `{"seq":%d`, l.Seq)
+			data = append(data, bodySuffix...)
+			enc := encodedLogLine{seq: l.Seq, data: data}
+			for sub := range s.encSubs {
+				select {
+				case sub <- enc:
+				default:
+				}
+			}
+		}
+		s.mu.Unlock()
+
+		// Async DB write (non-blocking; drops if channel is full under extreme load).
+		if ch != nil {
 			select {
-			case sub <- enc:
+			case ch <- dbWriteReq{seq: l.Seq, ll: l}:
 			default:
 			}
 		}
-	}
-	s.mu.Unlock()
-
-	// Async DB write (non-blocking; drops if channel is full under extreme load).
-	if ch != nil {
-		select {
-		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
-		default:
-		}
+		return
 	}
 }
 
@@ -300,12 +328,16 @@ func (s *logSinkT) subscribeEncoded() (<-chan encodedLogLine, func()) {
 		s.encSubs = map[chan encodedLogLine]struct{}{}
 	}
 	s.encSubs[ch] = struct{}{}
+	s.encSubCount.Add(1)
 	s.mu.Unlock()
 	var once sync.Once
 	return ch, func() {
 		once.Do(func() {
 			s.mu.Lock()
-			delete(s.encSubs, ch)
+			if _, ok := s.encSubs[ch]; ok {
+				delete(s.encSubs, ch)
+				s.encSubCount.Add(-1)
+			}
 			s.mu.Unlock()
 			close(ch)
 		})
