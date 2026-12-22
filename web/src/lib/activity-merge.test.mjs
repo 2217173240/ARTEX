@@ -52,3 +52,23 @@ test("merging does not mutate either response and keeps distinct IDs", () => {
   assert.equal(first.length, 1);
   assert.equal(second.length, 2);
 });
+
+test("monotonic ascending tail append and empty inputs take fast paths without mutation", () => {
+  const base = Object.freeze([Object.freeze(activity(1)), Object.freeze(activity(2))]);
+  assert.equal(mergeActivities(base, []), base);
+  const appended = mergeActivities(base, Object.freeze([Object.freeze(activity(3)), Object.freeze(activity(4))]));
+  assert.deepEqual(
+    appended.map((item) => item.seq),
+    [1, 2, 3, 4],
+  );
+  const fromEmpty = mergeActivities([], [activity(5), activity(6)]);
+  assert.deepEqual(
+    fromEmpty.map((item) => item.seq),
+    [5, 6],
+  );
+  const unsortedBase = [activity(3), activity(1)];
+  assert.deepEqual(
+    mergeActivities(unsortedBase, [activity(4)]).map((item) => item.seq),
+    [1, 3, 4],
+  );
+});

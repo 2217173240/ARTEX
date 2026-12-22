@@ -361,26 +361,29 @@ export function ApprovalDetail({
   // biome-ignore lint/correctness/useExhaustiveDependencies: Status, refresh and retry invalidate details without closing the panel.
   React.useEffect(() => {
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function load() {
-      try {
-        const next = await api.interceptDetail(row.id);
-        if (cancelled) return;
-        setDetail(next);
-        setError("");
-        if (next.status !== "pending") onResolved?.(next.status);
-        if (next.status === "pending" || next.audit?.execution_status === "awaiting_result")
-          timer = setTimeout(() => void load(), 5000);
-      } catch (e) {
-        if (!cancelled) setError((e as Error).message || uiText("详情加载失败"));
-      }
-    }
-    void load();
+    let shouldPoll = true;
+    const stop = startVisibilityPoll(
+      async () => {
+        try {
+          const next = await api.interceptDetail(row.id);
+          if (cancelled) return;
+          setDetail(next);
+          setError("");
+          if (next.status !== "pending") onResolved?.(next.status);
+          shouldPoll = next.status === "pending" || next.audit?.execution_status === "awaiting_result";
+        } catch (e) {
+          shouldPoll = false;
+          if (!cancelled) setError((e as Error).message || uiText("详情加载失败"));
+        }
+      },
+      5000,
+      { isPaused: () => !shouldPoll },
+    );
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      stop();
     };
-  }, [row.id, row.status, revision, retry, onResolved]);
+  }, [row.id, row.status, revision, retry, onResolved, uiText]);
 
   // Row updates are authoritative until the lazy detail has caught up.
   const current = detail?.status === row.status ? detail : row;
@@ -849,15 +852,20 @@ export function ApprovalRecords({ taskId, readOnly = false }: { taskId?: string;
   const historyReady = !filterError && !searchPending;
 
   // A task can stay mounted while the user switches between task details.
-  // Reset the cursor so the new scope always starts at its newest records.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: taskId intentionally resets pagination when scope changes.
-  React.useEffect(() => {
-    request.current++;
+  // Reset the cursor synchronously during render so the new scope starts at page 1.
+  const [prevTaskId, setPrevTaskId] = React.useState(taskId);
+  if (prevTaskId !== taskId) {
+    setPrevTaskId(taskId);
     setPage(1);
     setRows([]);
     setTotal(0);
     setError("");
     setLoading(true);
+  }
+  const taskIdRef = React.useRef(taskId);
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    request.current++;
   }, [taskId]);
 
   const load = React.useCallback(
@@ -875,7 +883,7 @@ export function ApprovalRecords({ taskId, readOnly = false }: { taskId?: string;
             : api.interceptHistoryPage(page, pageSize, filter);
         };
         const [history, pending] = await Promise.allSettled([historyRequest(), api.interceptPending()]);
-        if (id !== request.current) return;
+        if (id !== request.current || taskIdRef.current !== taskId) return;
         if (history.status === "fulfilled") {
           if (history.value) {
             setRows(history.value.items);

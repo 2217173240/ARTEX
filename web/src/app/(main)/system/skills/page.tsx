@@ -700,36 +700,26 @@ export default function SkillsPage() {
         const open = expanded.has(key);
         return (
           <div key={node.path}>
-            {/* biome-ignore lint/a11y/useSemanticElements: 行内含操作按钮，不能使用原生 <button> */}
             <div
-              role="button"
-              tabIndex={0}
-              aria-expanded={open}
-              className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="group relative flex items-center rounded text-sm hover:bg-muted"
               style={{ paddingLeft: baseIndent }}
-              onClick={() => toggleExpanded(key)}
-              onKeyDown={(e) => {
-                if (e.key !== "Enter" && e.key !== " ") return;
-                if (
-                  e.target !== e.currentTarget &&
-                  e.target instanceof Element &&
-                  e.target.closest("button,a,input,select,textarea")
-                ) {
-                  return;
-                }
-                e.preventDefault();
-                toggleExpanded(key);
-              }}
             >
-              <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
-              {open ? (
-                <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
-              ) : (
-                <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
-              )}
-              <span className="min-w-0 flex-1 truncate" title={node.path}>
-                {node.name}
-              </span>
+              <button
+                type="button"
+                aria-expanded={open}
+                className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={() => toggleExpanded(key)}
+              >
+                <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+                {open ? (
+                  <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
+                ) : (
+                  <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+                )}
+                <span className="min-w-0 flex-1 truncate" title={node.path}>
+                  {node.name}
+                </span>
+              </button>
               {/* Absolute so a long name can never push the actions out of view */}
               <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 rounded bg-muted pl-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100">
                 <Button
@@ -738,10 +728,7 @@ export default function SkillsPage() {
                   className="size-6"
                   aria-label={uiText("新建文件")}
                   title={uiText("新建文件")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    startCreate(skill, node.path, "file");
-                  }}
+                  onClick={() => startCreate(skill, node.path, "file")}
                 >
                   <FilePlusIcon className="size-3 text-muted-foreground" />
                 </Button>
@@ -751,10 +738,7 @@ export default function SkillsPage() {
                   className="size-6"
                   aria-label={uiText("新建文件夹")}
                   title={uiText("新建文件夹")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    startCreate(skill, node.path, "dir");
-                  }}
+                  onClick={() => startCreate(skill, node.path, "dir")}
                 >
                   <FolderPlusIcon className="size-3 text-muted-foreground" />
                 </Button>
@@ -764,10 +748,7 @@ export default function SkillsPage() {
                   className="size-6"
                   aria-label={uiText("删除文件夹")}
                   title={uiText("删除文件夹")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setPendingDelete({ kind: "dir", skill, path: node.path });
-                  }}
+                  onClick={() => setPendingDelete({ kind: "dir", skill, path: node.path })}
                 >
                   <Trash2Icon className="size-3 text-destructive" />
                 </Button>
@@ -786,34 +767,24 @@ export default function SkillsPage() {
       // file node
       const isSelected = selected?.skill === skill && selected.path === node.path;
       return (
-        // biome-ignore lint/a11y/useSemanticElements: 行内含操作按钮，不能使用原生 <button>
         <div
           key={node.path}
-          role="button"
-          tabIndex={0}
           className={cn(
-            "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            "group relative flex items-center rounded text-sm",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
           style={{ paddingLeft: baseIndent + 16 }}
-          onClick={() => setSelected({ skill, path: node.path })}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter" && e.key !== " ") return;
-            if (
-              e.target !== e.currentTarget &&
-              e.target instanceof Element &&
-              e.target.closest("button,a,input,select,textarea")
-            ) {
-              return;
-            }
-            e.preventDefault();
-            setSelected({ skill, path: node.path });
-          }}
         >
-          <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
-            {node.name}
-          </span>
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setSelected({ skill, path: node.path })}
+          >
+            <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
+              {node.name}
+            </span>
+          </button>
           <span
             className={cn(
               "absolute inset-y-0 right-1 flex items-center rounded pl-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100",
@@ -826,10 +797,7 @@ export default function SkillsPage() {
               className="size-6"
               aria-label={uiText("删除文件")}
               title={uiText("删除文件")}
-              onClick={(e) => {
-                e.stopPropagation();
-                setPendingDelete({ kind: "file", skill, path: node.path });
-              }}
+              onClick={() => setPendingDelete({ kind: "file", skill, path: node.path })}
             >
               <Trash2Icon className="size-3 text-destructive" />
             </Button>
@@ -917,52 +885,41 @@ export default function SkillsPage() {
                 return (
                   <div key={s.name}>
                     {/* skill 根节点 */}
-                    {/* biome-ignore lint/a11y/useSemanticElements: 行内含操作按钮，不能使用原生 <button> */}
                     <div
-                      role="button"
-                      tabIndex={0}
-                      aria-expanded={isOpen}
                       className={cn(
-                        "group relative flex cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "group relative flex items-center rounded text-sm",
                         isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                       )}
-                      onClick={() => {
-                        toggleExpanded(s.name);
-                        setSelected({ skill: s.name, path: null });
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key !== "Enter" && e.key !== " ") return;
-                        if (
-                          e.target !== e.currentTarget &&
-                          e.target instanceof Element &&
-                          e.target.closest("button,a,input,select,textarea")
-                        ) {
-                          return;
-                        }
-                        e.preventDefault();
-                        toggleExpanded(s.name);
-                        setSelected({ skill: s.name, path: null });
-                      }}
                     >
-                      <ChevronRightIcon
-                        className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
-                      />
-                      {isOpen ? (
-                        <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
-                      ) : (
-                        <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
-                      )}
-                      <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>
-                        {s.name}
-                      </span>
-                      {s.calls > 0 && (
-                        <span
-                          className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground"
-                          title={uiText("被调用 {v0} 次 · 最近 {v1}", { v0: s.calls, v1: fmtTime(s.last_used) })}
-                        >
-                          {s.calls}
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => {
+                          toggleExpanded(s.name);
+                          setSelected({ skill: s.name, path: null });
+                        }}
+                      >
+                        <ChevronRightIcon
+                          className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
+                        />
+                        {isOpen ? (
+                          <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
+                        ) : (
+                          <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>
+                          {s.name}
                         </span>
-                      )}
+                        {s.calls > 0 && (
+                          <span
+                            className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground"
+                            title={uiText("被调用 {v0} 次 · 最近 {v1}", { v0: s.calls, v1: fmtTime(s.last_used) })}
+                          >
+                            {s.calls}
+                          </span>
+                        )}
+                      </button>
                       <span
                         className={cn(
                           "absolute inset-y-0 right-1 flex items-center gap-0.5 rounded pl-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100",
@@ -975,10 +932,7 @@ export default function SkillsPage() {
                           className="size-6"
                           aria-label={uiText("新建文件")}
                           title={uiText("新建文件")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            startCreate(s.name, "", "file");
-                          }}
+                          onClick={() => startCreate(s.name, "", "file")}
                         >
                           <FilePlusIcon className="size-3 text-muted-foreground" />
                         </Button>
@@ -988,10 +942,7 @@ export default function SkillsPage() {
                           className="size-6"
                           aria-label={uiText("新建文件夹")}
                           title={uiText("新建文件夹")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            startCreate(s.name, "", "dir");
-                          }}
+                          onClick={() => startCreate(s.name, "", "dir")}
                         >
                           <FolderPlusIcon className="size-3 text-muted-foreground" />
                         </Button>
@@ -1001,10 +952,7 @@ export default function SkillsPage() {
                           className="size-6"
                           aria-label={uiText("删除 Skill")}
                           title={uiText("删除 Skill")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setPendingDelete({ kind: "skill", skill: s.name });
-                          }}
+                          onClick={() => setPendingDelete({ kind: "skill", skill: s.name })}
                         >
                           <Trash2Icon className="size-3 text-destructive" />
                         </Button>

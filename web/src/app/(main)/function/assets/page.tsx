@@ -61,6 +61,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAssetListControls } from "@/hooks/use-asset-list-controls";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -87,14 +88,6 @@ function MethodBadge({ method }: { method: string }) {
       {m || "—"}
     </span>
   );
-}
-
-function statusTone(code: number) {
-  if (code >= 500) return "text-red-500";
-  if (code >= 400) return "text-amber-500";
-  if (code >= 300) return "text-blue-500";
-  if (code >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
 }
 
 const PAGE_SIZES = [25, 50, 100, 200];
@@ -129,7 +122,6 @@ export default function AssetsPage() {
   const { tab, query, page, size, setPage, changeTab, changeQuery, changeSize } =
     useAssetListControls<string>("company");
   const [dslError, setDslError] = React.useState("");
-  const [refreshKey, setRefreshKey] = React.useState(0);
   const assetsRequestRef = React.useRef(0);
   const [rowsTab, setRowsTab] = React.useState("");
 
@@ -160,12 +152,40 @@ export default function AssetsPage() {
       });
   }, []);
 
+  // Server-side paginated page loader for the active data tab (company tab excluded).
+  const loadPage = React.useCallback(async () => {
+    if (tab === "company") return;
+    const request = ++assetsRequestRef.current;
+    const dsl = query.trim();
+    setLoading(true);
+    const offset = page * size;
+    try {
+      const r = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
+      if (assetsRequestRef.current !== request) return;
+      setRows(r.assets);
+      setRowsTab(tab);
+      setTotal(r.total);
+      setDslError("");
+    } catch (e) {
+      if (assetsRequestRef.current !== request) return;
+      setDslError(String((e as Error)?.message ?? e));
+      setRows([]);
+      setRowsTab(tab);
+      setTotal(0);
+    } finally {
+      if (assetsRequestRef.current === request) {
+        setLoading(false);
+        setLoaded(true);
+      }
+    }
+  }, [tab, page, size, query]);
+
   // Manual refresh: reload counts/companies and re-fetch the current page.
   const refresh = React.useCallback(() => {
     loadMeta();
-    setRefreshKey((k) => k + 1);
+    void loadPage();
     setSelected(new Set());
-  }, [loadMeta]);
+  }, [loadMeta, loadPage]);
 
   const toggleSelect = (id: number) => {
     setSelected((prev) => {
@@ -250,41 +270,15 @@ export default function AssetsPage() {
 
   const dslMode = query.trim() !== "";
 
-  // Server-side paginated page loader for the active data tab (company tab excluded).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
     if (tab === "company") return;
-    const request = ++assetsRequestRef.current;
     const dsl = query.trim();
-    setLoading(true);
-    const offset = page * size;
-    const run = async () => {
-      try {
-        const r = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
-        if (assetsRequestRef.current !== request) return;
-        setRows(r.assets);
-        setRowsTab(tab);
-        setTotal(r.total);
-        setDslError("");
-      } catch (e) {
-        if (assetsRequestRef.current !== request) return;
-        setDslError(String((e as Error)?.message ?? e));
-        setRows([]);
-        setRowsTab(tab);
-        setTotal(0);
-      } finally {
-        if (assetsRequestRef.current === request) {
-          setLoading(false);
-          setLoaded(true);
-        }
-      }
-    };
-    const tid = setTimeout(run, dsl ? 400 : 0);
+    const tid = setTimeout(() => void loadPage(), dsl ? 400 : 0);
     return () => {
       clearTimeout(tid);
-      if (assetsRequestRef.current === request) assetsRequestRef.current++;
+      assetsRequestRef.current++;
     };
-  }, [tab, page, size, query, refreshKey]);
+  }, [tab, query, loadPage]);
 
   React.useEffect(() => {
     if (tab === "company") return;

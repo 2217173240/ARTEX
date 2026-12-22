@@ -8,7 +8,8 @@ import test from "node:test";
 const { AppRouterContext } = loadWebModule("next/dist/shared/lib/app-router-context.shared-runtime", import.meta.url);
 const { api } = loadWebModule("./api.ts", import.meta.url);
 const { auth } = loadWebModule("./auth.ts", import.meta.url);
-const { I18nProvider } = loadWebModule("./i18n/index.tsx", import.meta.url);
+const { I18nProvider, loadLocale } = loadWebModule("./i18n/index.tsx", import.meta.url);
+await loadLocale("en");
 const { LanguageToggle } = loadWebModule("../components/language-toggle.tsx", import.meta.url);
 const english = loadWebModule("./i18n/en.json", import.meta.url);
 const pages = {

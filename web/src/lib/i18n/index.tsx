@@ -1,13 +1,30 @@
 "use client";
 
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
-
-import english from "./en.json";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 export type Locale = "zh-CN" | "en";
 export const LOCALE_STORAGE_KEY = "artex-locale";
-const dictionary: Record<string, string> = english;
+let dictionary: Record<string, string> | null = null;
+let dictionaryPromise: Promise<Record<string, string>> | null = null;
 let activeLocaleState: Locale = "zh-CN";
+
+/** Lazily loads the requested locale dictionary off the default zh-CN critical path. */
+export async function loadLocale(locale: Locale): Promise<void> {
+  if (locale !== "en" || dictionary !== null) return;
+  if (!dictionaryPromise) {
+    dictionaryPromise = import("./en.json", { with: { type: "json" } })
+      .then((mod) => {
+        const loaded: Record<string, string> = mod.default;
+        dictionary = loaded;
+        return loaded;
+      })
+      .catch((err) => {
+        dictionaryPromise = null;
+        throw err;
+      });
+  }
+  await dictionaryPromise;
+}
 
 /** Returns the active UI locale tag ("zh-CN" or "en") for date/number formatting outside hooks. */
 export function getActiveLocale(): Locale {
@@ -29,7 +46,7 @@ export function translate(
   text: string,
   params?: Record<string, string | number | null | undefined>,
 ): string {
-  const translated = locale === "en" ? (dictionary[text] ?? text) : text;
+  const translated = locale === "en" ? (dictionary?.[text] ?? text) : text;
   return params
     ? translated.replace(/\{(\w+)\}/g, (match, key: string) =>
         Object.hasOwn(params, key) ? String(params[key]) : match,
@@ -48,29 +65,62 @@ const I18nContext = createContext({
 export function I18nProvider({ children }: { children: ReactNode }) {
   // The server and initial client render both use Chinese; preferences load after hydration.
   const [locale, updateLocale] = useState<Locale>("zh-CN");
+  const requestedLocaleRef = useRef<Locale>("zh-CN");
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
     try {
       const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
       // Accept the original fork's Zustand persistence format as well as a plain locale.
       const saved = stored?.startsWith("{") ? JSON.parse(stored).state?.locale : stored;
-      if (saved === "en" || saved === "zh-CN") updateLocale(saved);
-      else if (saved === "zh") updateLocale("zh-CN");
+      const target: Locale | null = saved === "en" ? "en" : saved === "zh-CN" || saved === "zh" ? "zh-CN" : null;
+      if (target) {
+        requestedLocaleRef.current = target;
+        if (target === "en" && dictionary === null) {
+          void loadLocale("en")
+            .then(() => {
+              if (mountedRef.current && requestedLocaleRef.current === "en") updateLocale("en");
+            })
+            .catch(() => {
+              /* Retain Chinese fallback if dictionary chunk fails to load. */
+            });
+        } else {
+          updateLocale(target);
+        }
+      }
     } catch {
       // Storage can be unavailable or contain malformed data; retain the default.
     }
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
   useEffect(() => {
     activeLocaleState = locale;
     document.documentElement.lang = locale;
   }, [locale]);
   const setLocale = useCallback((next: Locale) => {
-    activeLocaleState = next;
-    updateLocale(next);
+    requestedLocaleRef.current = next;
     try {
       localStorage.setItem(LOCALE_STORAGE_KEY, next);
     } catch {
       /* In-memory switching still works. */
     }
+    if (next === "en" && dictionary === null) {
+      void loadLocale("en")
+        .then(() => {
+          if (mountedRef.current && requestedLocaleRef.current === "en") {
+            activeLocaleState = "en";
+            updateLocale("en");
+          }
+        })
+        .catch(() => {
+          /* Retain Chinese fallback if dictionary chunk fails to load. */
+        });
+      return;
+    }
+    activeLocaleState = next;
+    updateLocale(next);
   }, []);
   const value = useMemo(
     () => ({

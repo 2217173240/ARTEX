@@ -5,8 +5,9 @@ import { loadWebModule } from "../../../test/web-module.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const { translate, I18nProvider, LOCALE_STORAGE_KEY } = loadWebModule("./index.tsx", import.meta.url);
+const { translate, loadLocale, I18nProvider, LOCALE_STORAGE_KEY } = loadWebModule("./index.tsx", import.meta.url);
 const { LanguageToggle } = loadWebModule("../../components/language-toggle.tsx", import.meta.url);
+await loadLocale("en");
 
 test("Chinese default, English labels, parameter substitution, and unknown content", () => {
   assert.equal(translate("zh-CN", "上传文件"), "上传文件");

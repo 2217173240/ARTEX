@@ -126,7 +126,8 @@ test("markdown URL sanitizers allow explicit http/https and same-origin API imag
   assert.equal(mdUrl.sameOriginImageSrc("javascript:alert(1)", origin), undefined);
 });
 
-test("i18n English dictionary contains zero CJK characters and active locale helper responds to document.lang", () => {
+test("i18n English dictionary contains zero CJK characters and active locale helper responds to document.lang", async () => {
+  await i18n.loadLocale("en");
   const leaked = Object.entries(enDict).filter(([, value]) => /[\u4e00-\u9fff]/.test(String(value)));
   assert.deepEqual(leaked, [], `en.json must not contain CJK values: ${leaked.map(([k]) => k).join(", ")}`);
 
