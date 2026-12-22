@@ -294,9 +294,11 @@ func (c *Compactor) majorWithSnapshot(ctx context.Context, ts *db.ExplorationSto
 	elig := g.eligibleCold(g.structuralCold(hot), stamps, round, c.params)
 	blocks := g.group(elig, c.params)
 
-	bySig := map[string]*db.Node{}
-	for _, d := range active {
+	bySig := make(map[string]*db.Node, len(active))
+	activeSigs := make([]string, len(active))
+	for i, d := range active {
 		sig, _ := digestSigGen(d)
+		activeSigs[i] = sig
 		bySig[sig] = d
 	}
 	desired := map[string]bool{}
@@ -312,9 +314,8 @@ func (c *Compactor) majorWithSnapshot(ctx context.Context, ts *db.ExplorationSto
 	// Build every replacement before changing active coverage. A cancelled or
 	// failed compression leaves the previous bodies and covers available.
 	var stale []int64
-	for _, d := range active {
-		sig, _ := digestSigGen(d)
-		if !desired[sig] {
+	for i, d := range active {
+		if !desired[activeSigs[i]] {
 			stale = append(stale, d.ID)
 		}
 	}
@@ -475,17 +476,32 @@ func (c *Compactor) blockInCooldown(b block) bool {
 	return true
 }
 
+func (c *Compactor) evictExpiredLocked(now time.Time) {
+	for k, t := range c.failedBlocks {
+		if now.Sub(t) > failedBlockCooldown {
+			delete(c.failedBlocks, k)
+		}
+	}
+	for id, t := range c.lastRun {
+		if !c.running[id] && now.Sub(t) >= c.cooldown {
+			delete(c.lastRun, id)
+		}
+	}
+}
+
 func (c *Compactor) markBlockFailed(b block) {
 	key := blockKey(b)
 	if key == "" {
 		return
 	}
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.failedBlocks == nil {
 		c.failedBlocks = map[string]time.Time{}
 	}
-	c.failedBlocks[key] = time.Now()
+	c.evictExpiredLocked(now)
+	c.failedBlocks[key] = now
 }
 
 func (c *Compactor) clearBlockFailed(b block) {
@@ -565,12 +581,14 @@ func (c *Compactor) generationFor(b block, active []*db.Node) int {
 
 // tryStart acquires the per-task compaction lock, honoring the cooldown.
 func (c *Compactor) tryStart(expID int64) bool {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evictExpiredLocked(now)
 	if c.running[expID] {
 		return false
 	}
-	if t, ok := c.lastRun[expID]; ok && time.Since(t) < c.cooldown {
+	if t, ok := c.lastRun[expID]; ok && now.Sub(t) < c.cooldown {
 		return false
 	}
 	c.running[expID] = true
@@ -578,10 +596,12 @@ func (c *Compactor) tryStart(expID int64) bool {
 }
 
 func (c *Compactor) finish(expID int64) {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.running[expID] = false
-	c.lastRun[expID] = time.Now()
+	delete(c.running, expID)
+	c.lastRun[expID] = now
+	c.evictExpiredLocked(now)
 }
 
 // --- helpers: db ↔ coldgraph ---
@@ -689,41 +709,50 @@ func digestMemberIDs(n *db.Node) []int64 {
 
 // --- helpers: compression input + LLM (§4) ---
 
-func nodeSummary(n *db.Node) string {
-	s := nodeSummaryRaw(n)
+type nodeCompactPayload struct {
+	Summary    string `json:"summary"`
+	Text       string `json:"text"`
+	Confidence string `json:"confidence"`
+}
+
+func parseNodeCompactPayload(n *db.Node) nodeCompactPayload {
+	if n == nil || len(n.Payload) == 0 {
+		return nodeCompactPayload{}
+	}
+	var p nodeCompactPayload
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return nodeCompactPayload{}
+	}
+	return p
+}
+
+func truncateNodeSummary(s string) string {
 	if utf8.RuneCountInString(s) > maxNodeSummaryChars {
-		s = string([]rune(s)[:maxNodeSummaryChars]) + "…（已截断）"
+		// Walk rune boundaries directly instead of materializing []rune(s).
+		end := 0
+		for n := 0; n < maxNodeSummaryChars && end < len(s); n++ {
+			_, size := utf8.DecodeRuneInString(s[end:])
+			end += size
+		}
+		return s[:end] + "…（已截断）"
 	}
 	return s
 }
 
+func nodeSummary(n *db.Node) string {
+	return truncateNodeSummary(nodeSummaryRaw(n))
+}
+
 func nodeSummaryRaw(n *db.Node) string {
-	if n == nil {
-		return ""
+	p := parseNodeCompactPayload(n)
+	if p.Summary != "" {
+		return p.Summary
 	}
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if s, ok := p["summary"].(string); ok {
-			return s
-		}
-		if t, ok := p["text"].(string); ok {
-			return t
-		}
-	}
-	return ""
+	return p.Text
 }
 
 func nodeConfidence(n *db.Node) string {
-	if n == nil {
-		return ""
-	}
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if c, ok := p["confidence"].(string); ok {
-			return c
-		}
-	}
-	return ""
+	return parseNodeCompactPayload(n).Confidence
 }
 
 // buildCompressionInput renders the connected sub-graph for the §4 prompt:
@@ -747,9 +776,14 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 		if n != nil {
 			state = n.State
 		}
-		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
-		if conf := nodeConfidence(n); conf != "" {
-			line += fmt.Sprintf(" (confidence=%s)", conf)
+		p := parseNodeCompactPayload(n)
+		raw := p.Summary
+		if raw == "" {
+			raw = p.Text
+		}
+		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, truncateNodeSummary(raw))
+		if p.Confidence != "" {
+			line += fmt.Sprintf(" (confidence=%s)", p.Confidence)
 		}
 		sb.WriteString(line)
 		sb.WriteByte('\n')

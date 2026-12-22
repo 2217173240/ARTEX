@@ -220,6 +220,10 @@ func isResponseHeaderTimeoutErr(err error) bool {
 // context so net/http unblocks Read cleanly without racing Close against Read,
 // and translates the abort into ErrLLMStreamIdleTimeout when the caller's
 // context is still live.
+type idleTimerState struct {
+	done bool
+}
+
 type idleTimeoutReadCloser struct {
 	body        io.ReadCloser
 	parentCtx   context.Context
@@ -227,6 +231,9 @@ type idleTimeoutReadCloser struct {
 	idleTimeout time.Duration
 	timedOut    atomic.Bool
 	closeOnce   sync.Once
+	timerMu     sync.Mutex
+	timer       *time.Timer
+	timerState  *idleTimerState
 }
 
 func (r *idleTimeoutReadCloser) idleTimeoutErr() error {
@@ -234,6 +241,55 @@ func (r *idleTimeoutReadCloser) idleTimeoutErr() error {
 		sentinel: ErrLLMStreamIdleTimeout,
 		timeout:  r.idleTimeout,
 	}
+}
+
+func (r *idleTimeoutReadCloser) armTimer() *idleTimerState {
+	if r.idleTimeout <= 0 {
+		return nil
+	}
+	r.timerMu.Lock()
+	defer r.timerMu.Unlock()
+	if r.timer != nil && r.timerState != nil {
+		r.timerState.done = false
+		r.timer.Reset(r.idleTimeout)
+		return r.timerState
+	}
+	state := &idleTimerState{}
+	r.timerState = state
+	r.timer = time.AfterFunc(r.idleTimeout, func() {
+		r.timerMu.Lock()
+		if state.done {
+			r.timerMu.Unlock()
+			return
+		}
+		state.done = true
+		r.timedOut.Store(true)
+		r.timerMu.Unlock()
+		r.cancelReq()
+	})
+	return state
+}
+
+func (r *idleTimeoutReadCloser) disarmTimer(state *idleTimerState) bool {
+	if state == nil {
+		return false
+	}
+	r.timerMu.Lock()
+	defer r.timerMu.Unlock()
+	if state.done {
+		r.timedOut.Store(true)
+		r.timer = nil
+		r.timerState = nil
+		return true
+	}
+	state.done = true
+	if r.timer != nil && !r.timer.Stop() {
+		// Timer callback is already scheduled; detach so this state stays dead
+		// and the next Read allocates a fresh timer instead of reusing it.
+		r.timer = nil
+		r.timerState = nil
+	}
+	return false
 }
 
 func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
@@ -244,26 +300,9 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 		return 0, r.idleTimeoutErr()
 	}
 
-	var readDone atomic.Bool
-	var timer *time.Timer
-	if r.idleTimeout > 0 {
-		timer = time.AfterFunc(r.idleTimeout, func() {
-			if readDone.CompareAndSwap(false, true) {
-				r.timedOut.Store(true)
-				r.cancelReq()
-			}
-		})
-	}
-
+	state := r.armTimer()
 	n, err := r.body.Read(p)
-	fired := false
-	if timer != nil {
-		if !readDone.CompareAndSwap(false, true) {
-			fired = true
-			r.timedOut.Store(true)
-		}
-		timer.Stop()
-	}
+	fired := r.disarmTimer(state)
 
 	if err == nil {
 		if n == 0 {
@@ -294,6 +333,16 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 func (r *idleTimeoutReadCloser) Close() error {
 	var err error
 	r.closeOnce.Do(func() {
+		r.timerMu.Lock()
+		if r.timerState != nil {
+			r.timerState.done = true
+		}
+		if r.timer != nil {
+			r.timer.Stop()
+			r.timer = nil
+			r.timerState = nil
+		}
+		r.timerMu.Unlock()
 		err = r.body.Close()
 		r.cancelReq()
 	})

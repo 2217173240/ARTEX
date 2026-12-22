@@ -101,13 +101,17 @@ func (s *ptySession) append(p []byte) {
 	}
 }
 
-func (s *ptySession) tailStr(n int) string {
+func (s *ptySession) readTail(maxBytes int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if n <= 0 || n > len(s.buf) {
+	if maxBytes <= 0 || maxBytes >= len(s.buf) {
 		return string(s.buf)
 	}
-	return string(s.buf[len(s.buf)-n:])
+	return string(s.buf[len(s.buf)-maxBytes:])
+}
+
+func (s *ptySession) tailStr(n int) string {
+	return s.readTail(n)
 }
 
 // readSince returns the output produced after absolute cursor c, advancing the
@@ -372,11 +376,7 @@ func monitorExitNote(s *ptySession, tail string) (TaskStatus, string) {
 // task-notification with the tail, so the model is woken between turns to review it.
 func (m *Manager) dispatchWaiter(s *ptySession, quiet, grace, timeout time.Duration) {
 	by := s.waitComplete(m.rootCtx, quiet, grace, timeout, s.prompt, "")
-	from := s.total - 4096
-	if from < 0 {
-		from = 0
-	}
-	tail, _, _ := s.readSince(from, 0, 4096, true)
+	tail := s.readTail(4096)
 	status := sessionNoteStatus(s.running(), s.exit())
 	m.enqueueSessNote(s, KindBash, status, fmt.Sprintf("交互会话 %s（%s）%s。用 shell_read(session_id=%q) 继续，或 shell_close 结束。\n%s",
 		s.id, short(s.command), by, s.id, tail))
@@ -400,11 +400,7 @@ func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 		case <-m.rootCtx.Done():
 			return
 		case <-s.done:
-			from := s.total - 4096
-			if from < 0 {
-				from = 0
-			}
-			tail, _, _ := s.readSince(from, 0, 4096, true)
+			tail := s.readTail(4096)
 			status, summary := monitorExitNote(s, tail)
 			m.enqueueSessNote(s, KindMonitor, status, summary)
 			return

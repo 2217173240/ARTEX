@@ -5,9 +5,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const defaultMaxOutput = 30000
@@ -17,6 +19,43 @@ func maxOut(tc *ToolContext) int {
 		return tc.MaxOutputChars
 	}
 	return defaultMaxOutput
+}
+
+var (
+	persistedOutputSuffixRE = regexp.MustCompile(`\n\n\.\.\. <persisted-output>\[Output too large: full \d+ bytes / \d+ lines\.Full output saved to  [^\r\n]+ </persisted-output>$`)
+	truncatedMarkerRE       = regexp.MustCompile(`\n\n\.\.\. \[\d+ characters truncated\] \.\.\.\n\n`)
+)
+
+func trimHeadUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+func trimTailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return trimLeadingContinuation(s)
+	}
+	return trimLeadingContinuation(s[len(s)-maxBytes:])
+}
+
+func trimLeadingContinuation(s string) string {
+	start := 0
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 var spillSeq atomic.Int64
@@ -43,7 +82,7 @@ func Capture(tc *ToolContext, s string) string {
 				}
 			}
 			lines := strings.Count(s, "\n") + 1
-			return s[:max] + fmt.Sprintf(
+			return trimHeadUTF8(s, max) + fmt.Sprintf(
 				"\n\n... <persisted-output>[Output too large: full %d bytes / %d lines.Full output saved to  %s </persisted-output>",
 				len(s), lines, ref)
 		}
@@ -51,15 +90,29 @@ func Capture(tc *ToolContext, s string) string {
 	return truncate(s, max)
 }
 
-// alreadyCaptured reports whether s already carries a marker Capture leaves
-// behind — a spill pointer or a head+tail truncation notice. It is how a global
-// post-tool net recognises output a tool already ran through Capture itself.
-//
-// A false negative (legitimate text that happens to contain a marker) only means
-// the guard fails to re-cap already-large output; it never corrupts. The markers
-// are distinctive enough that this is vanishingly rare.
-func alreadyCaptured(s string) bool {
-	return strings.Contains(s, "<persisted-output>") || strings.Contains(s, "characters truncated]")
+// alreadyCaptured reports whether s already carries a marker emitted by Capture
+// or captureWriter within the caller's max budget, so untrusted output cannot
+// bypass CaptureToolOutput by embedding bare marker substrings.
+func alreadyCaptured(s string, max int) bool {
+	if max <= 0 {
+		return false
+	}
+	if strings.HasSuffix(s, " </persisted-output>") {
+		const prefix = "\n\n... <persisted-output>[Output too large: full "
+		if idx := strings.LastIndex(s, prefix); idx >= 0 && idx <= max && persistedOutputSuffixRE.MatchString(s[idx:]) {
+			return true
+		}
+	}
+	if len(s) <= max+96 && strings.Contains(s, "characters truncated] ...\n\n") {
+		half := max / 2
+		windowEnd := min(len(s), half+64)
+		for _, loc := range truncatedMarkerRE.FindAllStringIndex(s[:windowEnd], -1) {
+			if loc[0] <= half && len(s)-loc[1] <= half {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CaptureOnce is Capture with an idempotency guard: output a tool already ran
@@ -69,7 +122,8 @@ func alreadyCaptured(s string) bool {
 // already handled themselves. Output within the limit is a no-op either way,
 // since Capture returns it unchanged.
 func CaptureOnce(tc *ToolContext, s string) string {
-	if alreadyCaptured(s) {
+	max := maxOut(tc)
+	if len(s) <= max || alreadyCaptured(s, max) {
 		return s
 	}
 	return Capture(tc, s)
@@ -124,5 +178,5 @@ func truncate(s string, max int) string {
 		return s
 	}
 	half := max / 2
-	return s[:half] + fmt.Sprintf("\n\n... [%d characters truncated] ...\n\n", len(s)-max) + s[len(s)-half:]
+	return trimHeadUTF8(s, half) + fmt.Sprintf("\n\n... [%d characters truncated] ...\n\n", len(s)-max) + trimTailUTF8(s, half)
 }

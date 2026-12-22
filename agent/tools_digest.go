@@ -26,11 +26,8 @@ func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[st
 	}
 	m := compactNode(n)
 	m["state"] = n.State
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if c, ok := p["confidence"].(string); ok && c != "" {
-			m["confidence"] = c
-		}
+	if conf := parseNodeCompactPayload(n).Confidence; conf != "" {
+		m["confidence"] = conf
 	}
 	return m
 }

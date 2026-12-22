@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -149,7 +150,7 @@ func TestReactiveRefusesWhenItCannotShrink(t *testing.T) {
 	// Nothing sent yet and nothing to cut.
 	msgs := []llm.Message{userText("short")}
 	if _, ok := c.Reactive(context.Background(), msgs); ok {
-		if est := estimateMessages(c.View(context.Background(), msgs)); est > 0 {
+		if est := compaction.EstimateTokens(c.View(context.Background(), msgs)); est > 0 {
 			t.Logf("Reactive accepted a %d-token view under an armed floor", est)
 		}
 	}

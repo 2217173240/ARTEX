@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/noa"
 )
@@ -182,8 +183,6 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	defer s.mu.Unlock()
 
 	cores, sc := Project(msgs)
-	tokens := s.resolveTokenCount(cores)
-	s.lastTokenCount = tokens
 
 	// A new user turn means the situation changed; give the model a clean slate
 	// before deciding whether to nudge.
@@ -196,12 +195,19 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 		cfg.ModelContextLimit = s.emergencyFloor
 	}
 
+	// Run sizingNodes once inside ProcessTurn, applying the provider token floor
+	// before emergency-truncate and nudge-inject read TokenCount.
+	tokens := 0
 	res := noa.ProcessTurn(noa.ProcessTurnInput{
-		Messages:   cores,
-		State:      s.state,
-		Config:     cfg,
-		TokenCount: tokens,
+		Messages: cores,
+		State:    s.state,
+		Config:   cfg,
+		ResolveTokenCount: func(est int) int {
+			tokens = s.applyProviderTokenFloor(est)
+			return tokens
+		},
 	})
+	s.lastTokenCount = tokens
 	s.state = res.State
 	s.sidecar = sc
 	s.lastTruncatedCount = res.TruncatedCount
@@ -221,8 +227,8 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	view = deferSynthetic(view, sc)
 	s.lastView = view
 
-	out := Reassemble(view, msgs, sc, ReassembleOptions{State: &s.state, Tag: true})
-	s.lastSentTokens = estimateMessages(out)
+	out := reassemble(view, msgs, sc, ReassembleOptions{State: &s.state, Tag: true}, true)
+	s.lastSentTokens = compaction.EstimateTokens(out)
 	return out
 }
 
@@ -329,8 +335,7 @@ func lastAssistantCalledCompress(msgs []llm.Message) bool {
 // means the estimate is MISSING real tokens, so the safe response is to raise
 // to the provider's number, never to discard it as "drift". Callers hold the
 // lock.
-func (s *Session) resolveTokenCount(cores []noa.CoreMessage) int {
-	est := estimateProjectedTokens(cores, s.state, s.cfg)
+func (s *Session) applyProviderTokenFloor(est int) int {
 	p := s.providerTokens
 	if p <= 0 {
 		return est
@@ -343,6 +348,10 @@ func (s *Session) resolveTokenCount(cores []noa.CoreMessage) int {
 		return est
 	}
 	return max(est, p)
+}
+
+func (s *Session) resolveTokenCount(cores []noa.CoreMessage) int {
+	return s.applyProviderTokenFloor(estimateProjectedTokens(cores, s.state, s.cfg))
 }
 
 // estimateProjectedTokens sizes the view that will actually be SENT: the pruned

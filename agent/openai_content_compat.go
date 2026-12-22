@@ -120,7 +120,49 @@ func (b *openAIContentJSONBody) Close() error {
 // "message" for a complete reply and "delta" for one SSE frame. Other fields
 // are kept verbatim as json.RawMessage, so tool calls, finish_reason and usage
 // survive a frame that previously failed to decode.
+// mayHaveArrayContent does a zero-allocation byte check for `"content": [` (with
+// optional JSON whitespace) before falling back to map-based JSON decoding.
+// Unicode-escaped key fragments fall through safely so decoding stays exact.
+func mayHaveArrayContent(raw []byte) bool {
+	if bytes.Contains(raw, []byte(`\u0063`)) ||
+		bytes.Contains(raw, []byte(`\u006f`)) ||
+		bytes.Contains(raw, []byte(`\u006e`)) ||
+		bytes.Contains(raw, []byte(`\u0074`)) ||
+		bytes.Contains(raw, []byte(`\u0065`)) {
+		return true
+	}
+	needle := []byte(`"content"`)
+	offset := 0
+	for {
+		idx := bytes.Index(raw[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		i := offset + idx + len(needle)
+		for i < len(raw) && isJSONSpace(raw[i]) {
+			i++
+		}
+		if i < len(raw) && raw[i] == ':' {
+			i++
+			for i < len(raw) && isJSONSpace(raw[i]) {
+				i++
+			}
+			if i < len(raw) && raw[i] == '[' {
+				return true
+			}
+		}
+		offset += idx + len(needle)
+	}
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 func normalizeOpenAIContentJSON(raw []byte, container string) ([]byte, bool) {
+	if !mayHaveArrayContent(raw) {
+		return raw, false
+	}
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return raw, false
@@ -242,34 +284,57 @@ func transformOpenAISSEDataLines(lines [][]byte) []byte {
 	if len(lines) == 0 {
 		return nil
 	}
+	if len(lines) == 1 {
+		line := lines[0]
+		body := bytes.TrimRight(line, "\r\n")
+		if !bytes.HasPrefix(body, []byte("data:")) {
+			return line
+		}
+		value := body[len("data:"):]
+		if len(value) > 0 && value[0] == ' ' {
+			value = value[1:]
+		}
+		trimmed := bytes.TrimSpace(value)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
+			return line
+		}
+		normalized, changed := normalizeOpenAIContentJSON(trimmed, "delta")
+		if !changed {
+			return line
+		}
+		eol := sseLineEOL(line)
+		out := make([]byte, 0, len("data: ")+len(normalized)+len(eol))
+		out = append(out, "data: "...)
+		out = append(out, normalized...)
+		out = append(out, eol...)
+		return out
+	}
 	joined := bytes.Join(lines, nil)
-	var payloads []string
+	var payloadBuf bytes.Buffer
 	var eol []byte
+	dataCount := 0
 	for _, line := range lines {
 		body := bytes.TrimRight(line, "\r\n")
 		if !bytes.HasPrefix(body, []byte("data:")) {
 			continue
 		}
 		if eol == nil {
-			switch {
-			case bytes.HasSuffix(line, []byte("\r\n")):
-				eol = []byte("\r\n")
-			case bytes.HasSuffix(line, []byte("\n")):
-				eol = []byte("\n")
-			default:
-				eol = []byte("\n")
-			}
+			eol = sseLineEOL(line)
 		}
 		value := body[len("data:"):]
 		if len(value) > 0 && value[0] == ' ' {
 			value = value[1:]
 		}
-		payloads = append(payloads, string(value))
+		if dataCount > 0 {
+			payloadBuf.WriteByte('\n')
+		}
+		payloadBuf.Write(value)
+		dataCount++
 	}
-	if len(payloads) == 0 {
+	if dataCount == 0 {
 		return joined
 	}
-	trimmed := bytes.TrimSpace([]byte(strings.Join(payloads, "\n")))
+	trimmed := bytes.TrimSpace(payloadBuf.Bytes())
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
 		return joined
 	}
@@ -277,15 +342,31 @@ func transformOpenAISSEDataLines(lines [][]byte) []byte {
 	if !changed {
 		return joined
 	}
-	return bytes.Join([][]byte{[]byte("data: "), normalized, eol}, nil)
+	out := make([]byte, 0, len("data: ")+len(normalized)+len(eol))
+	out = append(out, "data: "...)
+	out = append(out, normalized...)
+	out = append(out, eol...)
+	return out
+}
+
+func sseLineEOL(line []byte) []byte {
+	switch {
+	case bytes.HasSuffix(line, []byte("\r\n")):
+		return []byte("\r\n")
+	case bytes.HasSuffix(line, []byte("\n")):
+		return []byte("\n")
+	default:
+		return []byte("\n")
+	}
 }
 
 // openAIContentSSEBody transforms SSE events while keeping streaming
 // incremental and memory bounded. Non-data lines pass through immediately;
 // data lines of the current event are held up to maxEventBytes (each line up
 // to maxLineBytes), normalized together at the blank line, and emitted. An
-// incomplete final line without a newline is discarded like Norma's SSE
-// scanner.
+// incomplete final line without '\n' is discarded, while completed '\n'-terminated
+// data lines buffered without a trailing blank line are flushed at io.EOF —
+// matching Norma's sse.go:43-48.
 type openAIContentSSEBody struct {
 	rc            io.ReadCloser
 	br            *bufio.Reader
@@ -325,7 +406,8 @@ func (b *openAIContentSSEBody) readLine() ([]byte, error) {
 		}
 		if err != nil {
 			if err == io.EOF {
-				// Norma's SSE scanner drops a final line without a newline.
+				// Norma's SSE scanner discards a final line without '\n' and
+				// only emits previously completed data lines (flushed in Read).
 				return nil, io.EOF
 			}
 			return nil, err

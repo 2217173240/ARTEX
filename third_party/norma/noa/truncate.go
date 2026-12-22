@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Truncation defaults. These bound how much of a large tool result survives;
@@ -88,7 +89,7 @@ func TruncateLargeToolOutputs(msgs []CoreMessage, tokenCount int, cfg Config, co
 			break
 		}
 		orig := out[c.idx].Text
-		if len([]rune(orig)) <= truncateKeepPrefixChars+truncateKeepSuffixChars {
+		if utf8.RuneCountInString(orig) <= truncateKeepPrefixChars+truncateKeepSuffixChars {
 			continue
 		}
 		replaced := truncateBody(orig, c.tokens)
@@ -106,11 +107,18 @@ func TruncateLargeToolOutputs(msgs []CoreMessage, tokenCount int, cfg Config, co
 
 // truncateBody keeps the head and tail around a marker naming the original size.
 func truncateBody(s string, tokens int) string {
-	r := []rune(s)
-	head := string(r[:truncateKeepPrefixChars])
-	tail := string(r[len(r)-truncateKeepSuffixChars:])
+	headEnd := 0
+	for n := 0; n < truncateKeepPrefixChars && headEnd < len(s); n++ {
+		_, size := utf8.DecodeRuneInString(s[headEnd:])
+		headEnd += size
+	}
+	tailStart := len(s)
+	for n := 0; n < truncateKeepSuffixChars && tailStart > 0; n++ {
+		_, size := utf8.DecodeLastRuneInString(s[:tailStart])
+		tailStart -= size
+	}
 	return fmt.Sprintf("%s\n\n...%s — original ~%d tokens]...\n\n%s",
-		head, TruncationMarker, tokens, tail)
+		s[:headEnd], TruncationMarker, tokens, s[tailStart:])
 }
 
 // emergencyTruncateNode is the pipeline stage wrapper.

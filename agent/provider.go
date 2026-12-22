@@ -403,7 +403,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if readErr != nil {
 		return resp, nil
 	}
-	if IsQuotaExhaustedMessage(string(body)) {
+	if llm.NewHTTPError("", http.StatusTooManyRequests, body).Kind == llm.KindQuotaExhausted {
 		resp.StatusCode = http.StatusPaymentRequired
 		resp.Status = "402 Payment Required"
 	}
@@ -422,11 +422,14 @@ func requestBodySnapshot(req *http.Request) string {
 		return ""
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(rc)
-	if err != nil {
+	var sb strings.Builder
+	if req.ContentLength > 0 {
+		sb.Grow(int(req.ContentLength))
+	}
+	if _, err := io.Copy(&sb, rc); err != nil {
 		return ""
 	}
-	return string(b)
+	return sb.String()
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {

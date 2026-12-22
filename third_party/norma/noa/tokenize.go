@@ -1,6 +1,9 @@
 package noa
 
-import "math"
+import (
+	"math"
+	"unicode/utf8"
+)
 
 // TokenCountFn estimates a text's token cost. Injected so the host can supply a
 // real tokenizer; DefaultCountTokens is the built-in approximation.
@@ -30,7 +33,7 @@ func DefaultCountTokens(text string) int {
 }
 
 // EstimateTokensFast skips the CJK scan; used where a rough figure suffices.
-func EstimateTokensFast(text string) int { return ceilDiv(len([]rune(text)), 4) }
+func EstimateTokensFast(text string) int { return ceilDiv(utf8.RuneCountInString(text), 4) }
 
 // CountMessageTokens is the per-message cost under a given counter.
 func CountMessageTokens(m CoreMessage, count TokenCountFn) int {

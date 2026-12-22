@@ -851,7 +851,7 @@ func (b *toolStreamBuffer) closeLegacy() *llm.ContentBlock {
 	if b.legacy == nil {
 		return nil
 	}
-	block := b.legacy.dispatchBlock(b.acc.Message().ToolUses()[b.legacy.ordinal])
+	block := b.legacy.dispatchBlock(b.acc.ToolBlockAt(b.legacy.ordinal))
 	b.legacy = nil
 	return &block
 }
@@ -1034,6 +1034,9 @@ func jsonValid(s string) bool {
 			depth++
 		case '}', ']':
 			depth--
+			if depth < 0 {
+				return false
+			}
 		}
 	}
 	return depth == 0 && !inStr

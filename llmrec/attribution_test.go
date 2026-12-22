@@ -3,11 +3,11 @@ package llmrec
 import (
 	"context"
 	"fmt"
-	"os"
 	"strconv"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testpg"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
@@ -58,10 +58,7 @@ func TestExplicitTaskOwnerProvenance(t *testing.T) {
 }
 
 func TestAttributionLateBodiesRespectTaskLifecycle(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
-	}
+	dsn := testpg.RequireDSN(t)
 	pg, err := db.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -165,10 +162,7 @@ func TestAttributionLateBodiesRespectTaskLifecycle(t *testing.T) {
 }
 
 func TestAttributionRealProviderCanceledCalls(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
-	}
+	dsn := testpg.RequireDSN(t)
 	pg, err := db.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
