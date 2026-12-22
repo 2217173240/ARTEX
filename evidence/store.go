@@ -439,40 +439,60 @@ func (s *Store) InstallSnapshots(ctx context.Context, snapshots []db.TrafficEvid
 	return s.WithInstalledSnapshots(ctx, snapshots, source, func() error { return nil })
 }
 
+// VerifySnapshotMetadata checks each snapshot's content-addressed metadata ID
+// before acquiring storage locks or mutating on-disk files.
+func VerifySnapshotMetadata(snapshots []db.TrafficEvidenceSnapshot) error {
+	for _, v := range snapshots {
+		if v.ID != db.TrafficSnapshotID(v) {
+			return errors.New("归档证据快照元数据哈希不匹配")
+		}
+	}
+	return nil
+}
+
+// InstallSnapshotBodies installs and verifies archived evidence bodies on disk.
+// Callers MUST hold findingEvidenceLockKey until the referencing SQL metadata is committed.
+func (s *Store) InstallSnapshotBodies(snapshots []db.TrafficEvidenceSnapshot, source string) error {
+	if err := VerifySnapshotMetadata(snapshots); err != nil {
+		return err
+	}
+	seen := make(map[blobKey]struct{}, len(snapshots)*2)
+	for _, v := range snapshots {
+		for _, body := range []struct {
+			hash   string
+			length int64
+		}{{v.ReqHash, v.ReqLen}, {v.RespHash, v.RespLen}} {
+			key := blobKey{hash: body.hash, length: body.length}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			if err := func() error {
+				path, err := hashPath(source, body.hash)
+				if err != nil {
+					return err
+				}
+				f, err := openRegularFile(path)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				_, err = s.writeBodySeen(f, body.length, body.hash, seen)
+				return err
+			}(); err != nil {
+				return err
+			}
+			seen[key] = struct{}{}
+		}
+	}
+	return nil
+}
+
 // WithInstalledSnapshots pins installed bodies until the metadata restore finishes.
-// The callback must not acquire another evidence advisory lock.
+// The callback must not acquire another evidence or schema advisory lock.
 func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string, restore func() error) error {
 	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error {
-		seen := make(map[blobKey]struct{}, len(snapshots)*2)
-		for _, v := range snapshots {
-			if v.ID != db.TrafficSnapshotID(v) {
-				return errors.New("归档证据快照元数据哈希不匹配")
-			}
-			for _, body := range []struct {
-				hash   string
-				length int64
-			}{{v.ReqHash, v.ReqLen}, {v.RespHash, v.RespLen}} {
-				key := blobKey{hash: body.hash, length: body.length}
-				if _, ok := seen[key]; ok {
-					continue
-				}
-				if err := func() error {
-					path, err := hashPath(source, body.hash)
-					if err != nil {
-						return err
-					}
-					f, err := openRegularFile(path)
-					if err != nil {
-						return err
-					}
-					defer f.Close()
-					_, err = s.writeBodySeen(f, body.length, body.hash, seen)
-					return err
-				}(); err != nil {
-					return err
-				}
-				seen[key] = struct{}{}
-			}
+		if err := s.InstallSnapshotBodies(snapshots, source); err != nil {
+			return err
 		}
 		return restore()
 	})

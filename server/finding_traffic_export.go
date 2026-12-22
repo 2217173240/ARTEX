@@ -39,7 +39,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 		if err != nil {
 			return err
 		}
-		if _, err = io.WriteString(w, report.SingleFindingMarkdown(f, now)); err != nil {
+		if err = report.WriteSingleFindingMarkdown(w, f, now); err != nil {
 			return err
 		}
 		for _, b := range f.TrafficBindings {

@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -162,7 +163,7 @@ WHERE id=$1`, archiveID, ArchiveReady, archivePath, sha256, originalSize, compre
 // idempotent for accounting/traffic retry scenarios and returns non-fatal
 // warnings for global objects that intentionally are not recreated.
 func (d *DB) RestoreTaskArchive(archiveID int64, snapshot *TaskArchiveSnapshot, remainingTimeoutSeconds int64) ([]string, error) {
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, nil)
+	return d.restoreTaskArchive(context.Background(), archiveID, snapshot, remainingTimeoutSeconds, nil, nil)
 }
 
 // RestoreTaskArchiveWithLLMRecords restores a v2 package whose heavyweight LLM
@@ -176,14 +177,34 @@ func (d *DB) RestoreTaskArchiveWithLLMRecords(
 	if llmRecords == nil {
 		return nil, errors.New("nil streamed LLM record reader")
 	}
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, llmRecords)
+	return d.restoreTaskArchive(context.Background(), archiveID, snapshot, remainingTimeoutSeconds, llmRecords, nil)
 }
 
-func (d *DB) restoreTaskArchive(
+// RestoreTaskArchiveWithEvidence coordinates schemaMigrationLockKey (rank 1)
+// and findingEvidenceLockKey (rank 2) inside a single transaction so evidence
+// bodies are installed and pinned until metadata commits without inverting lock
+// order or holding two connections simultaneously.
+func (d *DB) RestoreTaskArchiveWithEvidence(
+	ctx context.Context,
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
 	remainingTimeoutSeconds int64,
 	llmRecords io.Reader,
+	installEvidence func() error,
+) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return d.restoreTaskArchive(ctx, archiveID, snapshot, remainingTimeoutSeconds, llmRecords, installEvidence)
+}
+
+func (d *DB) restoreTaskArchive(
+	ctx context.Context,
+	archiveID int64,
+	snapshot *TaskArchiveSnapshot,
+	remainingTimeoutSeconds int64,
+	llmRecords io.Reader,
+	installEvidence func() error,
 ) ([]string, error) {
 	if snapshot == nil || !IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return nil, ErrTaskArchiveFormatMismatch
@@ -197,13 +218,21 @@ func (d *DB) restoreTaskArchive(
 	if streamedLLMRecords != "" && llmRecords == nil {
 		return nil, fmt.Errorf("%w: streamed LLM records are missing", ErrTaskArchiveFormatMismatch)
 	}
-	tx, err := d.Begin()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return nil, err
+	}
+	if installEvidence != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, findingEvidenceLockKey); err != nil {
+			return nil, err
+		}
+		if err := installEvidence(); err != nil {
+			return nil, err
+		}
 	}
 	var taskID, expID int64
 	var state string

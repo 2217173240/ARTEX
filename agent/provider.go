@@ -335,13 +335,6 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	return wrapCallTimeout(prov, c), nil
 }
 
-// IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
-// billing, credit, quota, or account/plan usage-limit exhaustion signals.
-// Generic 429/rate-limit text, authentication failures, network errors, and
-// server failures are excluded. The semantics live in the Norma error boundary
-// (llm.IsQuotaExhaustedText) so the transport and the typed classifier agree.
-func IsQuotaExhaustedMessage(message string) bool { return llm.IsQuotaExhaustedText(message) }
-
 // IsQuotaExhaustedError classifies a model-call error: a typed *llm.APIError
 // is decided by its structured kind; other errors use the shared fallback.
 func IsQuotaExhaustedError(err error) bool {
