@@ -38,7 +38,6 @@ func jsonResult(v any) (actool.Result, error) {
 // withheld, routed via SearchExtraTools/ExecuteExtraTool). Per-agent binding still
 // decides who actually sees any of them.
 //
-//nolint:unused // used as the hostTools provider in wireAgentAugment
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string, map[string]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
@@ -185,12 +184,12 @@ func (s *Server) toolListTasks() actool.CoreTool {
 		"列出所有任务(id/描述/目标/状态/运行时长/父任务/LLM 配置)，编排 agent 用它掌握全局、看哪些任务卡太久、各自用哪个 LLM。运行时长：运行中=创建→现在，终态=创建→最后活动(秒)。llm_profile：任务 planner/worker 用的配置名，(激活配置)=跟随全局激活。",
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
-			lastAct := map[int64]int64{}
+			metrics := map[int64]db.TaskListMetrics{}
 			// id -> name to resolve each task's pinned LLM profile.
 			profName := map[int64]string{}
 			if pg := s.m.PG(); pg != nil {
-				if la, err := pg.LastActivityAll(); err == nil {
-					lastAct = la
+				if m, err := pg.TaskListMetricsAll(); err == nil {
+					metrics = m
 				}
 				if profs, err := pg.ListProfiles(); err == nil {
 					for _, p := range profs {
@@ -201,7 +200,7 @@ func (s *Server) toolListTasks() actool.CoreTool {
 			out := make([]map[string]any, 0)
 			for _, t := range s.m.List() {
 				status := s.resolvedTaskStatus(t)
-				end := lastAct[t.ExpID]
+				end := metrics[t.ExpID].LastActivity
 				if live := s.engine.LastActivity(t.ID); live > end {
 					end = live
 				}

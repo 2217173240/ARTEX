@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2012,6 +2013,17 @@ func (s *Server) llmHost() string {
 	return ""
 }
 
+func formatTargetURL(scheme, host string, port int) string {
+	cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+		if strings.Contains(cleanHost, ":") {
+			return scheme + "://[" + cleanHost + "]"
+		}
+		return scheme + "://" + cleanHost
+	}
+	return scheme + "://" + net.JoinHostPort(cleanHost, strconv.Itoa(port))
+}
+
 func (s *Server) seed(t *Task, text string) {
 	scheme, host, port, ok := parseTarget(text)
 	if !ok {
@@ -2031,10 +2043,7 @@ func (s *Server) seed(t *Task, text string) {
 		return
 	}
 
-	u := scheme + "://" + host
-	if !(scheme == "https" && port == 443) && !(scheme == "http" && port == 80) {
-		u += ":" + strconv.Itoa(port)
-	}
+	u := formatTargetURL(scheme, host, port)
 	var rootID int64
 	if as := s.m.Assets(); as != nil {
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -3304,21 +3313,22 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	send := func(l LogLine) {
-		b, _ := json.Marshal(l)
-		sendRaw(b)
-	}
 	lifecycle := s.lifecycleCtx()
 	serverDone := lifecycle.Done()
 	lines, cursor := logSink.recent(since, 1000)
-	for _, l := range lines {
-		if lifecycle.Err() != nil {
-			return
+	if len(lines) > 0 {
+		var replayBuf bytes.Buffer
+		for _, l := range lines {
+			if lifecycle.Err() != nil {
+				return
+			}
+			if !authorized(false) {
+				return
+			}
+			b, _ := json.Marshal(l)
+			fmt.Fprintf(&replayBuf, "data: %s\n\n", b)
 		}
-		if !authorized(false) {
-			return
-		}
-		send(l)
+		_, _ = w.Write(replayBuf.Bytes())
 	}
 	if cursor > since {
 		since = cursor
@@ -3411,10 +3421,6 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", id, b)
 		flusher.Flush()
 	}
-	sendSSE := func(a db.Activity) {
-		b, _ := json.Marshal(activityDTO(a))
-		sendRawSSE(a.ID, b)
-	}
 
 	// Compensate the DB backlog after `since` in batches until caught up. This is the
 	// gap between the history snapshot and the live tail — NOT the first-page history
@@ -3426,6 +3432,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	lifecycle := s.lifecycleCtx()
 	serverDone := lifecycle.Done()
 	const replayBatch = 500
+	var replayBuf bytes.Buffer
 	for {
 		if lifecycle.Err() != nil {
 			return
@@ -3438,14 +3445,20 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
 			return
 		}
-		for _, a := range items {
-			if lifecycle.Err() != nil {
-				return
+		if len(items) > 0 {
+			replayBuf.Reset()
+			for _, a := range items {
+				if lifecycle.Err() != nil {
+					return
+				}
+				if !authorized(false) {
+					return
+				}
+				b, _ := json.Marshal(activityDTO(a))
+				fmt.Fprintf(&replayBuf, "id: %d\ndata: %s\n\n", a.ID, b)
 			}
-			if !authorized(false) {
-				return
-			}
-			sendSSE(a)
+			_, _ = w.Write(replayBuf.Bytes())
+			flusher.Flush()
 		}
 		if cursor > since {
 			since = cursor
@@ -3454,7 +3467,6 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	flusher.Flush()
 
 	ctx := r.Context()
 	for {
