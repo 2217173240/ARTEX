@@ -8,6 +8,7 @@ import (
 	"iter"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 type openaiProvider struct{ cfg Config }
@@ -22,6 +23,54 @@ type oaMessage struct {
 	// Parts carries multimodal content (images). When set, Content is emitted as
 	// an array of parts instead of a bare string. See MarshalJSON.
 	Parts []oaContentPart `json:"-"`
+}
+
+// oaPlainMessage matches oaMessage's string-content wire format without a
+// MarshalJSON method, avoiding per-message reflection/buffer overhead on
+// text-only histories (zero images).
+type oaPlainMessage struct {
+	Role             string       `json:"role"`
+	Content          string       `json:"content"`
+	ReasoningContent string       `json:"reasoning_content,omitempty"`
+	ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string       `json:"tool_call_id,omitempty"`
+}
+
+type oaPlainReq struct {
+	Model               string           `json:"model"`
+	Messages            []oaPlainMessage `json:"messages"`
+	Tools               []oaTool         `json:"tools,omitempty"`
+	MaxTokens           int              `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int              `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64         `json:"temperature,omitempty"`
+	Stop                []string         `json:"stop,omitempty"`
+	Thinking            *oaThinking      `json:"thinking,omitempty"`
+	ReasoningEffort     string           `json:"reasoning_effort,omitempty"`
+	Stream              bool             `json:"stream"`
+	StreamOptions       *oaStreamOpts    `json:"stream_options,omitempty"`
+}
+
+func hasOpenAIImageParts(msgs []oaMessage) bool {
+	for i := range msgs {
+		if len(msgs[i].Parts) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func toOpenAIPlainMessages(msgs []oaMessage) []oaPlainMessage {
+	plain := make([]oaPlainMessage, len(msgs))
+	for i, m := range msgs {
+		plain[i] = oaPlainMessage{
+			Role:             m.Role,
+			Content:          m.Content,
+			ReasoningContent: m.ReasoningContent,
+			ToolCalls:        m.ToolCalls,
+			ToolCallID:       m.ToolCallID,
+		}
+	}
+	return plain
 }
 
 // oaContentPart is one element of a multimodal content array.
@@ -242,50 +291,125 @@ const reasoningElidedPlaceholder = "(reasoning elided by context compaction)"
 // input messages and their tool-call slices are preserved; repairs affect only
 // the outgoing copy.
 func sanitizeOpenAIMessages(msgs []oaMessage, thinking bool) []oaMessage {
-	msgs = append([]oaMessage(nil), msgs...)
 	// Only contiguous tool messages after this assistant can answer its calls.
 	// A result beyond another user/assistant turn (or in an earlier exchange)
 	// does not make a call valid, even when the ID occurs elsewhere in history.
-	acceptedResults := make(map[int]bool)
+	var acceptedResults map[int]bool
+	var pending, answered map[string]bool
+	var outMsgs []oaMessage
+	cloneMsgs := func() {
+		if outMsgs == nil {
+			outMsgs = append([]oaMessage(nil), msgs...)
+		}
+	}
+	hasUnacceptedTool := false
+	acceptedCount := 0
+	totalTools := 0
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			totalTools++
+		}
+	}
 	for i := range msgs {
 		if msgs[i].Role != "assistant" || len(msgs[i].ToolCalls) == 0 {
 			continue
 		}
-		pending := make(map[string]bool)
-		for _, tc := range msgs[i].ToolCalls {
-			if tc.ID != "" {
-				pending[tc.ID] = true
+		tcs := msgs[i].ToolCalls
+		var keptCount int
+		if len(tcs) == 1 {
+			// Common single-call fast path: zero map allocations.
+			id := tcs[0].ID
+			matched := false
+			if id != "" {
+				for j := i + 1; j < len(msgs) && msgs[j].Role == "tool"; j++ {
+					if msgs[j].ToolCallID == id {
+						if acceptedResults == nil {
+							acceptedResults = make(map[int]bool, totalTools)
+						}
+						if !acceptedResults[j] {
+							acceptedResults[j] = true
+							acceptedCount++
+						}
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				keptCount = 1
+			} else {
+				cloneMsgs()
+				outMsgs[i].ToolCalls = nil
+				keptCount = 0
+			}
+		} else {
+			if pending == nil {
+				pending = make(map[string]bool, len(tcs))
+				answered = make(map[string]bool, len(tcs))
+			} else {
+				clear(pending)
+				clear(answered)
+			}
+			for _, tc := range tcs {
+				if tc.ID != "" {
+					pending[tc.ID] = true
+				}
+			}
+			for j := i + 1; j < len(msgs) && msgs[j].Role == "tool"; j++ {
+				id := msgs[j].ToolCallID
+				if pending[id] {
+					answered[id] = true
+					if acceptedResults == nil {
+						acceptedResults = make(map[int]bool, totalTools)
+					}
+					if !acceptedResults[j] {
+						acceptedResults[j] = true
+						acceptedCount++
+					}
+					delete(pending, id)
+				}
+			}
+			if len(answered) == len(tcs) {
+				// All distinct IDs answered; keep slice as-is (no duplicate IDs).
+				keptCount = len(tcs)
+			} else {
+				kept := make([]oaToolCall, 0, len(answered))
+				for _, tc := range tcs {
+					if answered[tc.ID] {
+						kept = append(kept, tc)
+						delete(answered, tc.ID)
+					}
+				}
+				cloneMsgs()
+				outMsgs[i].ToolCalls = kept
+				keptCount = len(kept)
 			}
 		}
-		answered := make(map[string]bool)
-		for j := i + 1; j < len(msgs) && msgs[j].Role == "tool"; j++ {
-			id := msgs[j].ToolCallID
-			if pending[id] {
-				answered[id] = true
-				acceptedResults[j] = true
-				delete(pending, id)
-			}
-		}
-		kept := make([]oaToolCall, 0, len(answered))
-		for _, tc := range msgs[i].ToolCalls {
-			if answered[tc.ID] {
-				kept = append(kept, tc)
-				delete(answered, tc.ID)
-			}
-		}
-		msgs[i].ToolCalls = kept
-		if thinking && len(kept) > 0 && msgs[i].ReasoningContent == "" {
-			msgs[i].ReasoningContent = reasoningElidedPlaceholder
+		if thinking && keptCount > 0 && msgs[i].ReasoningContent == "" {
+			cloneMsgs()
+			outMsgs[i].ReasoningContent = reasoningElidedPlaceholder
 		}
 		// An assistant message must carry content or tool_calls; a turn emptied by
 		// the drop above would serialize to a bare {"role":"assistant"} and 400.
-		if msgs[i].Content == "" && len(msgs[i].ToolCalls) == 0 {
-			msgs[i].Content = "…"
+		if msgs[i].Content == "" && keptCount == 0 {
+			cloneMsgs()
+			outMsgs[i].Content = "…"
 		}
 	}
+	hasUnacceptedTool = acceptedCount < totalTools
+	if !hasUnacceptedTool {
+		if outMsgs != nil {
+			return outMsgs
+		}
+		return msgs
+	}
+	src := msgs
+	if outMsgs != nil {
+		src = outMsgs
+	}
 	// Drop orphaned, out-of-order, duplicate and empty-ID results.
-	out := make([]oaMessage, 0, len(msgs))
-	for i, m := range msgs {
+	out := make([]oaMessage, 0, len(src)-(totalTools-acceptedCount))
+	for i, m := range src {
 		if m.Role == "tool" && !acceptedResults[i] {
 			continue
 		}
@@ -315,13 +439,27 @@ func oaImagePart(b ContentBlock) *oaContentPart {
 }
 
 func flattenText(blocks []ContentBlock) string {
+	var first string
+	hasFirst := false
 	var s strings.Builder
 	for _, b := range blocks {
-		if b.Type == BlockText {
-			s.WriteString(b.Text)
+		if b.Type != BlockText {
+			continue
 		}
+		if !hasFirst {
+			first = b.Text
+			hasFirst = true
+			continue
+		}
+		if s.Len() == 0 {
+			s.WriteString(first)
+		}
+		s.WriteString(b.Text)
 	}
-	return s.String()
+	if s.Len() > 0 {
+		return s.String()
+	}
+	return first
 }
 
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
@@ -369,6 +507,21 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 		ot.Function.Description = t.Description
 		ot.Function.Parameters = t.InputSchema
 		body.Tools = append(body.Tools, ot)
+	}
+	if !hasOpenAIImageParts(msgs) {
+		return json.Marshal(oaPlainReq{
+			Model:               body.Model,
+			Messages:            toOpenAIPlainMessages(msgs),
+			Tools:               body.Tools,
+			MaxTokens:           body.MaxTokens,
+			MaxCompletionTokens: body.MaxCompletionTokens,
+			Temperature:         body.Temperature,
+			Stop:                body.Stop,
+			Thinking:            body.Thinking,
+			ReasoningEffort:     body.ReasoningEffort,
+			Stream:              body.Stream,
+			StreamOptions:       body.StreamOptions,
+		})
 	}
 	return json.Marshal(body)
 }
@@ -584,7 +737,14 @@ func truncate(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "…"
+	if max <= 0 {
+		return "…"
+	}
+	end := max
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "…"
 }
 
 // pickReasoning returns the thinking text a Chat Completions payload carries,

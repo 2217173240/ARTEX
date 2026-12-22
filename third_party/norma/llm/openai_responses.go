@@ -100,11 +100,59 @@ type orTool struct {
 	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
+type orPlainInputItem struct {
+	Type      string `json:"type,omitempty"`
+	Role      string `json:"role,omitempty"`
+	Content   string `json:"content,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+	Output    string `json:"output,omitempty"`
+}
+
+type orPlainReq struct {
+	Model           string             `json:"model"`
+	Instructions    string             `json:"instructions,omitempty"`
+	Input           []orPlainInputItem `json:"input"`
+	Tools           []orTool           `json:"tools,omitempty"`
+	MaxOutputTokens int                `json:"max_output_tokens,omitempty"`
+	Reasoning       *orReasoning       `json:"reasoning,omitempty"`
+	Temperature     *float64           `json:"temperature,omitempty"`
+	Stream          bool               `json:"stream"`
+	Store           bool               `json:"store"`
+}
+
+func hasORImageParts(items []orInputItem) bool {
+	for i := range items {
+		if len(items[i].Parts) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func toORPlainItems(items []orInputItem) []orPlainInputItem {
+	out := make([]orPlainInputItem, len(items))
+	for i, it := range items {
+		out[i] = orPlainInputItem{
+			Type:      it.Type,
+			Role:      it.Role,
+			Content:   it.Content,
+			CallID:    it.CallID,
+			Name:      it.Name,
+			Arguments: it.Arguments,
+			Output:    it.Output,
+		}
+	}
+	return out
+}
+
 func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
+	items := toResponsesInput(req.Messages)
 	body := orReq{
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
-		Input:           toResponsesInput(req.Messages),
+		Input:           items,
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
 		Stream:          stream,
@@ -118,6 +166,19 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	}
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})
+	}
+	if !hasORImageParts(items) {
+		return json.Marshal(orPlainReq{
+			Model:           body.Model,
+			Instructions:    body.Instructions,
+			Input:           toORPlainItems(items),
+			Tools:           body.Tools,
+			MaxOutputTokens: body.MaxOutputTokens,
+			Reasoning:       body.Reasoning,
+			Temperature:     body.Temperature,
+			Stream:          body.Stream,
+			Store:           body.Store,
+		})
 	}
 	return json.Marshal(body)
 }

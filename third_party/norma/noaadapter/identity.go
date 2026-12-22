@@ -9,9 +9,28 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"sync"
 
 	"github.com/Autumn-27/norma/noa"
 )
+
+type sha256Scratch struct {
+	h   hash.Hash
+	buf [4096]byte
+}
+
+var sha256ScratchPool = sync.Pool{
+	New: func() any { return &sha256Scratch{h: sha256.New()} },
+}
+
+func (s *sha256Scratch) writeString(str string) {
+	for len(str) > 0 {
+		n := copy(s.buf[:], str)
+		_, _ = s.h.Write(s.buf[:n])
+		str = str[n:]
+	}
+}
 
 // DeriveMessageID computes a message's stable identity.
 //
@@ -23,9 +42,24 @@ import (
 // text must already have any ref tag stripped. A tag inside the hash would make
 // the id change every time the tag is re-rendered, which is every turn.
 func DeriveMessageID(role noa.Role, ct noa.ContentType, text, toolCallID, toolName string) string {
-	seed := string(role) + "|" + string(ct) + "|" + toolCallID + "|" + toolName + "|" + text
-	sum := sha256.Sum256([]byte(seed))
-	return "h_" + hex.EncodeToString(sum[:])[:16]
+	sc := sha256ScratchPool.Get().(*sha256Scratch)
+	sc.h.Reset()
+	sc.writeString(string(role))
+	sc.writeString("|")
+	sc.writeString(string(ct))
+	sc.writeString("|")
+	sc.writeString(toolCallID)
+	sc.writeString("|")
+	sc.writeString(toolName)
+	sc.writeString("|")
+	sc.writeString(text)
+	var sum [sha256.Size]byte
+	sc.h.Sum(sum[:0])
+	sha256ScratchPool.Put(sc)
+	var out [2 + 16]byte
+	out[0], out[1] = 'h', '_'
+	hex.Encode(out[2:], sum[:8])
+	return string(out[:])
 }
 
 // ClusterCounter disambiguates messages that hash identically.

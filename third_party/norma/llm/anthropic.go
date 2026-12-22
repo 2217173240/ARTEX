@@ -377,23 +377,47 @@ func (u anthropicUsage) norm() Usage {
 // enabled keeps its thinking block — that is valid content and must be
 // replayed.)
 func filterThinkingBlocks(msgs []Message, thinkingEnabled bool) []Message {
-	out := make([]Message, 0, len(msgs))
-	for _, m := range msgs {
+	var out []Message
+	for i, m := range msgs {
 		content := m.Content
 		if !thinkingEnabled {
-			filtered := make([]ContentBlock, 0, len(content))
-			for _, b := range content {
-				if b.Type != BlockThinking {
+			var filtered []ContentBlock
+			for j, b := range content {
+				if b.Type == BlockThinking {
+					if filtered == nil {
+						filtered = make([]ContentBlock, j, len(content)-1)
+						copy(filtered, content[:j])
+					}
+					continue
+				}
+				if filtered != nil {
 					filtered = append(filtered, b)
 				}
 			}
-			content = filtered
+			if filtered != nil {
+				content = filtered
+			}
 		}
 		if len(content) == 0 {
+			if out == nil {
+				out = make([]Message, i, len(msgs)-1)
+				copy(out, msgs[:i])
+			}
 			continue // empty content array is rejected by Anthropic — drop it
 		}
-		m.Content = stripThoughtSignatures(content)
-		out = append(out, m)
+		stripped := stripThoughtSignatures(content)
+		changed := len(stripped) != len(m.Content) || (len(stripped) > 0 && &stripped[0] != &m.Content[0])
+		if changed && out == nil {
+			out = make([]Message, i, len(msgs))
+			copy(out, msgs[:i])
+		}
+		if out != nil {
+			m.Content = stripped
+			out = append(out, m)
+		}
+	}
+	if out == nil {
+		return msgs
 	}
 	return out
 }

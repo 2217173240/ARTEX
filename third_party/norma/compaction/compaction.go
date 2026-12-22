@@ -399,19 +399,22 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 		clearSet[id] = true
 	}
 	changed := false
-	out := append([]llm.Message(nil), msgs...)
-	for i := start; i < len(out); i++ {
+	var out []llm.Message
+	for i := start; i < len(msgs); i++ {
 		var nc []llm.ContentBlock
-		for j, b := range out[i].Content {
+		for j, b := range msgs[i].Content {
 			if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] && !isCleared(b.Content) {
 				if nc == nil {
-					nc = append([]llm.ContentBlock(nil), out[i].Content...)
+					nc = append([]llm.ContentBlock(nil), msgs[i].Content...)
 				}
 				nc[j].Content = []llm.ContentBlock{llm.TextBlock(microClearedMessage)}
 				changed = true
 			}
 		}
 		if nc != nil {
+			if out == nil {
+				out = append([]llm.Message(nil), msgs...)
+			}
 			out[i].Content = nc
 		}
 	}

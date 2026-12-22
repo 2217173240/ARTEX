@@ -43,8 +43,10 @@ func runSleep(ctx context.Context, in json.RawMessage, _ *ToolContext) (Result, 
 	if a.Seconds > 3600 {
 		a.Seconds = 3600
 	}
+	timer := time.NewTimer(time.Duration(a.Seconds) * time.Second)
+	defer timer.Stop()
 	select {
-	case <-time.After(time.Duration(a.Seconds) * time.Second):
+	case <-timer.C:
 		return Text(fmt.Sprintf("slept %ds", a.Seconds)), nil
 	case <-ctx.Done():
 		return Text("sleep interrupted"), nil

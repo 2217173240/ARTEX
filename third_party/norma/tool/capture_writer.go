@@ -55,8 +55,10 @@ func (w *captureWriter) Write(p []byte) (int, error) {
 			w.failSpill()
 		}
 	}
-	if len(w.head) < w.limit {
-		w.head = append(w.head, p[:min(len(p), w.limit-len(w.head))]...)
+	// Keep limit+1 bytes in head so trimHeadUTF8 can inspect the byte at index limit
+	// and match Capture byte-for-byte at UTF-8 rune boundaries.
+	if len(w.head) <= w.limit {
+		w.head = append(w.head, p[:min(len(p), w.limit+1-len(w.head))]...)
 	}
 	half := w.limit / 2
 	if len(p) >= half {
@@ -83,12 +85,12 @@ func (w *captureWriter) finish() string {
 					ref = rel
 				}
 			}
-			return string(w.head) + fmt.Sprintf("\n\n... <persisted-output>[Output too large: full %d bytes / %d lines.Full output saved to  %s </persisted-output>", w.total, w.newlines+1, ref)
+			return trimHeadUTF8(string(w.head), w.limit) + fmt.Sprintf("\n\n... <persisted-output>[Output too large: full %d bytes / %d lines.Full output saved to  %s </persisted-output>", w.total, w.newlines+1, ref)
 		}
 		w.failSpill()
 	}
 	if w.total <= int64(w.limit) {
 		return string(w.head)
 	}
-	return string(w.head[:w.limit/2]) + fmt.Sprintf("\n\n... [%d characters truncated] ...\n\n", w.total-int64(w.limit)) + string(w.tail)
+	return trimHeadUTF8(string(w.head), w.limit/2) + fmt.Sprintf("\n\n... [%d characters truncated] ...\n\n", w.total-int64(w.limit)) + trimTailUTF8(string(w.tail), w.limit/2)
 }
