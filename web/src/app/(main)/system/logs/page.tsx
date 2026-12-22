@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { openEventStream } from "@/lib/event-stream";
 import { useI18n } from "@/lib/i18n";
-import { appendLiveLogLines } from "@/lib/logs-dedupe";
+import { HISTORY_LOGS_MAX, LIVE_LOGS_MAX, LiveLogIndex, prependOlderLogLines } from "@/lib/logs-dedupe";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -43,6 +43,11 @@ export default function LogsPage() {
   pausedRef.current = paused;
   const pendingLogsRef = React.useRef<LogLine[]>([]);
   const rafRef = React.useRef<number | null>(null);
+  const logIndexRef = React.useRef<LiveLogIndex | null>(null);
+  if (logIndexRef.current === null) {
+    logIndexRef.current = new LiveLogIndex();
+  }
+  const logIndex = logIndexRef.current;
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -69,7 +74,13 @@ export default function LogsPage() {
       rafRef.current = null;
       const batch = pendingLogsRef.current.splice(0);
       if (!batch.length) return;
-      setLines((prev) => appendLiveLogLines(prev, batch));
+      setLines((prev) => {
+        const cap = Math.max(
+          LIVE_LOGS_MAX,
+          prev.length + batch.length > HISTORY_LOGS_MAX ? HISTORY_LOGS_MAX : prev.length,
+        );
+        return logIndex.append(prev, batch, cap);
+      });
     };
     const stream = openEventStream("/api/logs/stream?since=0", {
       onMessage: (e) => {
@@ -93,7 +104,8 @@ export default function LogsPage() {
       }
       pendingLogsRef.current = [];
     };
-  }, []);
+    // Wait until logIndex exists, keep dependency explicit.
+  }, [logIndex]);
 
   // Mark "has more" once we have any db_id in view.
   React.useEffect(() => {
@@ -106,23 +118,10 @@ export default function LogsPage() {
     try {
       const data = await api.logsHistory({ before: minDbId > 0 ? minDbId : undefined, limit: 200 });
       if (data.items?.length) {
-        // Assign synthetic seq numbers below current minimum to keep dedup working.
         setLines((prev) => {
-          const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
-          const older = data.items.map((l, i) => ({
-            ...l,
-            seq: minSeq - data.items.length + i,
-          }));
-          // Prepend, dedup by db_id, cap at 5000.
-          const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
-          return deduped.slice(-5000);
+          const next = prependOlderLogLines(prev, data.items, HISTORY_LOGS_MAX);
+          logIndex.sync(next);
+          return next;
         });
       }
       setHasMore(data.has_more ?? false);
@@ -135,12 +134,8 @@ export default function LogsPage() {
 
   const filtered = React.useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return lines.filter(
-      (l) =>
-        (level === "all" || l.level === level) &&
-        (!needle || l.text.toLowerCase().includes(needle) || l.tag.toLowerCase().includes(needle)),
-    );
-  }, [lines, q, level]);
+    return lines.filter((l) => (level === "all" || l.level === level) && logIndex.matches(l, needle));
+  }, [lines, q, level, logIndex]);
 
   const filteredLength = filtered.length;
   React.useEffect(() => {
@@ -200,7 +195,20 @@ export default function LogsPage() {
           >
             {paused ? uiText("已暂停") : uiText("暂停")}
           </Button>
-          <Button size="sm" variant="outline" className="h-8" onClick={() => setLines([])}>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8"
+            onClick={() => {
+              pendingLogsRef.current = [];
+              if (rafRef.current !== null) {
+                cancelAnimationFrame(rafRef.current);
+                rafRef.current = null;
+              }
+              logIndex.clear();
+              setLines([]);
+            }}
+          >
             {uiText("清空")}
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">

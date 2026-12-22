@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -78,6 +79,11 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 // The optional manual source is supplied only by the human Decide path;
 // timeout and cancellation preserve the original source.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string, source ...string) (bool, error) {
+	return d.ResolveInterceptContext(context.Background(), id, status, action, reason, source...)
+}
+
+// ResolveInterceptContext settles a pending request under ctx.
+func (d *DB) ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string, source ...string) (bool, error) {
 	decisionSource := ""
 	if len(source) > 1 || len(source) == 1 && source[0] != "manual" {
 		return false, fmt.Errorf("invalid intercept decision source: %v", source)
@@ -95,7 +101,7 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string, source ..
 	if err != nil {
 		return false, err
 	}
-	r, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(),
+	r, err := d.ExecContext(ctx, `UPDATE intercept_pending SET status=$2, decided_at=NOW(),
 		decision_source=CASE WHEN $5='manual' THEN $5 ELSE decision_source END,
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'

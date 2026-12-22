@@ -168,7 +168,56 @@ func (c *Compactor) count(msgs []llm.Message, lastInputTokens int) int {
 	if lastInputTokens > 0 {
 		return lastInputTokens
 	}
-	return EstimateTokens(llm.MessagesForAPI(msgs)) * 4 / 3
+	return estimateTokensForAPI(msgs) * 4 / 3
+}
+
+// estimateTokensForAPI matches EstimateTokens(llm.MessagesForAPI(msgs)) without
+// allocating cloned Message or ContentBlock slices.
+func estimateTokensForAPI(msgs []llm.Message) int {
+	working := llm.MessagesAfterBoundary(msgs)
+	if len(working) == 0 {
+		return 0
+	}
+	var useIDs, resIDs map[string]struct{}
+	for _, m := range working {
+		if llm.IsBoundaryMarker(m) {
+			continue
+		}
+		for _, b := range m.Content {
+			switch b.Type {
+			case llm.BlockToolUse:
+				if useIDs == nil {
+					useIDs = make(map[string]struct{})
+				}
+				useIDs[b.ID] = struct{}{}
+			case llm.BlockToolResult:
+				if resIDs == nil {
+					resIDs = make(map[string]struct{})
+				}
+				resIDs[b.ToolUseID] = struct{}{}
+			}
+		}
+	}
+	chars := 0
+	for _, m := range working {
+		if llm.IsBoundaryMarker(m) {
+			continue
+		}
+		for _, b := range m.Content {
+			switch b.Type {
+			case llm.BlockToolUse:
+				if _, ok := resIDs[b.ID]; !ok {
+					continue
+				}
+			case llm.BlockToolResult:
+				if _, ok := useIDs[b.ToolUseID]; !ok {
+					continue
+				}
+			}
+			chars += blockChars(b)
+		}
+	}
+	return chars / 4
 }
 
 // EstimateTokens approximates the token footprint of messages (~4 chars/token),

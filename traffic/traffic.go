@@ -58,6 +58,9 @@ CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
 CREATE INDEX IF NOT EXISTS idx_ex_resp   ON exchanges(resp_len);
+CREATE INDEX IF NOT EXISTS idx_ex_ts_id      ON exchanges(ts DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ex_host_ts_id ON exchanges(host, ts DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ex_resp_id    ON exchanges(resp_len DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS exchange_bodies (
   id        TEXT PRIMARY KEY,
@@ -578,7 +581,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := fmt.Sprintf("%d-%04d", now.Unix(), n)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -766,12 +769,11 @@ func clipBytes(b []byte, n int) []byte {
 }
 
 // truncateUTF8 cuts b to at most n bytes without splitting a multi-byte rune,
-// so a preview never ends in half a CJK character.
+// and trims any trailing incomplete UTF-8 sequence even when len(b) <= n.
 func truncateUTF8(b []byte, n int) string {
-	if len(b) <= n {
-		return string(b)
+	if len(b) > n {
+		b = b[:n]
 	}
-	b = b[:n]
 	// A rune is at most 4 bytes, so backing off 3 bytes always finds the boundary
 	// (unless the input was already invalid UTF-8, in which case we keep the cut).
 	for i := 0; i < utf8.UTFMax-1 && len(b) > 0; i++ {
@@ -942,7 +944,10 @@ func (t *Traffic) markVerifiedBlob(hash string, st os.FileInfo) {
 	if t.verifiedBlobs == nil {
 		t.verifiedBlobs = make(map[string]blobStamp)
 	} else if _, exists := t.verifiedBlobs[hash]; !exists && len(t.verifiedBlobs) >= maxVerifiedBlobs {
-		clear(t.verifiedBlobs)
+		for k := range t.verifiedBlobs {
+			delete(t.verifiedBlobs, k)
+			break
+		}
 	}
 	t.verifiedBlobs[hash] = stamp
 	t.verifiedMu.Unlock()
@@ -969,9 +974,13 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := t.verifyBlobFile(f, hash); err != nil {
-		f.Close()
-		return nil, 0, err
+	if !t.isVerifiedBlob(hash, st) {
+		if err := t.verifyBlobFile(f, hash); err != nil {
+			t.invalidateVerifiedBlob(hash)
+			f.Close()
+			return nil, 0, err
+		}
+		t.markVerifiedBlob(hash, st)
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		f.Close()
@@ -1817,12 +1826,9 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		return abort(err)
 	}
 	stage.tx = tx
-	for _, h := range unique {
-		n, err := t.deleteWhere(tx, `host=?`, h)
-		if err != nil {
-			return fail(err)
-		}
-		stage.deleted += n
+	stage.deleted, err = t.deleteHostsChunked(tx, unique)
+	if err != nil {
+		return fail(err)
 	}
 
 	stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, archiveID, taskID)
@@ -1949,16 +1955,38 @@ func (t *Traffic) hostsHaveNoExchanges(hosts []string) (bool, error) {
 	return true, nil
 }
 
+func (t *Traffic) deleteHostsChunked(tx *sql.Tx, hosts []string) (int64, error) {
+	const chunkSize = 500
+	var total int64
+	for start := 0; start < len(hosts); start += chunkSize {
+		end := start + chunkSize
+		if end > len(hosts) {
+			end = len(hosts)
+		}
+		chunk := hosts[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			placeholders[i] = "?"
+			args[i] = h
+		}
+		n, err := t.deleteWhere(tx, `host IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
 func (t *Traffic) deleteArchivedHosts(hosts []string) error {
 	tx, err := t.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	for _, host := range hosts {
-		if _, err := t.deleteWhere(tx, `host=?`, host); err != nil {
-			return err
-		}
+	if _, err := t.deleteHostsChunked(tx, hosts); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

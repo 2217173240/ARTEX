@@ -25,6 +25,66 @@ func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
 	return d.GetSettingContext(context.Background(), key)
 }
 
+// SettingKV pairs a settings key with its persisted string value for atomic
+// multi-key writes.
+type SettingKV struct {
+	Key   string
+	Value string
+}
+
+// GetSettingsContext reads a consistent snapshot of multiple setting keys in
+// one query. Unset keys are omitted from the returned map.
+func (d *DB) GetSettingsContext(ctx context.Context, keys []string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	rows, err := d.QueryContext(ctx, `SELECT key, value FROM settings WHERE key = ANY($1)`, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+// GetSettings reads a consistent snapshot of multiple setting keys in one query.
+func (d *DB) GetSettings(keys []string) (map[string]string, error) {
+	return d.GetSettingsContext(context.Background(), keys)
+}
+
+// SetSettingsContext upserts all provided key-value pairs in one transaction so
+// concurrent readers never observe a half-updated multi-key configuration.
+func (d *DB) SetSettingsContext(ctx context.Context, entries []SettingKV) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, entry := range entries {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO settings(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, entry.Key, entry.Value); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SetSettings upserts all provided key-value pairs in one transaction.
+func (d *DB) SetSettings(entries []SettingKV) error {
+	return d.SetSettingsContext(context.Background(), entries)
+}
+
 // SetSettingContext upserts a setting value within ctx.
 func (d *DB) SetSettingContext(ctx context.Context, key, value string) error {
 	_, err := d.ExecContext(ctx, `

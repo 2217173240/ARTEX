@@ -191,6 +191,62 @@ function fmtDuration(sec: number): string {
   return `${s}s`;
 }
 
+// Shared 1-second visibility-aware clock so running tasks tick inside small leaf
+// cells without re-rendering the entire TasksPage or TaskRow every second.
+const clockListeners = new Set<() => void>();
+let clockStop: (() => void) | null = null;
+let clockNowSec = Math.floor(Date.now() / 1000);
+
+function subscribeNowSec(listener: () => void): () => void {
+  clockListeners.add(listener);
+  if (clockStop === null) {
+    clockNowSec = Math.floor(Date.now() / 1000);
+    clockStop = startVisibilityPoll(() => {
+      clockNowSec = Math.floor(Date.now() / 1000);
+      for (const cb of clockListeners) cb();
+    }, 1000);
+  }
+  return () => {
+    clockListeners.delete(listener);
+    if (clockListeners.size === 0 && clockStop !== null) {
+      clockStop();
+      clockStop = null;
+    }
+  };
+}
+
+function getNowSecSnapshot(): number {
+  return clockNowSec;
+}
+
+function useNowSecond(enabled: boolean): number {
+  return React.useSyncExternalStore(
+    enabled ? subscribeNowSec : noopSubscribe,
+    enabled ? getNowSecSnapshot : zeroSnapshot,
+    zeroSnapshot,
+  );
+}
+
+function noopUnsubscribe() {
+  /* intentionally empty */
+}
+
+function noopSubscribe() {
+  return noopUnsubscribe;
+}
+
+function zeroSnapshot() {
+  return 0;
+}
+
+const ElapsedDuration = React.memo(function ElapsedDuration({ task }: { task: Task }) {
+  const running = task.status === "running";
+  const nowSec = useNowSecond(running);
+  const secs = taskDuration(task, running ? nowSec : 0);
+  if (secs <= 0) return <span className="text-muted-foreground">—</span>;
+  return <span className={running ? "text-foreground" : "text-muted-foreground"}>{fmtDuration(secs)}</span>;
+});
+
 // taskDuration is the task's run duration in seconds: created → now while running,
 // created → completion for a finished task, else created → last activity. 0 when it
 // never ran (no activity yet).
@@ -336,7 +392,6 @@ export default function TasksPage() {
   const { field: sortField, direction: sortDirection } = sortPreference;
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(20);
-  const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
   const [batchControlling, setBatchControlling] = React.useState<"pause" | "resume" | null>(null);
   const [movingCategory, setMovingCategory] = React.useState(false);
   React.useEffect(() => {
@@ -390,7 +445,8 @@ export default function TasksPage() {
       );
     });
   }, [tasks, query, statusFilter, categoryFilter]);
-  const sortNowSec = sortField === "duration" ? nowSec : 0;
+  const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
+  const sortNowSec = useNowSecond(hasRunning && sortField === "duration");
   const ordered = React.useMemo(() => {
     return [...filtered].sort((left, right) => compareTasks(left, right, sortField, sortDirection, sortNowSec));
   }, [filtered, sortDirection, sortField, sortNowSec]);
@@ -510,14 +566,6 @@ export default function TasksPage() {
     if (categoryFilter === "all" || categoryFilter === UNCATEGORIZED_VALUE) return;
     if (!categories.some((category) => String(category.id) === categoryFilter)) setCategoryFilter("all");
   }, [categories, categoriesLoaded, categoryFilter]);
-  // 只在确有 running 任务时才每秒 tick——其余情况「运行时长」是静态值,空转的 tick 会白白
-  // 重渲染整张表。
-  const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
-  // tick every second so running tasks' 运行时长 counts up live.
-  React.useEffect(() => {
-    if (!hasRunning) return;
-    return startVisibilityPoll(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-  }, [hasRunning]);
   const deleteTask = React.useCallback(
     async (id: string, options: DeleteTaskOptions) => {
       try {
@@ -1108,9 +1156,6 @@ export default function TasksPage() {
                     <TaskRow
                       key={task.id}
                       task={task}
-                      // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
-                      // 带来的整表重渲染,只让在跑的那几行走时长。
-                      nowSec={task.status === "running" ? nowSec : 0}
                       onDelete={deleteTask}
                       onControl={controlTask}
                       onRename={renameTask}
@@ -1290,7 +1335,6 @@ function ConcurrencySettingsDialog() {
 // wholesale on every parent render.
 const TaskRow = React.memo(function TaskRow({
   task,
-  nowSec,
   onDelete,
   onControl,
   onRename,
@@ -1300,7 +1344,6 @@ const TaskRow = React.memo(function TaskRow({
   onSelectedChange,
 }: {
   task: Task;
-  nowSec: number;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
@@ -1399,15 +1442,7 @@ const TaskRow = React.memo(function TaskRow({
         {fmtDateTime(task.created_unix)}
       </TableCell>
       <TableCell className="text-right text-xs whitespace-nowrap tabular-nums">
-        {(() => {
-          const secs = taskDuration(task, nowSec);
-          if (secs <= 0) return <span className="text-muted-foreground">—</span>;
-          return (
-            <span className={task.status === "running" ? "text-foreground" : "text-muted-foreground"}>
-              {fmtDuration(secs)}
-            </span>
-          );
-        })()}
+        <ElapsedDuration task={task} />
       </TableCell>
       <TableCell
         className="text-right text-xs whitespace-nowrap tabular-nums"

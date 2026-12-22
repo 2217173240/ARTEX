@@ -423,13 +423,10 @@ func (i *Interceptor) judgeEnabled() (bool, error) {
 }
 
 func (i *Interceptor) judgeConfigForEnabled(enabled bool) (JudgeConfig, error) {
-	values := make(map[string]string)
-	for _, key := range []string{settingJudgeProfileID, settingJudgePrompt, settingJudgeTimeoutSecs, settingJudgeFailAction, settingJudgeAskTimeoutSecs, settingJudgeAskTimeoutAction} {
-		v, _, err := i.db.GetSetting(key)
-		if err != nil {
-			return JudgeConfig{}, fmt.Errorf("read %s: %w", key, err)
-		}
-		values[key] = v
+	keys := []string{settingJudgeProfileID, settingJudgePrompt, settingJudgeTimeoutSecs, settingJudgeFailAction, settingJudgeAskTimeoutSecs, settingJudgeAskTimeoutAction}
+	values, err := i.db.GetSettings(keys)
+	if err != nil {
+		return JudgeConfig{}, fmt.Errorf("read judge settings: %w", err)
 	}
 	c := JudgeConfig{
 		Enabled:           enabled,
@@ -476,14 +473,12 @@ func settingChoice(v, def string, allowed ...string) string {
 // is the effective prompt (built-in template when unset), so the UI can prefill.
 func (i *Interceptor) GetJudgeConfig() (JudgeConfig, error) { return i.judgeConfig() }
 
-// SetJudgeConfig persists the judge configuration. An empty Prompt clears the
-// override (the built-in template is used again).
+// SetJudgeConfig persists the judge configuration atomically in one transaction.
+// An empty Prompt clears the override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
-	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
-		return err
+	enabledStr := "false"
+	if c.Enabled {
+		enabledStr = "true"
 	}
 	// Store the prompt only when it differs from the built-in template, so version
 	// updates to DefaultJudgePrompt flow through for users who never customized it.
@@ -491,22 +486,15 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
 		promptToStore = c.Prompt
 	}
-	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
-		return err
-	}
-	return nil
+	return i.db.SetSettings([]db.SettingKV{
+		{Key: settingJudgeEnabled, Value: enabledStr},
+		{Key: settingJudgeProfileID, Value: strconv.FormatInt(c.ProfileID, 10)},
+		{Key: settingJudgePrompt, Value: promptToStore},
+		{Key: settingJudgeTimeoutSecs, Value: strconv.Itoa(c.TimeoutSeconds)},
+		{Key: settingJudgeFailAction, Value: c.FailAction},
+		{Key: settingJudgeAskTimeoutSecs, Value: strconv.Itoa(c.AskTimeoutSeconds)},
+		{Key: settingJudgeAskTimeoutAction, Value: c.AskTimeoutAction},
+	})
 }
 
 // Judge runs the LLM fallback judge for a tool call that matched no rule. It
@@ -874,6 +862,9 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	// registered. Re-read after registration so that decision cannot be lost;
 	// later decisions will be delivered through ch.
 	if saved, err := i.db.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
+		if ctx.Err() != nil {
+			return false
+		}
 		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
 	}
 
@@ -903,15 +894,19 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+			if resolved, err := i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消"); err == nil && resolved {
+				_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+			}
 			return false
 		}
 	}
 
+	const maxAskTimeoutSeconds = 86400
 	secs := dec.TimeoutSeconds
 	if secs <= 0 {
 		secs = 60
+	} else if secs > maxAskTimeoutSeconds {
+		secs = maxAskTimeoutSeconds
 	}
 	timer := time.NewTimer(time.Duration(secs) * time.Second)
 	defer timer.Stop()
@@ -924,7 +919,22 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if allowed {
 			action = "allow"
 		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+		var (
+			resolved bool
+			err      error
+		)
+		baseCtx := context.WithoutCancel(ctx)
+		for attempt := 0; attempt < 3; attempt++ {
+			attemptCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+			resolved, err = i.db.ResolveInterceptContext(attemptCtx, pendingID, "timeout", action, "审批超时，按超时策略处理")
+			cancel()
+			if err == nil {
+				break
+			}
+			if attempt < 2 {
+				time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+			}
+		}
 		if err != nil {
 			return false
 		}
@@ -934,8 +944,9 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		}
 		return allowed
 	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+		if resolved, err := i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消"); err == nil && resolved {
+			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+		}
 		return false
 	}
 }

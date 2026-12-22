@@ -131,9 +131,13 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 		defer resp.Body.Close()
 		scan := newSSEScanner(resp.Body)
 		var usage anthropicUsage
+		sawStop := false
 		for {
 			_, data, serr := scan.next()
 			if serr == io.EOF {
+				if !sawStop {
+					yield(StreamEvent{}, io.ErrUnexpectedEOF)
+				}
 				return
 			}
 			if serr != nil {
@@ -150,6 +154,9 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			}
 			if !ok {
 				continue
+			}
+			if ev.Type == SEMessageStop {
+				sawStop = true
 			}
 			if !yield(ev, nil) {
 				return
@@ -391,8 +398,23 @@ func filterThinkingBlocks(msgs []Message, thinkingEnabled bool) []Message {
 	return out
 }
 
-// Gemini 的工具签名不属于 Anthropic 协议；复制内容后清除，保留历史记录。
+func hasThoughtSignature(content []ContentBlock) bool {
+	for i := range content {
+		if content[i].ThoughtSignature != "" {
+			return true
+		}
+		if len(content[i].Content) > 0 && hasThoughtSignature(content[i].Content) {
+			return true
+		}
+	}
+	return false
+}
+
+// Gemini 的工具签名不属于 Anthropic 协议；仅在存在签名时写时复制并清除，保留历史记录。
 func stripThoughtSignatures(content []ContentBlock) []ContentBlock {
+	if !hasThoughtSignature(content) {
+		return content
+	}
 	out := make([]ContentBlock, len(content))
 	copy(out, content)
 	for i := range out {

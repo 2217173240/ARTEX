@@ -213,9 +213,13 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		}
 		defer resp.Body.Close()
 		scan := newSSEScanner(resp.Body)
+		sawComplete := false
 		for {
 			event, data, serr := scan.next()
 			if serr == io.EOF {
+				if !sawComplete {
+					yield(StreamEvent{}, io.ErrUnexpectedEOF)
+				}
 				return
 			}
 			if serr != nil {
@@ -225,10 +229,13 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			if data == "" {
 				continue
 			}
-			ev, ok, perr := parseResponsesFrame(event, data)
+			ev, ok, terminal, perr := parseResponsesFrameTerminal(event, data)
 			if perr != nil {
 				yield(StreamEvent{}, perr)
 				return
+			}
+			if terminal {
+				sawComplete = true
 			}
 			if !ok {
 				continue
@@ -244,6 +251,11 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 // StreamEvent. Unrecognized events (response.created, *.in_progress, item.done,
 // content_part.*, etc.) return ok=false and are skipped.
 func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
+	ev, ok, _, err := parseResponsesFrameTerminal(event, data)
+	return ev, ok, err
+}
+
+func parseResponsesFrameTerminal(event, data string) (StreamEvent, bool, bool, error) {
 	// The event name is authoritative; some gateways omit the SSE `event:` line
 	// and put the discriminator only in the JSON `type` field, so fall back to it.
 	var f struct {
@@ -270,7 +282,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		Message string    `json:"message"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
-		return StreamEvent{}, false, nil // tolerate keepalives / non-JSON
+		return StreamEvent{}, false, false, nil // tolerate keepalives / non-JSON
 	}
 	kind := event
 	if kind == "" {
@@ -279,23 +291,23 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	switch kind {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
-			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, nil
+			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, false, nil
 		}
 	case "response.output_text.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SETextDelta, Text: f.Delta}, true, nil
+			return StreamEvent{Type: SETextDelta, Text: f.Delta}, true, false, nil
 		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEThinkingDelta, Text: f.Delta}, true, nil
+			return StreamEvent{Type: SEThinkingDelta, Text: f.Delta}, true, false, nil
 		}
 	case "response.function_call_arguments.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta}, true, nil
+			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta}, true, false, nil
 		}
 	case "response.output_item.done":
 		if f.Item.Type == "function_call" {
-			return StreamEvent{Type: SEToolUseStop}, true, nil
+			return StreamEvent{Type: SEToolUseStop}, true, false, nil
 		}
 	case "response.completed", "response.incomplete":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}
@@ -305,7 +317,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		if f.Response.Usage != nil {
 			ev.Usage = f.Response.Usage.norm()
 		}
-		return ev, true, nil
+		return ev, true, true, nil
 	case "response.failed", "error":
 		msg, code, typ := "stream error", "", ""
 		switch {
@@ -319,9 +331,9 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 				msg = "stream error"
 			}
 		}
-		return StreamEvent{}, false, newInBandError("openai-responses", code, typ, msg, data)
+		return StreamEvent{}, false, false, newInBandError("openai-responses", code, typ, msg, data)
 	}
-	return StreamEvent{}, false, nil
+	return StreamEvent{}, false, false, nil
 }
 
 // ---- non-streaming ----

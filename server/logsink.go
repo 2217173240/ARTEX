@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -33,22 +34,28 @@ type dbWriteReq struct {
 	ll  LogLine
 }
 
+type encodedLogLine struct {
+	seq  int64
+	data []byte
+}
+
 // logSinkT tees the standard logger into an in-memory ring buffer and fans new
 // lines out to SSE subscribers, so the UI can show a live backend log stream.
 // It still passes everything through to stderr (the terminal keeps working).
 type logSinkT struct {
-	mu   sync.Mutex
-	ring []LogLine
-	cap  int
-	seq  int64
-	subs map[chan LogLine]struct{}
-	out  io.Writer // passthrough (stderr)
+	mu      sync.Mutex
+	ring    []LogLine
+	cap     int
+	seq     int64
+	subs    map[chan LogLine]struct{}
+	encSubs map[chan encodedLogLine]struct{}
+	out     io.Writer // passthrough (stderr)
 
 	dbOnce sync.Once
 	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
 }
 
-var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
+var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, encSubs: map[chan encodedLogLine]struct{}{}, out: os.Stderr}
 
 // StartLogCapture redirects the standard log package through the in-memory sink
 // (still writing to stderr). Call once at startup, as early as possible.
@@ -230,6 +237,16 @@ func (s *logSinkT) add(l LogLine) {
 		default:
 		}
 	}
+	if len(s.encSubs) > 0 {
+		data, _ := json.Marshal(l)
+		enc := encodedLogLine{seq: l.Seq, data: data}
+		for sub := range s.encSubs {
+			select {
+			case sub <- enc:
+			default:
+			}
+		}
+	}
 	s.mu.Unlock()
 
 	// Async DB write (non-blocking; drops if channel is full under extreme load).
@@ -270,6 +287,25 @@ func (s *logSinkT) subscribe() (<-chan LogLine, func()) {
 		once.Do(func() {
 			s.mu.Lock()
 			delete(s.subs, ch)
+			s.mu.Unlock()
+			close(ch)
+		})
+	}
+}
+
+func (s *logSinkT) subscribeEncoded() (<-chan encodedLogLine, func()) {
+	ch := make(chan encodedLogLine, 256)
+	s.mu.Lock()
+	if s.encSubs == nil {
+		s.encSubs = map[chan encodedLogLine]struct{}{}
+	}
+	s.encSubs[ch] = struct{}{}
+	s.mu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(s.encSubs, ch)
 			s.mu.Unlock()
 			close(ch)
 		})

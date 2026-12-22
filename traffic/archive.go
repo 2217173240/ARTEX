@@ -118,6 +118,7 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`) ORDER BY e.ts,e.id`, args.
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	sizes := make(map[string]int, len(blobs))
 	for hash := range blobs {
 		source, err := t.blobPath(hash)
 		if err != nil {
@@ -130,11 +131,15 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`) ORDER BY e.ts,e.id`, args.
 		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
 			return 0, err
 		}
+		sizes[hash] = len(data)
 		snapshot.Blobs = append(snapshot.Blobs, hash)
 	}
 	if err := validateArchiveBodies(snapshot, func(hash string) (int, error) {
-		data, err := readArchiveBlob(filepath.Join(dir, "blobs", hash+".bin"), hash)
-		return len(data), err
+		size, ok := sizes[hash]
+		if !ok {
+			return 0, fmt.Errorf("missing archived traffic blob %q", hash)
+		}
+		return size, nil
 	}); err != nil {
 		return 0, err
 	}
@@ -176,22 +181,76 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 			return 0, err
 		}
 	}
-	// Validate the whole package before changing hot blobs or metadata. A retry
-	// must never accept a partial file left by an earlier failed restore.
-	if err := validateArchiveBodies(snapshot, func(hash string) (int, error) {
-		data, err := readArchiveBlob(filepath.Join(dir, "blobs", hash+".bin"), hash)
-		return len(data), err
-	}); err != nil {
-		return 0, err
+	// Validate and stage every blob in a single read+hash pass before changing
+	// any hot blob directory or metadata row.
+	stageDir := ""
+	if len(snapshot.Blobs) > 0 {
+		stageDir, err = os.MkdirTemp(t.dir, ".restore-stage-*")
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = os.RemoveAll(stageDir) }()
 	}
-	for _, hash := range snapshot.Blobs {
+	stagedBlobs := make(map[string]string, len(snapshot.Blobs))
+	if err := validateArchiveBodies(snapshot, func(hash string) (int, error) {
 		data, err := readArchiveBlob(filepath.Join(dir, "blobs", hash+".bin"), hash)
 		if err != nil {
 			return 0, err
 		}
-		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
-		if err := installArchiveBlob(t.dir, destination, data, hash); err != nil {
+		stagedPath := filepath.Join(stageDir, hash+".bin")
+		f, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
 			return 0, err
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return 0, err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return 0, err
+		}
+		if err := f.Close(); err != nil {
+			return 0, err
+		}
+		stagedBlobs[hash] = stagedPath
+		return len(data), nil
+	}); err != nil {
+		return 0, err
+	}
+	dirtyBuckets := make(map[string]struct{}, len(snapshot.Blobs))
+	for _, hash := range snapshot.Blobs {
+		stagedPath, ok := stagedBlobs[hash]
+		if !ok {
+			continue
+		}
+		bucketDir, err := ensureBlobBucketDir(t.dir, hash)
+		if err != nil {
+			return 0, err
+		}
+		destination := filepath.Join(bucketDir, hash+".bin")
+		if info, err := os.Lstat(destination); err == nil && info.Mode().IsRegular() {
+			if _, verifyErr := readArchiveBlob(destination, hash); verifyErr == nil {
+				continue
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return 0, err
+		}
+		if err := os.Rename(stagedPath, destination); err != nil {
+			return 0, err
+		}
+		delete(stagedBlobs, hash)
+		dirtyBuckets[bucketDir] = struct{}{}
+	}
+	for bucketDir := range dirtyBuckets {
+		d, err := os.Open(bucketDir)
+		if err != nil {
+			return 0, err
+		}
+		syncErr := d.Sync()
+		_ = d.Close()
+		if syncErr != nil {
+			return 0, syncErr
 		}
 	}
 	tx, err := t.db.Begin()
@@ -199,10 +258,42 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	insertEx, err := tx.Prepare(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,'')`)
+	if err != nil {
+		return 0, err
+	}
+	defer insertEx.Close()
+	insertBody, err := tx.Prepare(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES(?,?,?,?,?,?,?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer insertBody.Close()
+	insertRef, err := tx.Prepare(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer insertRef.Close()
+	var (
+		selectRowID *sql.Stmt
+		insertFTS   *sql.Stmt
+	)
+	if t.fts {
+		selectRowID, err = tx.Prepare(`SELECT rowid FROM exchanges WHERE id=?`)
+		if err != nil {
+			return 0, err
+		}
+		defer selectRowID.Close()
+		insertFTS, err = tx.Prepare(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`)
+		if err != nil {
+			return 0, err
+		}
+		defer insertFTS.Close()
+	}
 	var imported int64
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+		res, err := insertEx.Exec(item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
 			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
 		if err != nil {
 			return imported, err
@@ -211,14 +302,13 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.
 		if n == 0 {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
+		if _, err := insertBody.Exec(item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
 			item.RespHead, item.RespBody, nullIfEmpty(item.RespBlob)); err != nil {
 			return imported, err
 		}
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
-				if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, item.ID); err != nil {
+				if _, err := insertRef.Exec(hash, item.ID); err != nil {
 					return imported, err
 				}
 			}
@@ -234,11 +324,11 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 				return imported, err
 			}
 			var rowID int64
-			if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, item.ID).Scan(&rowID); err != nil {
+			if err := selectRowID.QueryRow(item.ID).Scan(&rowID); err != nil {
 				return imported, err
 			}
 			content := strings.Join([]string{item.URL, item.ReqHead, reqIndex, item.RespHead, respIndex}, "\n")
-			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowID, content); err != nil {
+			if _, err := insertFTS.Exec(rowID, content); err != nil {
 				return imported, err
 			}
 		}
@@ -331,7 +421,9 @@ func uniqueArchiveHosts(hosts []string) []string {
 	seen := make(map[string]struct{}, len(hosts))
 	out := make([]string, 0, len(hosts))
 	for _, host := range hosts {
-		host = strings.ToLower(strings.TrimSpace(host))
+		// Preserve exact host casing because SQLite host=? comparisons are
+		// case-sensitive during archive export and crash recovery.
+		host = strings.TrimSpace(host)
 		if host == "" {
 			continue
 		}
@@ -466,22 +558,30 @@ func readArchiveBlob(path, hash string) ([]byte, error) {
 	return data, nil
 }
 
-// A complete, synced temporary file is renamed into the managed store. Both
-// capture and archive operations hold wmu, so no row can observe half a body.
-func installArchiveBlob(root, destination string, data []byte, hash string) error {
+func ensureBlobBucketDir(root, hash string) (string, error) {
 	dir := root
 	for _, component := range []string{"_blobs", "sha256", hash[:2]} {
 		dir = filepath.Join(dir, component)
 		if err := os.Mkdir(dir, 0o755); err != nil && !os.IsExist(err) {
-			return err
+			return "", err
 		}
 		info, err := os.Lstat(dir)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("traffic blob directory is not a directory: %s", dir)
+			return "", fmt.Errorf("traffic blob directory is not a directory: %s", dir)
 		}
+	}
+	return dir, nil
+}
+
+// A complete, synced temporary file is renamed into the managed store. Both
+// capture and archive operations hold wmu, so no row can observe half a body.
+func installArchiveBlob(root, destination string, data []byte, hash string) error {
+	dir, err := ensureBlobBucketDir(root, hash)
+	if err != nil {
+		return err
 	}
 	if current, err := readArchiveFile(destination); err == nil {
 		if bytes.Equal(current, data) {

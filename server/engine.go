@@ -421,6 +421,22 @@ func (e *Engine) finishGoalMet(t *Task, setStatus func(id, status string) error)
 	return true
 }
 
+// finishGoalMetGuarded atomically transitions a running task to "done" only when
+// it is not already terminal (for example, committed as "timeout"). Running
+// workers are cancelled only if this caller won the transition.
+func (e *Engine) finishGoalMetGuarded(t *Task, setStatus func(id, status string) (bool, error)) bool {
+	won, err := setStatus(t.ID, "done")
+	if err != nil {
+		log.Printf("[planner] task %s 标记完成落库失败，保留运行态不取消 worker: %v", t.ID, err)
+		return false
+	}
+	if !won {
+		return false
+	}
+	e.cancelExec(t.ID, agent.AbortGoalMet)
+	return true
+}
+
 // IsPaused reports whether a task is user-paused.
 func (e *Engine) IsPaused(taskID string) bool {
 	v, ok := e.paused.Load(taskID)
@@ -1022,13 +1038,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			return
 		}
 		defer e.decInflight(t.ID)
-		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
-		e.touch(t.ID)
 		emit := func(r db.Activity) { e.emitActivity(t, r) }
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
+		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
+		e.touch(t.ID)
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').
@@ -1046,8 +1062,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
 		case met:
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
-			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
-			e.finishGoalMet(t, e.m.SetTaskStatus)
+			// 所有目标达成 → 原子持久化任务状态为 done，避免覆盖并发提交的 timeout。
+			e.finishGoalMetGuarded(t, e.m.SetTaskStatusGuarded)
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
 		}
@@ -1160,8 +1176,6 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	hasChatMessage := message != ""
-	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
-	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
@@ -1170,6 +1184,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		return true
 	}
+	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
+	e.touch(t.ID)
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
