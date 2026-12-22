@@ -1122,6 +1122,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // 兜底审批累计 token 用量
 
+	return s.handlerFor(mux)
+}
+
+func (s *Server) handlerFor(mux *http.ServeMux) http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend. The optional Basic gate wraps both API and static assets. With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
@@ -1140,7 +1144,7 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Referrer-Policy", "same-origin")
 		webui.ServeHTTP(w, r)
 	})
-	return s.requireBasicAuth(root)
+	return s.recoverPanic(s.requireBasicAuth(root))
 }
 
 // --- handlers ---
