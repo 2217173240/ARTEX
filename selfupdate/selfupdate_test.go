@@ -487,3 +487,17 @@ func TestSettleIsNoopWithoutMarker(t *testing.T) {
 		t.Error("无标记时 settle 不应影响任何文件")
 	}
 }
+
+func TestRollbackRestoresCurrentWhenOldRenameFails(t *testing.T) {
+	p := testPaths(t)
+	writeFixture(t, p.Current, "current-binary")
+	// Use p.Dir as p.Old so os.Stat(p.Old) succeeds and os.Rename(p.Old, p.Current)
+	// deterministically fails with EINVAL after p.Current is moved to .failed.
+	p.Old = p.Dir
+	if err := rollback(p); err == nil {
+		t.Fatal("expected rollback to fail when renaming p.Old onto p.Current fails")
+	}
+	if got := readAll(t, p.Current); got != "current-binary" {
+		t.Fatalf("p.Current was not restored after rollback failure: got %q", got)
+	}
+}

@@ -70,24 +70,67 @@ func TruncateRunes(s string, max int) string {
 // 不做标签配平（补全 </b> 之类）：Telegram 的 HTML 解析器会自动闭合未闭合标签，
 // 而自己实现配平要处理属性里的引号、注释、自闭合标签，复杂度与收益不成比例。
 func TruncateHTML(s string, max int) string {
-	runes := []rune(s)
-	if max <= 0 || len(runes) <= max {
+	if max <= 0 {
 		return s
 	}
 	suffix := ellipsis
+	suffixRunes := 1
 	if max <= 1 {
 		suffix = ""
+		suffixRunes = 0
 	}
-	cut := string(runes[:max-utf8.RuneCountInString(suffix)])
-	// 尾部若是 `<` 开头的残片（最后出现 `<` 之后没有 `>`），退回 `<` 之前。
-	if lt := strings.LastIndex(cut, "<"); lt >= 0 && !strings.Contains(cut[lt:], ">") {
-		cut = cut[:lt]
+	limit := max - suffixRunes
+	byteCut := len(s)
+	count := 0
+	exceeded := false
+	sawReplacement := false
+	for i, r := range s {
+		if count == limit {
+			byteCut = i
+		}
+		if count == max {
+			exceeded = true
+			break
+		}
+		if r == utf8.RuneError {
+			sawReplacement = true
+		}
+		count++
 	}
-	// 尾部若是被切断的 HTML 实体（如 `&amp;` 被切成 `&amp`），同样要退回去。
-	// 实体残片在一个只认实体的解析器里可能让**整条消息**被拒收——一条超过
-	// 长度上限的汇总消息本来就常见，不值得为此丢掉整条通知。
-	if amp := strings.LastIndex(cut, "&"); amp >= 0 && !strings.Contains(cut[amp:], ";") {
-		cut = cut[:amp]
+	if !exceeded {
+		return s
+	}
+	cut := s[:byteCut]
+	// Single right-to-left scan computes the exact fixed point of stripping
+	// trailing unclosed '<' (no '>' after it) and '&' (no ';' after it).
+	// Resetting both flags on a cut discards any '>' or ';' from the removed
+	// suffix so earlier '<' or '&' positions are re-checked against what remains.
+	end := len(cut)
+	seenGT := false
+	seenSemi := false
+	for i := len(cut) - 1; i >= 0; i-- {
+		switch cut[i] {
+		case '>':
+			seenGT = true
+		case ';':
+			seenSemi = true
+		case '<':
+			if !seenGT {
+				end = i
+				seenGT = false
+				seenSemi = false
+			}
+		case '&':
+			if !seenSemi {
+				end = i
+				seenGT = false
+				seenSemi = false
+			}
+		}
+	}
+	cut = cut[:end]
+	if sawReplacement && !utf8.ValidString(cut) {
+		cut = string([]rune(cut))
 	}
 	return cut + suffix
 }

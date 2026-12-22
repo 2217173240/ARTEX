@@ -1432,6 +1432,8 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_due
     ON notification_deliveries(next_attempt_at) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_claim
+    ON notification_deliveries(channel_id, next_attempt_at, id) WHERE state IN ('pending', 'sending');
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_history
     ON notification_deliveries(id DESC);
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch

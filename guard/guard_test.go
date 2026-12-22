@@ -237,3 +237,38 @@ func TestUnknownInterceptActionFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestPreToolUseRecordsSingleFinalAuditEntryWithCommand(t *testing.T) {
+	t.Parallel()
+	const cmd = "rm -rf /tmp/example"
+
+	ic := intercept.New(nil)
+	ic.SetTestConfig([]db.InterceptRule{
+		{
+			ID: 1, Name: "deny rm", Enabled: true, Priority: 100,
+			MatchTarget: "tool_name", MatchType: "exact", Pattern: "Bash",
+			Action: "deny", Message: "denied by policy",
+		},
+	}, []string{"Bash"})
+	g := NewWithInterceptor(ic)
+	blocked, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", json.RawMessage(`{"command":"`+cmd+`"}`))
+	if !blocked {
+		t.Fatal("expected deny rule to block tool call")
+	}
+	audit := g.Audit()
+	if len(audit) != 1 {
+		t.Fatalf("audit entries = %d, want 1 single final verdict: %+v", len(audit), audit)
+	}
+	if audit[0].Action != "block" || audit[0].Command != cmd {
+		t.Fatalf("audit[0] = %+v, want action=block and command=%q", audit[0], cmd)
+	}
+
+	gAllow := New()
+	if blocked, _, _ := gAllow.Hooks().PreToolUse(context.Background(), "Bash", json.RawMessage(`{"command":"echo ok"}`)); blocked {
+		t.Fatal("unexpected block without interceptor")
+	}
+	allowAudit := gAllow.Audit()
+	if len(allowAudit) != 1 || allowAudit[0].Action != "allow" || allowAudit[0].Command != "echo ok" {
+		t.Fatalf("allow audit = %+v, want single allow entry preserving command", allowAudit)
+	}
+}

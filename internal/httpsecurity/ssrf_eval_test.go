@@ -40,8 +40,12 @@ func TestSSRFDialEvalFixtures(t *testing.T) {
 		{"multicast_v4", "224.0.0.1:80", "224.0.0.1", "http://224.0.0.1/"},
 		{"multicast_v6", "[ff02::1]:80", "ff02::1", "http://[ff02::1]/"},
 		{"unspecified_v4", "0.0.0.0:80", "0.0.0.0", "http://0.0.0.0/"},
+		{"this_network_v4", "0.1.2.3:80", "0.1.2.3", "http://0.1.2.3/"},
+		{"v4mapped_this_network", "[::ffff:0.1.2.3]:80", "::ffff:0.1.2.3", "http://[::ffff:0.1.2.3]/"},
 		{"unspecified_v6", "[::]:80", "::", "http://[::]/"},
 		{"unspecified_v6_zone", "[::%lo0]:80", "", "http://[::%25lo0]/"},
+		{"v4compat_metadata", "[::169.254.169.254]:80", "::169.254.169.254", "http://[::169.254.169.254]/"},
+		{"v4compat_loopback_form", "[::127.0.0.1]:80", "::127.0.0.1", "http://[::127.0.0.1]/"},
 	}
 
 	for _, tc := range alwaysBlocked {
@@ -259,6 +263,11 @@ func TestProxySelectionRejectsRestrictedDestination(t *testing.T) {
 	}{
 		{"http://169.254.169.254/", false},
 		{"https://[64:ff9b::1]/", false},
+		{"http://0.1.2.3/", false},
+		{"http://[::169.254.169.254]/", false},
+		{"http://127.0.0.1:8080/", false},
+		{"http://[::1]:8080/", false},
+		{"http://localhost:8080/", false},
 		{"https://example.org/", true},
 	} {
 		req, err := http.NewRequest(http.MethodGet, tc.target, nil)
@@ -271,5 +280,23 @@ func TestProxySelectionRejectsRestrictedDestination(t *testing.T) {
 		} else if !tc.allow && (err == nil || selected != nil) {
 			t.Errorf("proxy accepted restricted destination %s", tc.target)
 		}
+	}
+
+	allowLoop := true
+	dynTr := NewSafeTransportWithPolicy(TargetPolicy{
+		Proxy:             proxy,
+		AllowLoopbackFunc: func() bool { return allowLoop },
+	})
+	defer dynTr.CloseIdleConnections()
+	loopReq, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sel, err := dynTr.Proxy(loopReq); err != nil || sel == nil {
+		t.Fatalf("proxy rejected loopback when AllowLoopbackFunc returned true: sel=%v err=%v", sel, err)
+	}
+	allowLoop = false
+	if sel, err := dynTr.Proxy(loopReq); err == nil || sel != nil {
+		t.Fatalf("proxy accepted loopback when AllowLoopbackFunc returned false: sel=%v err=%v", sel, err)
 	}
 }

@@ -58,6 +58,14 @@ func TestMaskedValueCountsAndSlicesRunes(t *testing.T) {
 	}
 }
 
+func TestMaskedValueIsIdempotentOnMaskedInput(t *testing.T) {
+	for _, s := range []string{MaskedPrefix, MaskedValue("https://example.test/webhook?k=abcdef123456")} {
+		if got := MaskedValue(s); got != s {
+			t.Fatalf("MaskedValue(%q) = %q, want unchanged masked value", s, got)
+		}
+	}
+}
+
 func TestMaskConfigMasksOnlySecrets(t *testing.T) {
 	cfg := map[string]any{
 		"webhook": "https://example.com/hook?token=SECRETVALUE",

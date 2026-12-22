@@ -551,6 +551,13 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 			return fmt.Errorf("pattern 不是有效正则：%w", err)
 		}
 	}
+	const maxInterceptTimeoutSeconds = 86400
+	if req.TimeoutEnabled && (req.TimeoutSeconds < 1 || req.TimeoutSeconds > maxInterceptTimeoutSeconds) {
+		return fmt.Errorf("timeout_seconds 必须在 1 到 %d 之间", maxInterceptTimeoutSeconds)
+	}
+	if req.TimeoutSeconds < 0 || req.TimeoutSeconds > maxInterceptTimeoutSeconds {
+		return fmt.Errorf("timeout_seconds 必须在 0 到 %d 之间", maxInterceptTimeoutSeconds)
+	}
 	return nil
 }
 
