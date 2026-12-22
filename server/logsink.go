@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -38,7 +36,16 @@ type dbWriteReq struct {
 
 type encodedLogLine struct {
 	seq  int64
+	line LogLine
+	once sync.Once
 	data []byte
+}
+
+func (e *encodedLogLine) bytes() []byte {
+	e.once.Do(func() {
+		e.data, _ = json.Marshal(e.line)
+	})
+	return e.data
 }
 
 // logSinkT tees the standard logger into an in-memory ring buffer and fans new
@@ -49,16 +56,15 @@ type logSinkT struct {
 	ring    []LogLine
 	cap     int
 	seq     int64
-	subs        map[chan LogLine]struct{}
-	encSubs     map[chan encodedLogLine]struct{}
-	encSubCount atomic.Int64
-	out         io.Writer // passthrough (stderr)
+	subs    map[chan LogLine]struct{}
+	encSubs map[chan *encodedLogLine]struct{}
+	out     io.Writer // passthrough (stderr)
 
 	dbOnce sync.Once
 	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
 }
 
-var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, encSubs: map[chan encodedLogLine]struct{}{}, out: os.Stderr}
+var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, encSubs: map[chan *encodedLogLine]struct{}{}, out: os.Stderr}
 
 // StartLogCapture redirects the standard log package through the in-memory sink
 // (still writing to stderr). Call once at startup, as early as possible.
@@ -222,67 +228,39 @@ func (s *logSinkT) Write(p []byte) (int, error) {
 }
 
 func (s *logSinkT) add(l LogLine) {
-	var bodySuffix []byte
-	if s.encSubCount.Load() > 0 {
-		// Marshal outside s.mu; LogLine starts with {"seq":0 so we can splice the
-		// assigned sequence inside the lock without holding mu across encoding/json.
-		raw, _ := json.Marshal(l)
-		if rest, ok := bytes.CutPrefix(raw, []byte(`{"seq":0`)); ok {
-			bodySuffix = rest
+	s.mu.Lock()
+	s.seq++
+	l.Seq = s.seq
+	s.ring = append(s.ring, l)
+	if len(s.ring) > s.cap {
+		s.ring = s.ring[len(s.ring)-s.cap:]
+	}
+	// 发布与移除订阅共用单次持锁；满缓冲区继续丢弃，发送不会等待消费者，
+	// 且严格保持单调 Seq 顺序与 SetDB 原子性，不在锁内调用 json.Marshal。
+	for sub := range s.subs {
+		select {
+		case sub <- l:
+		default:
 		}
 	}
-	sentRaw := false
-	for {
-		s.mu.Lock()
-		if !sentRaw {
-			s.seq++
-			l.Seq = s.seq
-			s.ring = append(s.ring, l)
-			if len(s.ring) > s.cap {
-				s.ring = s.ring[len(s.ring)-s.cap:]
-			}
-			// 发布与移除订阅共用锁；满缓冲区继续丢弃，发送不会等待消费者。
-			for sub := range s.subs {
-				select {
-				case sub <- l:
-				default:
-				}
-			}
-			sentRaw = true
-		}
-		ch := s.dbCh
-		if len(s.encSubs) > 0 && len(bodySuffix) == 0 {
-			s.mu.Unlock()
-			raw, _ := json.Marshal(l)
-			if rest, ok := bytes.CutPrefix(raw, []byte(`{"seq":`+fmt.Sprint(l.Seq))); ok {
-				bodySuffix = rest
-			} else {
-				bodySuffix = raw
-			}
-			continue
-		}
-		if len(s.encSubs) > 0 {
-			data := make([]byte, 0, len(bodySuffix)+28)
-			data = fmt.Appendf(data, `{"seq":%d`, l.Seq)
-			data = append(data, bodySuffix...)
-			enc := encodedLogLine{seq: l.Seq, data: data}
-			for sub := range s.encSubs {
-				select {
-				case sub <- enc:
-				default:
-				}
-			}
-		}
-		s.mu.Unlock()
-
-		// Async DB write (non-blocking; drops if channel is full under extreme load).
-		if ch != nil {
+	if len(s.encSubs) > 0 {
+		enc := &encodedLogLine{seq: l.Seq, line: l}
+		for sub := range s.encSubs {
 			select {
-			case ch <- dbWriteReq{seq: l.Seq, ll: l}:
+			case sub <- enc:
 			default:
 			}
 		}
-		return
+	}
+	ch := s.dbCh
+	s.mu.Unlock()
+
+	// Async DB write (non-blocking; drops if channel is full under extreme load).
+	if ch != nil {
+		select {
+		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
+		default:
+		}
 	}
 }
 
@@ -321,23 +299,19 @@ func (s *logSinkT) subscribe() (<-chan LogLine, func()) {
 	}
 }
 
-func (s *logSinkT) subscribeEncoded() (<-chan encodedLogLine, func()) {
-	ch := make(chan encodedLogLine, 256)
+func (s *logSinkT) subscribeEncoded() (<-chan *encodedLogLine, func()) {
+	ch := make(chan *encodedLogLine, 256)
 	s.mu.Lock()
 	if s.encSubs == nil {
-		s.encSubs = map[chan encodedLogLine]struct{}{}
+		s.encSubs = map[chan *encodedLogLine]struct{}{}
 	}
 	s.encSubs[ch] = struct{}{}
-	s.encSubCount.Add(1)
 	s.mu.Unlock()
 	var once sync.Once
 	return ch, func() {
 		once.Do(func() {
 			s.mu.Lock()
-			if _, ok := s.encSubs[ch]; ok {
-				delete(s.encSubs, ch)
-				s.encSubCount.Add(-1)
-			}
+			delete(s.encSubs, ch)
 			s.mu.Unlock()
 			close(ch)
 		})

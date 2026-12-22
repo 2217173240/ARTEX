@@ -21,21 +21,21 @@ func TestBroadcasterSubscribeEncodedAndLogSinkEncoded(t *testing.T) {
 	act := db.Activity{ID: 12, NodeID: &nid, Worker: "w1", Kind: "text", Summary: "hello"}
 	b.Publish("t1", act)
 	want, _ := json.Marshal(activityDTO(act))
-	for _, ch := range []<-chan encodedActivity{ch1, ch2} {
+	for _, ch := range []<-chan *encodedActivity{ch1, ch2} {
 		got := <-ch
-		if got.id != 12 || got.nodeID == nil || *got.nodeID != 77 || string(got.data) != string(want) {
+		if got.id != 12 || got.nodeID == nil || *got.nodeID != 77 || string(got.bytes()) != string(want) {
 			t.Fatalf("encodedActivity mismatch: got=%+v want=%s", got, want)
 		}
 	}
 
-	sink := &logSinkT{cap: 10, subs: map[chan LogLine]struct{}{}, encSubs: map[chan encodedLogLine]struct{}{}}
+	sink := &logSinkT{cap: 10, subs: map[chan LogLine]struct{}{}, encSubs: map[chan *encodedLogLine]struct{}{}}
 	lch1, lunsub1 := sink.subscribeEncoded()
 	defer lunsub1()
 	lch2, lunsub2 := sink.subscribeEncoded()
 	defer lunsub2()
 	sink.add(LogLine{TS: "2026-12-22T00:00:00Z", Level: "info", Tag: "sys", Text: "[sys] ok"})
 	l1, l2 := <-lch1, <-lch2
-	if l1.seq != 1 || l2.seq != 1 || string(l1.data) != string(l2.data) {
+	if l1.seq != 1 || l2.seq != 1 || string(l1.bytes()) != string(l2.bytes()) {
 		t.Fatalf("encodedLogLine mismatch: %+v vs %+v", l1, l2)
 	}
 }

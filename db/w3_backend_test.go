@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -128,5 +129,68 @@ func TestActivityTraceSearchEscapesLikeWildcards(t *testing.T) {
 				t.Fatalf("%s(%q) = %+v, want single match %q", name, tc.query, got, tc.want)
 			}
 		}
+	}
+}
+
+func TestConcurrentAssetUpsertsNoDeadlock(t *testing.T) {
+	d, _, _ := testSetup(t)
+	as := d.Assets()
+	root := fmt.Sprintf("w3-lock-%d.example.com", time.Now().UnixNano())
+	sub := "api." + root
+	ip := "198.51.100.77"
+
+	const workers = 12
+	const rounds = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*rounds*4)
+	start := make(chan struct{})
+	for w := range workers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			for r := range rounds {
+				var err error
+				switch (workerID + r) % 4 {
+				case 0:
+					_, err = as.UpsertSubdomain(UpsertSubdomainReq{
+						Domain:      sub,
+						RecordType:  "A",
+						RecordValue: []string{ip, "198.51.100.76"},
+						TaskID:      1,
+					})
+				case 1:
+					_, err = as.UpsertHTTPService(UpsertHTTPServiceReq{
+						URL:    "https://" + sub + ":443",
+						IP:     ip,
+						TaskID: 1,
+					})
+				case 2:
+					_, err = as.UpsertOtherService(UpsertOtherServiceReq{
+						Domain:      sub,
+						IP:          ip,
+						Port:        2222,
+						ServiceName: "ssh",
+						TaskID:      1,
+					})
+				case 3:
+					_, err = as.UpsertEndpoint(UpsertEndpointReq{
+						URL:    "https://" + sub + "/v1/health",
+						Method: "GET",
+						IP:     ip,
+						TaskID: 1,
+					})
+				}
+				if err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent asset upsert failed (deadlock/aborted tx): %v", err)
 	}
 }

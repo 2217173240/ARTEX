@@ -3356,7 +3356,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 			if !authorized(false) {
 				return
 			}
-			sendRaw(l.data)
+			sendRaw(l.bytes())
 		case <-ping.C:
 			if !authorized(true) {
 				return
@@ -3492,7 +3492,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !authorized(false) {
 				return
 			}
-			sendRawSSE(a.id, a.data)
+			sendRawSSE(a.id, a.bytes())
 		case <-ping.C:
 			if !authorized(true) {
 				return

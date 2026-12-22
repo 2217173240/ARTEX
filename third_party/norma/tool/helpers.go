@@ -99,7 +99,8 @@ func alreadyCaptured(s string, max int) bool {
 	}
 	if strings.HasSuffix(s, " </persisted-output>") {
 		const prefix = "\n\n... <persisted-output>[Output too large: full "
-		if idx := strings.LastIndex(s, prefix); idx >= 0 && idx <= max && persistedOutputSuffixRE.MatchString(s[idx:]) {
+		const maxPersistedSuffixBytes = 512
+		if idx := strings.LastIndex(s, prefix); idx >= 0 && idx <= max && len(s)-idx <= maxPersistedSuffixBytes && persistedOutputSuffixRE.MatchString(s[idx:]) {
 			return true
 		}
 	}

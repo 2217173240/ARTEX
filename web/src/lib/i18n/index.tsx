@@ -62,6 +62,13 @@ const I18nContext = createContext({
   t: (text: string, params?: Record<string, string | number | null | undefined>) => translate("zh-CN", text, params),
 });
 
+function applyActiveLocale(next: Locale) {
+  activeLocaleState = next;
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = next;
+  }
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
   // The server and initial client render both use Chinese; preferences load after hydration.
   const [locale, updateLocale] = useState<Locale>("zh-CN");
@@ -77,28 +84,32 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       if (target) {
         requestedLocaleRef.current = target;
         if (target === "en" && dictionary === null) {
+          applyActiveLocale("zh-CN");
           void loadLocale("en")
             .then(() => {
-              if (mountedRef.current && requestedLocaleRef.current === "en") updateLocale("en");
+              if (mountedRef.current && requestedLocaleRef.current === "en") {
+                applyActiveLocale("en");
+                updateLocale("en");
+              }
             })
             .catch(() => {
               /* Retain Chinese fallback if dictionary chunk fails to load. */
             });
         } else {
+          applyActiveLocale(target);
           updateLocale(target);
         }
+      } else {
+        applyActiveLocale("zh-CN");
       }
     } catch {
+      applyActiveLocale("zh-CN");
       // Storage can be unavailable or contain malformed data; retain the default.
     }
     return () => {
       mountedRef.current = false;
     };
   }, []);
-  useEffect(() => {
-    activeLocaleState = locale;
-    document.documentElement.lang = locale;
-  }, [locale]);
   const setLocale = useCallback((next: Locale) => {
     requestedLocaleRef.current = next;
     try {
@@ -110,7 +121,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       void loadLocale("en")
         .then(() => {
           if (mountedRef.current && requestedLocaleRef.current === "en") {
-            activeLocaleState = "en";
+            applyActiveLocale("en");
             updateLocale("en");
           }
         })
@@ -119,7 +130,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
         });
       return;
     }
-    activeLocaleState = next;
+    applyActiveLocale(next);
     updateLocale(next);
   }, []);
   const value = useMemo(

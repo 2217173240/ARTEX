@@ -489,30 +489,45 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 		return 0, err
 	}
 
-	// side effect 1: ensure root domain exists
-	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
+	// Canonical asset lock order: Tier 1 root_domain -> Tier 2 sorted IPs -> Tier 3 subdomain -> Tier 4 leaf.
+	if _, err := s.UpsertRootDomain(UpsertRootDomainReq{
 		Domain: rootDomain,
 		TaskID: req.TaskID,
-	})
+	}); err != nil {
+		return 0, err
+	}
 
-	// side effect 2: if A/AAAA record, upsert each IP + bind domain.
+	// side effect 2: if A/AAAA record, upsert each canonical IP in sorted order + bind domain.
 	// RecordValue is []string; each element may itself be comma-separated (legacy).
 	var ipStr string // first valid IP, used for the subdomain row itself
 	if req.RecordType == "A" || req.RecordType == "AAAA" {
+		seenIPs := make(map[string]struct{}, len(req.RecordValue))
+		sortedIPs := make([]string, 0, len(req.RecordValue))
 		for _, rv := range req.RecordValue {
 			for _, part := range strings.Split(rv, ",") {
 				candidate := strings.TrimSpace(part)
 				if candidate == "" || net.ParseIP(candidate) == nil {
 					continue
 				}
+				canon := canonicalAssetIP(candidate)
 				if ipStr == "" {
-					ipStr = candidate
+					ipStr = canon
 				}
-				_, _ = s.UpsertIP(UpsertIPReq{
-					IP:           candidate,
-					BoundDomains: []string{domain},
-					TaskID:       req.TaskID,
-				})
+				if _, dup := seenIPs[canon]; dup {
+					continue
+				}
+				seenIPs[canon] = struct{}{}
+				sortedIPs = append(sortedIPs, canon)
+			}
+		}
+		sort.Strings(sortedIPs)
+		for _, ip := range sortedIPs {
+			if _, err := s.UpsertIP(UpsertIPReq{
+				IP:           ip,
+				BoundDomains: []string{domain},
+				TaskID:       req.TaskID,
+			}); err != nil {
+				return 0, err
 			}
 		}
 	}
@@ -725,6 +740,27 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 		faviconVal = req.FaviconMMH3
 	}
 
+	var ipReq *UpsertIPReq
+	if req.IP != "" {
+		var boundDomains []string
+		if domain != "" {
+			boundDomains = []string{domain}
+		}
+		var openPorts []PortService
+		if port > 0 {
+			openPorts = []PortService{{Port: port, Service: serviceName}}
+		}
+		ipReq = &UpsertIPReq{
+			IP:           req.IP,
+			BoundDomains: boundDomains,
+			OpenPorts:    openPorts,
+			TaskID:       req.TaskID,
+		}
+	}
+	if err := s.ensureHostAndIPAssets(domain, rootDomain, ipReq, req.TaskID); err != nil {
+		return 0, err
+	}
+
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
@@ -761,25 +797,6 @@ RETURNING id`,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
-	}
-
-	// side effects: register root_domain + subdomain as their own assets too
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
-	if req.IP != "" {
-		var boundDomains []string
-		if domain != "" {
-			boundDomains = []string{domain}
-		}
-		var openPorts []PortService
-		if port > 0 {
-			openPorts = []PortService{{Port: port, Service: serviceName}}
-		}
-		_, _ = s.UpsertIP(UpsertIPReq{
-			IP:           req.IP,
-			BoundDomains: boundDomains,
-			OpenPorts:    openPorts,
-			TaskID:       req.TaskID,
-		})
 	}
 	return id, nil
 }
@@ -863,6 +880,23 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 		csegVal = cseg
 	}
 
+	var ipReq *UpsertIPReq
+	if req.IP != "" && req.Port > 0 {
+		var boundDomains []string
+		if domain != "" {
+			boundDomains = []string{domain}
+		}
+		ipReq = &UpsertIPReq{
+			IP:           req.IP,
+			BoundDomains: boundDomains,
+			OpenPorts:    []PortService{{Port: req.Port, Service: serviceName}},
+			TaskID:       req.TaskID,
+		}
+	}
+	if err := s.ensureHostAndIPAssets(domain, rootDomain, ipReq, req.TaskID); err != nil {
+		return 0, err
+	}
+
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
@@ -890,34 +924,29 @@ RETURNING id`,
 	if err != nil {
 		return 0, err
 	}
-
-	// side effects
-	if req.IP != "" && req.Port > 0 {
-		var boundDomains []string
-		if domain != "" {
-			boundDomains = []string{domain}
-		}
-		_, _ = s.UpsertIP(UpsertIPReq{
-			IP:           req.IP,
-			BoundDomains: boundDomains,
-			OpenPorts:    []PortService{{Port: req.Port, Service: serviceName}},
-			TaskID:       req.TaskID,
-		})
-	}
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
 	return id, nil
 }
 
-// linkHostAssets ensures a service/endpoint's host is also registered as its own
-// root_domain and (when it's a real subdomain, not the apex or an IP) subdomain
-// asset — so those asset types stay populated and can anchor task scope. Best-effort.
-func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) {
+// ensureHostAndIPAssets acquires parent asset row locks in one global canonical
+// order (Tier 1 root_domain -> Tier 2 ip -> Tier 3 subdomain) before any leaf
+// service/endpoint upsert, eliminating AB-BA deadlocks under concurrent writes.
+func (s *AssetStore) ensureHostAndIPAssets(domain, rootDomain string, ipReq *UpsertIPReq, taskID int64) error {
 	if rootDomain != "" {
-		_, _ = s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID})
+		if _, err := s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID}); err != nil {
+			return err
+		}
+	}
+	if ipReq != nil {
+		if _, err := s.UpsertIP(*ipReq); err != nil {
+			return err
+		}
 	}
 	if domain != "" && domain != rootDomain && net.ParseIP(domain) == nil {
-		_, _ = s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
+		if _, err := s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID}); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // =====================================================================
@@ -991,6 +1020,14 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 		csegVal = cseg
 	}
 
+	var ipReq *UpsertIPReq
+	if req.IP != "" {
+		ipReq = &UpsertIPReq{IP: req.IP, TaskID: req.TaskID}
+	}
+	if err := s.ensureHostAndIPAssets(domain, rootDomain, ipReq, req.TaskID); err != nil {
+		return 0, err
+	}
+
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
@@ -1017,12 +1054,6 @@ RETURNING id`,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
-	}
-	// side effects: endpoint previously registered none — register its host as
-	// root_domain + subdomain(+IP) so those asset types get populated too.
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
-	if req.IP != "" {
-		_, _ = s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID})
 	}
 	return id, nil
 }

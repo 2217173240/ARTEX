@@ -221,7 +221,8 @@ func isResponseHeaderTimeoutErr(err error) bool {
 // and translates the abort into ErrLLMStreamIdleTimeout when the caller's
 // context is still live.
 type idleTimerState struct {
-	done bool
+	done  bool
+	fired bool
 }
 
 type idleTimeoutReadCloser struct {
@@ -230,6 +231,7 @@ type idleTimeoutReadCloser struct {
 	cancelReq   context.CancelFunc
 	idleTimeout time.Duration
 	timedOut    atomic.Bool
+	closed      atomic.Bool
 	closeOnce   sync.Once
 	timerMu     sync.Mutex
 	timer       *time.Timer
@@ -244,13 +246,17 @@ func (r *idleTimeoutReadCloser) idleTimeoutErr() error {
 }
 
 func (r *idleTimeoutReadCloser) armTimer() *idleTimerState {
-	if r.idleTimeout <= 0 {
+	if r.idleTimeout <= 0 || r.closed.Load() {
 		return nil
 	}
 	r.timerMu.Lock()
 	defer r.timerMu.Unlock()
+	if r.closed.Load() {
+		return nil
+	}
 	if r.timer != nil && r.timerState != nil {
 		r.timerState.done = false
+		r.timerState.fired = false
 		r.timer.Reset(r.idleTimeout)
 		return r.timerState
 	}
@@ -258,11 +264,12 @@ func (r *idleTimeoutReadCloser) armTimer() *idleTimerState {
 	r.timerState = state
 	r.timer = time.AfterFunc(r.idleTimeout, func() {
 		r.timerMu.Lock()
-		if state.done {
+		if state.done || r.closed.Load() {
 			r.timerMu.Unlock()
 			return
 		}
 		state.done = true
+		state.fired = true
 		r.timedOut.Store(true)
 		r.timerMu.Unlock()
 		r.cancelReq()
@@ -276,11 +283,15 @@ func (r *idleTimeoutReadCloser) disarmTimer(state *idleTimerState) bool {
 	}
 	r.timerMu.Lock()
 	defer r.timerMu.Unlock()
-	if state.done {
+	if state.fired && !r.closed.Load() {
 		r.timedOut.Store(true)
 		r.timer = nil
 		r.timerState = nil
 		return true
+	}
+	if state.done {
+		// Marked done by Close() rather than the idle timer firing.
+		return false
 	}
 	state.done = true
 	if r.timer != nil && !r.timer.Stop() {
@@ -293,7 +304,7 @@ func (r *idleTimeoutReadCloser) disarmTimer(state *idleTimerState) bool {
 }
 
 func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
-	if r.timedOut.Load() {
+	if r.timedOut.Load() && !r.closed.Load() {
 		if parentErr := r.parentCtx.Err(); parentErr != nil {
 			return 0, parentErr
 		}
@@ -309,7 +320,7 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 			if parentErr := r.parentCtx.Err(); parentErr != nil {
 				return 0, parentErr
 			}
-			if fired || r.timedOut.Load() {
+			if (fired || r.timedOut.Load()) && !r.closed.Load() {
 				return 0, r.idleTimeoutErr()
 			}
 		}
@@ -319,12 +330,12 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 		if parentErr := r.parentCtx.Err(); parentErr != nil {
 			return n, parentErr
 		}
-		if fired || r.timedOut.Load() {
+		if (fired || r.timedOut.Load()) && !r.closed.Load() {
 			return n, r.idleTimeoutErr()
 		}
 		return n, io.EOF
 	}
-	if (fired || r.timedOut.Load()) && r.parentCtx.Err() == nil {
+	if (fired || r.timedOut.Load()) && !r.closed.Load() && r.parentCtx.Err() == nil {
 		return n, r.idleTimeoutErr()
 	}
 	return n, err
@@ -333,6 +344,7 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 func (r *idleTimeoutReadCloser) Close() error {
 	var err error
 	r.closeOnce.Do(func() {
+		r.closed.Store(true)
 		r.timerMu.Lock()
 		if r.timerState != nil {
 			r.timerState.done = true

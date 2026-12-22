@@ -29,7 +29,7 @@ func TestLogSinkSetDBMonotonicOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := &logSinkT{cap: 16, subs: map[chan LogLine]struct{}{}, encSubs: map[chan encodedLogLine]struct{}{}, out: io.Discard}
+	s := &logSinkT{cap: 16, subs: map[chan LogLine]struct{}{}, encSubs: map[chan *encodedLogLine]struct{}{}, out: io.Discard}
 	s.add(LogLine{Tag: tag, Text: "startup-1"})
 	s.add(LogLine{Tag: tag, Text: "startup-2"})
 	_, preCursor := s.recent(0, 16)
@@ -195,7 +195,7 @@ func authedSSERequest(t *testing.T, s *Server, target string, ctx context.Contex
 
 func TestStreamLogsBatchesReplayFlush(t *testing.T) {
 	orig := logSink
-	testSink := &logSinkT{cap: 128, subs: map[chan LogLine]struct{}{}, encSubs: map[chan encodedLogLine]struct{}{}, out: io.Discard}
+	testSink := &logSinkT{cap: 128, subs: map[chan LogLine]struct{}{}, encSubs: map[chan *encodedLogLine]struct{}{}, out: io.Discard}
 	logSink = testSink
 	t.Cleanup(func() { logSink = orig })
 
@@ -342,5 +342,46 @@ func TestSideEventsNotifyWakesImmediately(t *testing.T) {
 	rec.mu.Unlock()
 	if !strings.Contains(body, "instant update") {
 		t.Fatalf("sideEvents missed notified snapshot: %s", body)
+	}
+}
+
+func TestBroadcasterAndLogSinkEncodedStrictFIFO(t *testing.T) {
+	b := NewBroadcaster()
+	rawCh, rawUnsub := b.Subscribe("t1")
+	defer rawUnsub()
+	encCh, encUnsub := b.SubscribeEncoded("t1")
+	defer encUnsub()
+
+	const n = 64
+	for i := int64(1); i <= n; i++ {
+		b.Publish("t1", db.Activity{ID: i, Worker: "w", Kind: "text", Summary: fmt.Sprintf("a-%d", i)})
+	}
+	for i := int64(1); i <= n; i++ {
+		raw := <-rawCh
+		enc := <-encCh
+		if raw.ID != i || enc.id != i {
+			t.Fatalf("out-of-order broadcast at %d: raw=%d enc=%d", i, raw.ID, enc.id)
+		}
+		if len(enc.bytes()) == 0 {
+			t.Fatalf("empty marshaled activity bytes at %d", i)
+		}
+	}
+
+	sink := &logSinkT{cap: 128, subs: map[chan LogLine]struct{}{}, encSubs: map[chan *encodedLogLine]struct{}{}, out: io.Discard}
+	lch, lunsub := sink.subscribeEncoded()
+	defer lunsub()
+	for i := 1; i <= n; i++ {
+		sink.add(LogLine{Tag: "fifo", Text: fmt.Sprintf("log-%d", i)})
+	}
+	var prev int64
+	for i := 1; i <= n; i++ {
+		got := <-lch
+		if got.seq <= prev {
+			t.Fatalf("non-monotonic logSink encSubs seq at %d: prev=%d got=%d", i, prev, got.seq)
+		}
+		prev = got.seq
+		if !strings.Contains(string(got.bytes()), fmt.Sprintf(`"seq":%d`, got.seq)) {
+			t.Fatalf("marshaled log missing seq=%d: %s", got.seq, got.bytes())
+		}
 	}
 }

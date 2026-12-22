@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -219,5 +220,57 @@ func BenchmarkSeedUnlockFromHistory(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		seedUnlockFromHistory(msgs, func(string) {})
+	}
+}
+
+type blockingReadCloser struct {
+	started chan struct{}
+	unblock chan struct{}
+	err     error
+}
+
+func (b *blockingReadCloser) Read([]byte) (int, error) {
+	close(b.started)
+	<-b.unblock
+	return 0, b.err
+}
+
+func (b *blockingReadCloser) Close() error {
+	select {
+	case <-b.unblock:
+	default:
+		close(b.unblock)
+	}
+	return nil
+}
+
+func TestIdleTimeoutReadCloserConcurrentCloseNotReportedAsIdleTimeout(t *testing.T) {
+	closeErr := errors.New("body closed by caller")
+	body := &blockingReadCloser{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+		err:     closeErr,
+	}
+	rc := &idleTimeoutReadCloser{
+		body:        body,
+		parentCtx:   context.Background(),
+		cancelReq:   func() {},
+		idleTimeout: time.Minute,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := rc.Read(make([]byte, 8))
+		errCh <- err
+	}()
+	<-body.started
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := <-errCh
+	if errors.Is(got, ErrLLMStreamIdleTimeout) {
+		t.Fatalf("concurrent Close() was misattributed as ErrLLMStreamIdleTimeout: %v", got)
+	}
+	if !errors.Is(got, closeErr) {
+		t.Fatalf("got %v, want %v", got, closeErr)
 	}
 }
