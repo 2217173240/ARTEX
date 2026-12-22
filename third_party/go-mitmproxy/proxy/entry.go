@@ -159,8 +159,11 @@ func (e *entry) start() error {
 	if err != nil {
 		return err
 	}
+	return e.serve(ln)
+}
 
-	log.Infof("Proxy start listen at %v\n", e.server.Addr)
+func (e *entry) serve(ln net.Listener) error {
+	log.Infof("Proxy start listen at %v\n", ln.Addr())
 	pln := &wrapListener{
 		Listener: ln,
 		proxy:    e.proxy,

@@ -58,7 +58,7 @@ jobs:
         with:
           name: ${{ inputs.frontend-artifact }}
           path: server/webui/dist
-      - name: Build native-channel executable
+      - name: Build native executables and smoke test
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.os }}
@@ -69,39 +69,19 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           suffix=""; if [ "$GOOS" = windows ]; then suffix=.exe; fi
-          go build -tags embedui -trimpath -ldflags "-s -w -X main.version=$VERSION -X github.com/Autumn-27/artex/distribution.BuildChannel=$CHANNEL" -o "dist/artex$suffix" ./cmd/artex
           python=python3; if [ "$GOOS" = windows ]; then python=python; fi
-          "$python" scripts/native-smoke.py "dist/artex$suffix"
-      - name: Build native non-embedded executable
-        env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          suffix=""; if [ "$GOOS" = windows ]; then suffix=.exe; fi
-          go build -trimpath -o "$RUNNER_TEMP/artex-native-$GOOS-$GOARCH$suffix" ./cmd/artex
-      - name: Native credential and file-boundary regressions
-        env:
-          CGO_ENABLED: "0"
-          ARTEX_CONFIG: ""
-          ARTEX_PG_DSN: ""
-          ARTEX_REVIEW_LIVE_CONFIG: ""
-          OPENAI_API_KEY: ""
-          ANTHROPIC_API_KEY: ""
-          ARTEX_LLM_PROVIDER: ""
-          ARTEX_LLM_BASE_URL: ""
-          ARTEX_LLM_MODEL: ""
-          ARTEX_LLM_PROXY: ""
-        run: |
-          go test -count=1 ./server -run '^Test(AuthState|SetupTokenFile|JWTKeyConcurrentCreation|PrepareAuthSetup|AuthInitRequiresOwnership|AdminSessionsRequire|WorkspaceRejectsEscapingSymlinks|WorkspaceNormalFlowsAndRelativeSymlinks|WorkspaceReadSizeAndBinaryLimits|ChatUploadConcurrentNamesDoNotClobber|SkillPath)'
-          go test -timeout 60s -v -count=1 ./evidence -run '^TestEvidenceNative'
-          go test -tags embedui -timeout 60s -v -count=1 ./server -run '^TestWebUI'
-      - name: Native portable updater and process environment regressions
-        env:
-          CGO_ENABLED: "0"
-        run: go test -timeout 180s -count=1 ./selfupdate ./internal/processenv
-      - name: Native tool environment and Python cancellation regressions
+          # Build embedded release-channel binary first, then overlap its smoke
+          # check with the non-embedded build (different output paths, shared GOCACHE).
+          go build -tags embedui -trimpath -ldflags "-s -w -X main.version=$VERSION -X github.com/Autumn-27/artex/distribution.BuildChannel=$CHANNEL" -o "dist/artex$suffix" ./cmd/artex
+          "$python" scripts/native-smoke.py "dist/artex$suffix" &
+          smoke_pid=$!
+          go build -trimpath -o "$RUNNER_TEMP/artex-native-$GOOS-$GOARCH$suffix" ./cmd/artex &
+          nonembed_pid=$!
+          failed=0
+          wait "$smoke_pid" || failed=1
+          wait "$nonembed_pid" || failed=1
+          exit "$failed"
+      - name: Native credential, updater, process, and tool-environment regressions
         env:
           CGO_ENABLED: "0"
           ARTEX_CONFIG: ""
@@ -119,7 +99,37 @@ jobs:
           python=python3; if [ "$TARGET_OS" = windows ]; then python=python; fi
           ARTEX_TEST_PYTHON=$("$python" -c 'import sys; assert sys.version_info.major == 3; print(sys.executable)')
           export ARTEX_TEST_PYTHON
-          go test -timeout 60s -count=1 ./agent ./server -run '^Test(ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)'
+          tmp="$(mktemp -d "${RUNNER_TEMP}/native-tests.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          names=()
+          pids=()
+          run_bg() {
+            local name="$1"; shift
+            names+=("$name")
+            ("$@") >"$tmp/$name.log" 2>&1 &
+            pids+=("$!")
+          }
+          # Combine the two non-embedui ./server selections into one invocation so
+          # ./server compiles and links once instead of twice, and overlap with
+          # the remaining independent package suites.
+          run_bg server-native go test -timeout 120s -count=1 ./server -run '^Test(AuthState|SetupTokenFile|JWTKeyConcurrentCreation|PrepareAuthSetup|AuthInitRequiresOwnership|AdminSessionsRequire|WorkspaceRejectsEscapingSymlinks|WorkspaceNormalFlowsAndRelativeSymlinks|WorkspaceReadSizeAndBinaryLimits|ChatUploadConcurrentNamesDoNotClobber|SkillPath|ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)'
+          run_bg evidence-native go test -timeout 60s -v -count=1 ./evidence -run '^TestEvidenceNative'
+          run_bg server-webui go test -tags embedui -timeout 60s -v -count=1 ./server -run '^TestWebUI'
+          run_bg selfupdate-processenv go test -timeout 180s -count=1 ./selfupdate ./internal/processenv
+          run_bg agent-env go test -timeout 60s -count=1 ./agent -run '^Test(ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)'
+          failed=0
+          for i in "${!pids[@]}"; do
+            name="${names[$i]}"
+            if wait "${pids[$i]}"; then
+              echo "=== PASS: $name ==="
+              cat "$tmp/$name.log"
+            else
+              echo "=== FAIL: $name ===" >&2
+              cat "$tmp/$name.log" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Set up and verify pinned nfpm
         if: matrix.os == 'linux'
         run: |
@@ -143,17 +153,35 @@ jobs:
           phase_started() { printf '[%s] %s started.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"; }
           phase_finished() { printf '[%s] %s completed; elapsed=%ss.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2"; }
           mkdir -p previous
-          for format in deb rpm; do
-            phase_started "package $format"
-            start=$SECONDS
-            if [ "$format" = rpm ]; then
-              go build -tags embedui -trimpath -ldflags "-s -w -X main.version=$VERSION -X github.com/Autumn-27/artex/distribution.BuildChannel=$format" -o dist/artex ./cmd/artex
-            fi
-            bash scripts/package-linux.sh --binary dist/artex --version "$VERSION" --arch "$ARCH" --format "$format" --outdir dist
-            bash scripts/package-linux.sh --binary dist/artex --version 0.0.0 --arch "$ARCH" --format "$format" --outdir previous
-            python3 packaging/linux/verify-package.py "dist/artex-$VERSION-linux-$ARCH.$format" "$ARCH"
-            phase_finished "package $format" "$((SECONDS - start))"
-          done
+          rpm_bin="$RUNNER_TEMP/artex-rpm"
+          phase_started "package deb + build rpm binary"
+          start=$SECONDS
+          go build -tags embedui -trimpath -ldflags "-s -w -X main.version=$VERSION -X github.com/Autumn-27/artex/distribution.BuildChannel=rpm" -o "$rpm_bin" ./cmd/artex &
+          rpm_build_pid=$!
+          bash scripts/package-linux.sh --binary dist/artex --version "$VERSION" --arch "$ARCH" --format deb --outdir dist &
+          deb_cur_pid=$!
+          bash scripts/package-linux.sh --binary dist/artex --version 0.0.0 --arch "$ARCH" --format deb --outdir previous &
+          deb_prev_pid=$!
+          failed=0
+          wait "$deb_cur_pid" || failed=1
+          wait "$deb_prev_pid" || failed=1
+          wait "$rpm_build_pid" || failed=1
+          test "$failed" -eq 0
+          python3 packaging/linux/verify-package.py "dist/artex-$VERSION-linux-$ARCH.deb" "$ARCH"
+          phase_finished "package deb + build rpm binary" "$((SECONDS - start))"
+
+          phase_started "package rpm"
+          start=$SECONDS
+          bash scripts/package-linux.sh --binary "$rpm_bin" --version "$VERSION" --arch "$ARCH" --format rpm --outdir dist &
+          rpm_cur_pid=$!
+          bash scripts/package-linux.sh --binary "$rpm_bin" --version 0.0.0 --arch "$ARCH" --format rpm --outdir previous &
+          rpm_prev_pid=$!
+          failed=0
+          wait "$rpm_cur_pid" || failed=1
+          wait "$rpm_prev_pid" || failed=1
+          test "$failed" -eq 0
+          python3 packaging/linux/verify-package.py "dist/artex-$VERSION-linux-$ARCH.rpm" "$ARCH"
+          phase_finished "package rpm" "$((SECONDS - start))"
       - name: Validate DEB and RPM install lifecycle
         if: matrix.os == 'linux'
         env:
@@ -161,15 +189,16 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          phase_started() { printf '[%s] %s started.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"; }
-          phase_finished() { printf '[%s] %s completed; elapsed=%ss.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2"; }
-          for format in deb rpm; do
-            image=ubuntu:24.04; if [ "$format" = rpm ]; then image=fedora:43; fi
-            phase_started "lifecycle $format upgrade"
+          tmp="$(mktemp -d "${RUNNER_TEMP}/linux-lifecycle.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          run_format() {
+            local format="$1" image="$2"
+            local start
+            printf '[%s] lifecycle %s upgrade started.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$format"
             start=$SECONDS
             docker run --rm -v "$PWD:/workspace:ro" -w /workspace "$image" bash packaging/linux/smoke-container.sh "$format" "/workspace/previous/artex-0.0.0-linux-$ARCH.$format" "/workspace/dist/artex-$VERSION-linux-$ARCH.$format"
-            phase_finished "lifecycle $format upgrade" "$((SECONDS - start))"
-            phase_started "lifecycle $format fresh install"
+            printf '[%s] lifecycle %s upgrade completed; elapsed=%ss.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$format" "$((SECONDS - start))"
+            printf '[%s] lifecycle %s fresh install started.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$format"
             start=$SECONDS
             # Exercise the installed entry point in a separate disposable container.
             docker run --rm -e FORMAT="$format" -e PACKAGE="/workspace/dist/artex-$VERSION-linux-$ARCH.$format" -v "$PWD:/workspace:ro" -w /workspace "$image" bash -ec '
@@ -182,8 +211,30 @@ jobs:
               fi
               python3 scripts/native-smoke.py /usr/bin/artex
             '
-            phase_finished "lifecycle $format fresh install" "$((SECONDS - start))"
-          done
+            printf '[%s] lifecycle %s fresh install completed; elapsed=%ss.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$format" "$((SECONDS - start))"
+          }
+          run_format deb ubuntu:24.04 >"$tmp/deb.log" 2>&1 &
+          deb_pid=$!
+          run_format rpm fedora:43 >"$tmp/rpm.log" 2>&1 &
+          rpm_pid=$!
+          failed=0
+          if wait "$deb_pid"; then
+            echo "=== PASS: deb lifecycle ==="
+            cat "$tmp/deb.log"
+          else
+            echo "=== FAIL: deb lifecycle ===" >&2
+            cat "$tmp/deb.log" >&2
+            failed=1
+          fi
+          if wait "$rpm_pid"; then
+            echo "=== PASS: rpm lifecycle ==="
+            cat "$tmp/rpm.log"
+          else
+            echo "=== FAIL: rpm lifecycle ===" >&2
+            cat "$tmp/rpm.log" >&2
+            failed=1
+          fi
+          exit "$failed"
       - name: Package and validate unsigned PKG installation
         if: matrix.os == 'darwin'
         env:
@@ -191,12 +242,18 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          bash scripts/package-macos.sh --binary dist/artex --version "$VERSION" --arch "$ARCH" --outdir dist
+          bash scripts/package-macos.sh --binary dist/artex --version "$VERSION" --arch "$ARCH" --outdir dist &
+          cur_pkg_pid=$!
+          bash scripts/package-macos.sh --binary dist/artex --version 0.0.0 --arch "$ARCH" --outdir previous &
+          prev_pkg_pid=$!
+          failed=0
+          wait "$cur_pkg_pid" || failed=1
+          wait "$prev_pkg_pid" || failed=1
+          test "$failed" -eq 0
           package="dist/artex-$VERSION-darwin-$ARCH.pkg"
           pkgutil --expand-full "$package" "$RUNNER_TEMP/pkg-expanded"
           grep -q 'io.github.2217173240.artex' "$RUNNER_TEMP/pkg-expanded/Distribution"
           test ! -e /Applications/ARTEX.app
-          bash scripts/package-macos.sh --binary dist/artex --version 0.0.0 --arch "$ARCH" --outdir previous
           sentinel="$HOME/Library/Application Support/ARTEX/native-ci-preserve"
           mkdir -p "$(dirname "$sentinel")"
           echo preserve > "$sentinel"
@@ -211,11 +268,33 @@ jobs:
           sudo pkgutil --forget io.github.2217173240.artex
           grep -Fx preserve "$sentinel"
           rm "$sentinel"
+      - name: Restore pinned WiX 4.0.6 cache
+        if: matrix.os == 'windows'
+        id: wix-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/artex-wix
+          key: ${{ runner.os }}-${{ runner.arch }}-wix-4.0.6-a94dd42ae1fb56b3
       - name: Set up and verify pinned WiX
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
-          $wixBin = ./scripts/setup-wix.ps1 -Destination (Join-Path $env:RUNNER_TEMP 'artex-wix')
+          $ErrorActionPreference = 'Stop'
+          $wixDir = Join-Path $env:RUNNER_TEMP 'artex-wix'
+          $cachedTool = Join-Path $wixDir 'wix.exe'
+          if (Test-Path -LiteralPath $cachedTool -PathType Leaf) {
+            $env:DOTNET_ROLL_FORWARD = 'Major'
+            $versionOutput = (& $cachedTool --version | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $versionOutput -match '^4\.0\.6(?:\+.*)?$') {
+              Write-Host "[$([DateTimeOffset]::UtcNow.ToString('o'))] WiX cache hit verified; version=$versionOutput."
+              $wixBin = [IO.Path]::GetFullPath($cachedTool)
+            } else {
+              Remove-Item $wixDir -Recurse -Force
+              $wixBin = ./scripts/setup-wix.ps1 -Destination $wixDir
+            }
+          } else {
+            $wixBin = ./scripts/setup-wix.ps1 -Destination $wixDir
+          }
           "WIX_BIN=$wixBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Package unsigned MSI installers
         if: matrix.os == 'windows'
@@ -224,10 +303,42 @@ jobs:
           VERSION: ${{ inputs.version }}
           ARCH: ${{ matrix.arch }}
         run: |
-          ./scripts/package-windows.ps1 -Binary dist/artex.exe -Version $env:VERSION -Architecture $env:ARCH -OutputDirectory dist
-          ./scripts/package-windows.ps1 -Binary dist/artex.exe -Version 0.0.0 -Architecture $env:ARCH -OutputDirectory previous
+          $ErrorActionPreference = 'Stop'
+          $logDir = Join-Path $env:RUNNER_TEMP 'msi-pkg-logs'
+          New-Item -ItemType Directory -Force $logDir | Out-Null
+
+          function Start-PackageMsi([string]$tag, [string]$binary, [string]$ver, [string]$arch, [string]$outDir) {
+            $outLog = Join-Path $logDir "$tag.out.log"
+            $errLog = Join-Path $logDir "$tag.err.log"
+            $scriptPath = (Resolve-Path './scripts/package-windows.ps1').Path
+            $proc = Start-Process -FilePath pwsh -ArgumentList @(
+              '-NoProfile', '-NonInteractive', '-File', $scriptPath,
+              '-Binary', $binary, '-Version', $ver, '-Architecture', $arch, '-OutputDirectory', $outDir
+            ) -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            return [PSCustomObject]@{ Tag = $tag; Proc = $proc; Out = $outLog; Err = $errLog }
+          }
+
+          function Wait-PackageJobs([object[]]$jobs) {
+            $failed = $false
+            foreach ($j in $jobs) {
+              $j.Proc.WaitForExit()
+              $outText = if (Test-Path $j.Out) { Get-Content $j.Out -Raw } else { '' }
+              $errText = if (Test-Path $j.Err) { Get-Content $j.Err -Raw } else { '' }
+              if ($outText) { Write-Host $outText.TrimEnd() }
+              if ($errText) { Write-Host $errText.TrimEnd() }
+              if ($j.Proc.ExitCode -ne 0) {
+                Write-Host "::error::MSI packaging job '$($j.Tag)' failed with exit code $($j.Proc.ExitCode)."
+                $failed = $true
+              }
+            }
+            if ($failed) { throw 'One or more parallel MSI packaging jobs failed.' }
+          }
+
           if ($env:ARCH -eq 'arm64') {
-            # ARM Windows supports x64, so exercise migration between both packages.
+            # ARM Windows validates cross-arch migration from x64 0.0.0 and x64 same-version
+            # to arm64 current; overlap dist/arm64 MSI packaging with the x64 cross-build,
+            # then package both x64 cross MSIs in parallel.
+            $distJob = Start-PackageMsi 'dist-arm64' 'dist/artex.exe' $env:VERSION 'arm64' 'dist'
             $env:CGO_ENABLED = '0'
             $env:GOOS = 'windows'
             $env:GOARCH = 'amd64'
@@ -236,8 +347,13 @@ jobs:
             go build -tags embedui -trimpath -ldflags "-s -w -X main.version=$env:VERSION -X github.com/Autumn-27/artex/distribution.BuildChannel=msi" -o cross/artex.exe ./cmd/artex
             if ($LASTEXITCODE -ne 0) { throw 'Cross-architecture executable build failed.' }
             Write-Host "[$([DateTimeOffset]::UtcNow.ToString('o'))] ARM runner x64 cross-build completed; elapsed=$($crossBuildTimer.Elapsed)."
-            ./scripts/package-windows.ps1 -Binary cross/artex.exe -Version 0.0.0 -Architecture amd64 -OutputDirectory cross
-            ./scripts/package-windows.ps1 -Binary cross/artex.exe -Version $env:VERSION -Architecture amd64 -OutputDirectory cross
+            $crossPrevJob = Start-PackageMsi 'cross-prev-amd64' 'cross/artex.exe' '0.0.0' 'amd64' 'cross'
+            $crossCurJob = Start-PackageMsi 'cross-cur-amd64' 'cross/artex.exe' $env:VERSION 'amd64' 'cross'
+            Wait-PackageJobs @($distJob, $crossPrevJob, $crossCurJob)
+          } else {
+            $distJob = Start-PackageMsi 'dist-amd64' 'dist/artex.exe' $env:VERSION $env:ARCH 'dist'
+            $prevJob = Start-PackageMsi 'prev-amd64' 'dist/artex.exe' '0.0.0' $env:ARCH 'previous'
+            Wait-PackageJobs @($distJob, $prevJob)
           }
       - name: Validate MSI install, upgrade and uninstall
         if: matrix.os == 'windows'

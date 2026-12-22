@@ -77,6 +77,15 @@ func (proxy *Proxy) Start() error {
 	return proxy.entry.start()
 }
 
+func (proxy *Proxy) StartListener(ln net.Listener) error {
+	go func() {
+		if err := proxy.attacker.start(); err != nil {
+			log.Error(err)
+		}
+	}()
+	return proxy.entry.serve(ln)
+}
+
 func (proxy *Proxy) Close() error {
 	return proxy.entry.close()
 }

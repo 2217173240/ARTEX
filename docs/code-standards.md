@@ -27,6 +27,7 @@ Encode every invariant at the **highest deterministic layer** possible:
 - **Bounded HTTP I/O & canonical IDs**: Request body decoders return HTTP `413 Request Entity Too Large` on `*http.MaxBytesError`; outbound response reads are bounded with `io.LimitReader`; all `ResolveTask` callers propagate canonical `resolved.ID` into delete barriers, inflight counters, and rooted paths (`os.OpenRoot`).
 - **Concurrency hygiene**: Never hold a mutex across network/disk I/O; never read bare `s.ctx` without nil-safe `lifecycleCtx()`; never call `regexp.MustCompile` inside functions; check `ctx.Err()` on clean `EOF` after cancellation.
 - **Package-wide AST guards over point patches**: Prefer whole-package invariants in `server/structural_invariants_test.go` over single-function name checks.
+- **Capability readiness & partial degradation**: Only core dependencies gate startup; optional capabilities register, check readiness at operation boundaries, return explicit handleable unavailable results without faking success or widening blast radius, and recover cleanly after withdrawal (see `docs/capabilities.md`).
 
 ## 4. Product Agent Harness Unhobbling & Evaluator Discipline
 
@@ -47,3 +48,4 @@ Encode every invariant at the **highest deterministic layer** possible:
 - The `changes` job in `quality.yml` checks the required owner rules, gate configuration, and suppression budgets. For PRs and main pushes with a base commit it also checks the diff. Enforcing a human code-owner approval at merge time requires the corresponding GitHub branch rule.
 - `AGENTS.md` is an operational security/engineering input, never a docs-only CI/CodeQL bypass.
 - Run `make nocturnal-review` periodically. Review the candidate report and fixture results before promoting a lesson or pruning its prose.
+- **CI speed & cache discipline**: Measure 50-run queue/setup/exec phases via `gh`, cancel superseded PR runs only (never `main`), skip docs-only CI without stalling required `quality`, stay within the 10 GB cache cap with setup-action caches and precompiled tools, verify consecutive twice-build idempotency, keep non-macOS checks on Ubuntu within the 5-macOS concurrency cap, avoid duplicate cross-job work, and verify optimizations via real push runs (see `docs/ci.md`).

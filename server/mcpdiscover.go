@@ -22,6 +22,20 @@ type mcpClient interface {
 	Close() error
 }
 
+type aliveChecker interface {
+	Alive() bool
+}
+
+func mcpClientAlive(cl mcpClient) bool {
+	if cl == nil {
+		return false
+	}
+	if checker, ok := cl.(aliveChecker); ok {
+		return checker.Alive()
+	}
+	return true
+}
+
 const mcpSetupTimeout = 90 * time.Second
 
 // setupAuthorizedMCP 将单个服务的初始化限制在预算内。成功客户端由调用方关闭，
@@ -89,6 +103,10 @@ type authorizedMCPClient struct {
 	mcpClient
 	pg           *db.DB
 	id, revision int64
+}
+
+func (c *authorizedMCPClient) Alive() bool {
+	return mcpClientAlive(c.mcpClient)
 }
 
 func (c *authorizedMCPClient) Tools(ctx context.Context) ([]actool.CoreTool, error) {

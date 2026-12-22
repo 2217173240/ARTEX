@@ -140,12 +140,13 @@ const TrafficSearchDescription = "查询记录代理已抓取的目标流量（�
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	dir    string
+	addrMu sync.RWMutex
+	addr   string
+	db     *sql.DB
+	wmu    sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	seq    atomic.Int64
+	proxy  *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -173,6 +174,7 @@ type Traffic struct {
 	connsMu sync.Mutex
 	conns   map[net.Conn]struct{}
 	serving sync.WaitGroup
+	exited  atomic.Bool
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -345,10 +347,18 @@ func hostOnly(hostport string) string {
 // ProxyAddr returns the address workers should set as HTTP(S)_PROXY. A bare
 // ":port" means "bind all interfaces" (legacy default), so map it to loopback.
 func (t *Traffic) ProxyAddr() string {
-	if strings.HasPrefix(t.addr, ":") {
-		return "http://127.0.0.1" + t.addr
+	t.addrMu.RLock()
+	addr := t.addr
+	t.addrMu.RUnlock()
+	if strings.HasPrefix(addr, ":") {
+		return "http://127.0.0.1" + addr
 	}
-	return "http://" + t.addr
+	return "http://" + addr
+}
+
+// Active reports whether the traffic proxy has not stopped after startup.
+func (t *Traffic) Active() bool {
+	return t != nil && !t.exited.Load() && !t.stopping()
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy
@@ -394,8 +404,52 @@ func (t *Traffic) Start() error {
 	}
 	t.serving.Add(1)
 	t.connsMu.Unlock()
-	defer t.serving.Done()
+	defer func() {
+		t.exited.Store(true)
+		t.serving.Done()
+	}()
 	return t.proxy.Start()
+}
+
+// StartBackground binds the proxy listener synchronously before serving in a
+// background goroutine. Bind errors return immediately so callers can degrade
+// traffic capture without advertising an unreachable proxy address.
+func (t *Traffic) StartBackground(onExit func(error)) error {
+	t.connsMu.Lock()
+	if t.stopping() {
+		t.connsMu.Unlock()
+		return http.ErrServerClosed
+	}
+	t.addrMu.RLock()
+	listenAddr := t.addr
+	t.addrMu.RUnlock()
+	if listenAddr == "" {
+		listenAddr = ":http"
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		t.connsMu.Unlock()
+		return err
+	}
+	if _, port, splitErr := net.SplitHostPort(listenAddr); splitErr == nil && port == "0" {
+		t.addrMu.Lock()
+		t.addr = ln.Addr().String()
+		t.addrMu.Unlock()
+	}
+	t.exited.Store(false)
+	t.serving.Add(1)
+	t.connsMu.Unlock()
+	go func() {
+		defer func() {
+			t.exited.Store(true)
+			t.serving.Done()
+		}()
+		err := t.proxy.StartListener(ln)
+		if onExit != nil {
+			onExit(err)
+		}
+	}()
+	return nil
 }
 
 // Close stops the listener and all client connections before closing the index.

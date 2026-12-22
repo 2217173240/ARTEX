@@ -89,6 +89,39 @@ class CIHelpersTest(unittest.TestCase):
         self.assertEqual(len(set(sum(groups, []))), len(items))
         self.assertTrue(all(groups))
 
+    def test_backend_package_splitting_is_exact_disjoint_and_balanced(self):
+        pkgs = backend.packages()
+        timings, default_est = backend.load_timings()
+        server_pkg = "github.com/Autumn-27/artex/server"
+        units, unit_timings = backend.expand_work_units(pkgs, timings, default_est, {server_pkg: 3})
+        groups = backend.partition(units, 5, unit_timings, default_est)
+        flat = sum(groups, [])
+        self.assertEqual(len(flat), len(pkgs) - 1 + 3)
+        self.assertEqual(len(set(flat)), len(flat))
+        self.assertTrue(all(groups))
+        # All 3 slices of server must land on distinct shards to eliminate the single-shard tail.
+        server_shards = [idx for idx, g in enumerate(groups) if any(u.startswith(server_pkg + "#") for u in g)]
+        self.assertEqual(len(server_shards), 3)
+
+        all_server_tests = backend.list_package_tests(server_pkg)
+        self.assertGreater(len(all_server_tests), 100)
+        test_timings, default_test_est = backend.load_test_timings(server_pkg)
+        slices = backend.partition_package_tests(all_server_tests, 3, test_timings, default_test_est)
+        self.assertEqual(sorted(sum(slices, [])), sorted(all_server_tests))
+        self.assertEqual(len(set(sum(slices, []))), len(all_server_tests))
+        self.assertTrue(all(slices))
+        # The two heaviest server tests must not land in the same slice.
+        heavy_slices = {
+            idx
+            for idx, group in enumerate(slices)
+            if "TestSSEAuthorizationLifecycle" in group or "TestChatUpload512MiBBoundary" in group
+        }
+        self.assertEqual(len(heavy_slices), 2)
+        for group in slices:
+            pattern = re.compile(backend.build_exact_run_regex(group))
+            for name in group:
+                self.assertRegex(name, pattern)
+
     def test_root_guidance_allowlist_preserves_code_and_rename_guards(self):
         for path in ("README.md", "CONTRIBUTING.md"):
             with self.subTest(path=path):
@@ -344,16 +377,32 @@ class TestStructuralLessonsParity(unittest.TestCase):
     def test_cache_cleanup_workflow_invariants(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         cleanup_yml = (root / ".github/workflows/cache-cleanup.yml").read_text(encoding="utf-8")
-        self.assertIn("pull_request_target:", cleanup_yml)
+        self.assertIn("pull_request:", cleanup_yml)
         self.assertIn("types: [closed]", cleanup_yml)
+        self.assertIn("branches: [main]", cleanup_yml)
         self.assertIn("actions: write", cleanup_yml)
         self.assertIn("pull-requests: read", cleanup_yml)
         self.assertNotIn("actions/checkout", cleanup_yml)
+        self.assertNotIn(
+            "pull_request_target:",
+            cleanup_yml,
+            "GitHub blocks pull_request_target by default on public repos since 2026-12-02 (startup_failure)",
+        )
         self.assertNotIn(
             "cache-mode: none",
             cleanup_yml,
             "cache-cleanup.yml has no cache steps and cache-mode: none triggered startup_failure on closed PRs",
         )
+
+    def test_quality_workflow_uses_unified_ubuntu_and_tracks_all_jobs(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        quality_yml = (root / ".github/workflows/quality.yml").read_text(encoding="utf-8")
+        self.assertNotIn("runs-on: ubuntu-latest", quality_yml, "pin ubuntu-24.04 so Go toolchain and Linux x64 caches stay unified")
+        for job in ("changes", "backend-race", "backend-tools", "backend-soak", "frontend", "frontend-ui", "native", "image", "security"):
+            self.assertIn(job, quality_yml)
+        self.assertIn("needs: frontend-ui", quality_yml)
+        self.assertIn("--shards 5", quality_yml)
+        self.assertIn("--split-package github.com/Autumn-27/artex/server=3", quality_yml)
 
     def test_makefile_strict_test_go_and_magpie_targets(self):
         root = pathlib.Path(__file__).resolve().parents[1]

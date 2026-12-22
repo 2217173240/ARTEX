@@ -1005,6 +1005,7 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		writePublicErr(w, 502, "工具发现失败，请检查授权和服务器配置")
 		return
 	}
+	defaultMCPPool.evict(pg, id)
 	tools, _ := pg.MCPToolsDetailed(id)
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }

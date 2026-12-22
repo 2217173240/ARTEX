@@ -424,13 +424,17 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}
 		}
 		if tr != nil {
-			m.traffic = tr
-			go func() {
-				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
-				if err := tr.Start(); err != nil {
+			if err := tr.StartBackground(func(err error) {
+				if err != nil {
 					log.Printf("[traffic] proxy stopped: %v", err)
 				}
-			}()
+			}); err != nil {
+				log.Printf("[traffic] disabled: %v", err)
+				_ = tr.Close()
+			} else {
+				m.traffic = tr
+				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
+			}
 		}
 	}
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
@@ -771,7 +775,7 @@ func encodeJSON(v any) json.RawMessage {
 // traffic tools, gated by the global capture switch: empty when capture is off, so
 // no agent gets traffic_search/traffic_get regardless of binding.
 func (m *Manager) HostTools() []actool.CoreTool {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if !m.traffic.Active() || !m.TrafficEnabled() {
 		return nil
 	}
 	return m.traffic.Tools()
@@ -790,7 +794,7 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 // So the global proxy takes effect in both modes: at the MITM's upstream when
 // capturing, in the agent's own bash env / WebFetch when not.
 func (m *Manager) ProxyAddr() string {
-	if m.traffic != nil && m.TrafficEnabled() {
+	if m.traffic.Active() && m.TrafficEnabled() {
 		return m.traffic.ProxyAddr()
 	}
 	m.mu.RLock()
@@ -804,7 +808,7 @@ func (m *Manager) ProxyAddr() string {
 // preserves real target certs, so no custom CA is needed there. Its emptiness is
 // also the worker's "recording off" signal (see workerSystem).
 func (m *Manager) ProxyCACert() string {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if !m.traffic.Active() || !m.TrafficEnabled() {
 		return ""
 	}
 	return m.traffic.CACertPath()

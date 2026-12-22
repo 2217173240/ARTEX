@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run_ci: ${{ steps.classify.outputs.run_ci }}
     steps:
@@ -54,12 +54,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
-    runs-on: ubuntu-latest
+        shard: [0, 1, 2, 3, 4]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16-alpine
         env:
           POSTGRES_USER: artex_ci
           POSTGRES_PASSWORD: fixture_only
@@ -68,9 +68,9 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U artex_ci -d postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
     env:
       ARTEX_CONFIG: /dev/null
       ARTEX_REVIEW_LIVE_CONFIG: ""
@@ -103,12 +103,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/ci-backend.py --shard "${{ matrix.shard }}"
+          python3 scripts/ci-backend.py --shards 5 --shard "${{ matrix.shard }}" --split-package github.com/Autumn-27/artex/server=3
 
   backend-tools:
     needs: changes
     if: needs.changes.outputs.run_ci == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -131,8 +131,6 @@ jobs:
       - name: Patched Norma dependency regression tests
         working-directory: third_party/norma
         run: go test -race -count=1 ./...
-      - name: Concurrency race soak (mcphttp, selfupdate, and server)
-        run: make test-race-soak
       - name: Static harvest regression tests
         run: python3 -m unittest discover -s skills/api-recon/scripts -p 'test_harvest_static.py'
       - name: CI helper regression tests
@@ -140,41 +138,73 @@ jobs:
           ARTEX_CI_TEST_TMP: ${{ runner.temp }}
         run: python3 -m unittest scripts/test_ci_helpers.py
 
-  quality:
-    if: always()
-    needs: [changes, backend-race, backend-tools, frontend, native, image, security]
-    runs-on: ubuntu-latest
+  backend-soak:
+    needs: changes
+    if: needs.changes.outputs.run_ci == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Enforce quality result
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            third_party/go-mitmproxy/go.mod
+            third_party/go-mitmproxy/go.sum
+            third_party/norma/go.mod
+            third_party/norma/go.sum
+      - name: Concurrency race soak (mcphttp, selfupdate, and server)
+        run: make test-race-soak
+
+  frontend-ui:
+    needs: changes
+    if: needs.changes.outputs.run_ci == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Restore frontend compiler cache (read-only)
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: web/.next/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-next-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}
+      - name: Build static mock UI
         env:
-          RUN_CI: ${{ needs.changes.outputs.run_ci }}
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          BACKEND_RESULT: ${{ needs.backend-race.result }}
-          TOOLS_RESULT: ${{ needs.backend-tools.result }}
-          FRONTEND_RESULT: ${{ needs.frontend.result }}
-          NATIVE_RESULT: ${{ needs.native.result }}
-          IMAGE_RESULT: ${{ needs.image.result }}
-          SECURITY_RESULT: ${{ needs.security.result }}
-        run: |
-          set -euo pipefail
-          test "$CHANGES_RESULT" = success
-          if [ "$RUN_CI" = true ]; then
-            for result in "$BACKEND_RESULT" "$TOOLS_RESULT" "$FRONTEND_RESULT" "$NATIVE_RESULT" "$IMAGE_RESULT" "$SECURITY_RESULT"; do
-              test "$result" = success
-            done
-          elif [ "$RUN_CI" = false ]; then
-            for result in "$BACKEND_RESULT" "$TOOLS_RESULT" "$FRONTEND_RESULT" "$NATIVE_RESULT" "$IMAGE_RESULT" "$SECURITY_RESULT"; do
-              test "$result" = skipped
-            done
-          else
-            echo "unexpected RUN_CI=$RUN_CI" >&2
-            exit 1
-          fi
+          NEXT_EXPORT: "1"
+          NEXT_PUBLIC_MOCK: "1"
+        run: npm run build
+      - name: Audit static export invariants
+        env:
+          NEXT_PUBLIC_MOCK: "1"
+        run: node scripts/audit-static-export.mjs
+      - name: Upload CI-only static mock UI for image checks
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-only-mock-ui
+          path: web/out
+          retention-days: 1
+          if-no-files-found: error
 
   frontend:
     needs: changes
     if: needs.changes.outputs.run_ci == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -188,48 +218,53 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
       - name: Restore frontend compiler caches
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             web/.next/cache
             web/tsconfig.tsbuildinfo
-          key: ${{ runner.os }}-${{ runner.arch }}-node22-next-mock-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}-${{ hashFiles('web/src/**', 'web/public/**', 'web/scripts/**') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-node22-next-mock-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}-
-      - name: Lint and format check (Biome)
-        run: npx --no-install biome check
-      - run: node --test src/lib/*.test.mjs src/lib/i18n/i18n.test.mjs
-      - run: npx --no-install tsc --noEmit
-      - name: Check Go-to-TS DTO contract
-        run: node scripts/check-dto-contract.mjs
-      - name: Check UI translation dictionary coverage
-        run: node scripts/i18n-audit.mjs
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-next-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}
+      - name: Lint, typecheck, contracts, tests, and dependency audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "${RUNNER_TEMP}/fe-checks.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          names=()
+          pids=()
+          run_bg() {
+            local name="$1"; shift
+            names+=("$name")
+            ("$@") >"$tmp/$name.log" 2>&1 &
+            pids+=("$!")
+          }
+          run_bg biome npx --no-install biome check
+          run_bg unit-tests node --test src/lib/*.test.mjs src/lib/i18n/i18n.test.mjs
+          run_bg typecheck npx --no-install tsc --noEmit
+          run_bg dto-contract node scripts/check-dto-contract.mjs
+          run_bg i18n-audit node scripts/i18n-audit.mjs
+          run_bg npm-audit npm audit --audit-level=high
+          failed=0
+          for i in "${!pids[@]}"; do
+            name="${names[$i]}"
+            if wait "${pids[$i]}"; then
+              echo "=== PASS: $name ==="
+            else
+              echo "=== FAIL: $name ===" >&2
+              cat "$tmp/$name.log" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Build production static export (non-mock)
         run: npm run build:static
       - name: Audit production static export invariants
         run: node scripts/audit-static-export.mjs --require-no-mock
-      - name: Build static mock UI
-        env:
-          NEXT_EXPORT: "1"
-          NEXT_PUBLIC_MOCK: "1"
-        run: npm run build
-      - name: Audit static export invariants
-        env:
-          NEXT_PUBLIC_MOCK: "1"
-        run: node scripts/audit-static-export.mjs
-      - run: npm audit --audit-level=high
-      - name: Upload CI-only static mock UI for image checks
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-only-mock-ui
-          path: web/out
-          retention-days: 1
-          if-no-files-found: error
 
   native:
-    needs: frontend
+    needs: frontend-ui
     uses: ./.github/workflows/native-packages.yml
     with:
       frontend-artifact: ci-only-mock-ui
@@ -238,7 +273,7 @@ jobs:
       macos-arm64-runner: macos-15
 
   image:
-    needs: frontend
+    needs: frontend-ui
     runs-on: ubuntu-24.04
     cache-mode: read
     timeout-minutes: 30
@@ -331,7 +366,7 @@ jobs:
   security:
     needs: changes
     if: needs.changes.outputs.run_ci == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -345,7 +380,7 @@ jobs:
           cache-dependency-path: skills/api-recon/scripts/package-lock.json
       - name: Check recon dependencies
         run: |
-          npm ci --ignore-scripts --prefix skills/api-recon/scripts
+          npm ci --ignore-scripts --no-audit --no-fund --prefer-offline --prefix skills/api-recon/scripts
           npm audit --audit-level=high --prefix skills/api-recon/scripts
       - name: Runtime harvest transport regression tests
         run: npm test --prefix skills/api-recon/scripts
@@ -376,3 +411,36 @@ jobs:
           "$RUNNER_TEMP/gitleaks-bin/gitleaks" dir "$current" --redact=100 --no-banner || result=1
           "$RUNNER_TEMP/gitleaks-bin/gitleaks" git . --log-opts=HEAD --redact=100 --no-banner || result=1
           exit "$result"
+
+  quality:
+    if: always()
+    needs: [changes, backend-race, backend-tools, backend-soak, frontend, frontend-ui, native, image, security]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enforce quality result
+        env:
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BACKEND_RESULT: ${{ needs.backend-race.result }}
+          TOOLS_RESULT: ${{ needs.backend-tools.result }}
+          SOAK_RESULT: ${{ needs.backend-soak.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          FRONTEND_UI_RESULT: ${{ needs.frontend-ui.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+        run: |
+          set -euo pipefail
+          test "$CHANGES_RESULT" = success
+          if [ "$RUN_CI" = true ]; then
+            for result in "$BACKEND_RESULT" "$TOOLS_RESULT" "$SOAK_RESULT" "$FRONTEND_RESULT" "$FRONTEND_UI_RESULT" "$NATIVE_RESULT" "$IMAGE_RESULT" "$SECURITY_RESULT"; do
+              test "$result" = success
+            done
+          elif [ "$RUN_CI" = false ]; then
+            for result in "$BACKEND_RESULT" "$TOOLS_RESULT" "$SOAK_RESULT" "$FRONTEND_RESULT" "$FRONTEND_UI_RESULT" "$NATIVE_RESULT" "$IMAGE_RESULT" "$SECURITY_RESULT"; do
+              test "$result" = skipped
+            done
+          else
+            echo "unexpected RUN_CI=$RUN_CI" >&2
+            exit 1
+          fi
