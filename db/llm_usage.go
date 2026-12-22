@@ -59,7 +59,7 @@ func (d *DB) EnsureLLMUsageTable() error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
@@ -101,7 +101,7 @@ func (d *DB) ListLLMUsage(ctx context.Context, taskID string, session *string, p
 	if err != nil {
 		return nil, 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	where := "task_id=$1"
 	args := []any{taskID}
 	if session != nil {

@@ -223,7 +223,7 @@ func (d *DB) claimDeliveries(ctx context.Context, channelID int64, lease time.Du
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck // 提交成功后是 no-op
+	defer tx.Rollback()
 
 	// Repeated crashes after claim can leave expired sending rows with attempts
 	// already at MaxNotifyAttempts. Transition them to failed before selecting

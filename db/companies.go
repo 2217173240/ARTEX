@@ -130,7 +130,7 @@ func (s *CompanyStore) CreateCompanyWithScope(name, logo string, inputs []ScopeI
 	if err != nil {
 		return 0, 0, 0, invalid, validationErrors, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, 0, 0, invalid, validationErrors, err
 	}
@@ -216,7 +216,7 @@ func (s *CompanyStore) DeleteCompanyWithAssets(id int64, deleteAssets bool) (ass
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, err
 	}
@@ -388,7 +388,7 @@ func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInpu
 	if err != nil {
 		return 0, 0, invalid, errors, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, 0, invalid, errors, err
 	}
@@ -461,6 +461,11 @@ func ensureCompanyExistsTx(tx *sql.Tx, companyID int64) error {
 
 func lockCompanyScopeMutation(tx *sql.Tx) error {
 	_, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, companyScopeMutationLock)
+	return err
+}
+
+func lockCompanyScopeShared(tx *sql.Tx) error {
+	_, err := tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, companyScopeMutationLock)
 	return err
 }
 
@@ -546,12 +551,6 @@ ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING
 	return added, skipped, needsAttribution, nil
 }
 
-// insertScopeRuleTx inserts a single scope rule (retained for single-rule callers/tests).
-func insertScopeRuleTx(tx *sql.Tx, companyID int64, rule ParsedScope, reason string) (inserted bool, err error) {
-	added, _, _, err := insertScopeRulesTx(tx, companyID, []ParsedScope{rule}, reason)
-	return added > 0, err
-}
-
 // RecomputeAttribution rebuilds only scope-derived ownership. Explicit company
 // links are immutable under scope edits. Precedence is domain, IP/CIDR, then
 // normalized exact ICP; keyword rules never attribute assets.
@@ -560,7 +559,7 @@ func (s *CompanyStore) RecomputeAttribution() error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return err
 	}
@@ -582,7 +581,7 @@ func recomputeAttributionTx(tx *sql.Tx) (string, error) {
 	if _, err := tx.Exec(`
 UPDATE assets
 SET company_id = NULL, company_source = 'scope'
-WHERE company_source = 'scope'`); err != nil {
+WHERE company_source = 'scope' AND company_id IS NOT NULL`); err != nil {
 		return "", err
 	}
 
@@ -625,16 +624,21 @@ WHERE a.id = matched.asset_id`); err != nil {
 	// Exact normalized ICP attribution after domain/network precedence.
 	if _, err := tx.Exec(`
 WITH matched AS (
-    SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
-    FROM assets a
-    JOIN company_scope cs ON cs.kind = 'icp'
-      AND (
-        lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = cs.value
-        OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = cs.value
-      )
-	WHERE a.company_id IS NULL
-      AND (COALESCE(a.icp,'') <> '' OR COALESCE(a.app_icp,'') <> '')
-    ORDER BY a.id, cs.company_id
+    SELECT DISTINCT ON (asset_id) asset_id, company_id
+    FROM (
+        SELECT a.id AS asset_id, cs.company_id
+        FROM assets a
+        JOIN company_scope cs ON cs.kind = 'icp'
+          AND lower(regexp_replace(a.icp, '[[:space:]]+', '', 'g')) = cs.value
+        WHERE a.company_id IS NULL AND COALESCE(a.icp,'') <> ''
+        UNION ALL
+        SELECT a.id AS asset_id, cs.company_id
+        FROM assets a
+        JOIN company_scope cs ON cs.kind = 'icp'
+          AND lower(regexp_replace(a.app_icp, '[[:space:]]+', '', 'g')) = cs.value
+        WHERE a.company_id IS NULL AND COALESCE(a.app_icp,'') <> ''
+    ) candidates
+    ORDER BY asset_id, company_id
 )
 UPDATE assets a
 SET company_id = matched.company_id, company_source = 'scope'
@@ -753,7 +757,7 @@ func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeI
 	if err != nil {
 		return 0, invalid, errs, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, invalid, errs, err
 	}

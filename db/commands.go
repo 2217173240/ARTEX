@@ -241,7 +241,7 @@ func (d *DB) EnsureLLMRecordsTable() error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
@@ -271,7 +271,7 @@ func (d *DB) InsertTaskLLMRecord(r *LLMRecord, taskID int64) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	var id int64
 	err = tx.QueryRow(`SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR KEY SHARE`, taskID).Scan(&id)
 	if err == sql.ErrNoRows {

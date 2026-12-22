@@ -328,7 +328,7 @@ VALUES ('root_domain', $1, $1, $2, 'explicit')
 RETURNING id`, domain, id).Scan(&assetID); err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM assets WHERE id = $1`, assetID) //nolint:errcheck
+	defer func() { _, _ = d.Exec(`DELETE FROM assets WHERE id = $1`, assetID) }()
 
 	deleted, err := cs.DeleteCompanyWithAssets(id, true)
 	if err != nil {

@@ -153,13 +153,17 @@ VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`,
 		s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
 		return 0, err
 	}
+	members := make([]int64, 0, len(memberIDs))
 	for _, m := range memberIDs {
-		if m == id {
-			continue
+		if m != id {
+			members = append(members, m)
 		}
+	}
+	if len(members) > 0 {
 		if _, err := tx.Exec(`
-INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, m); err != nil {
+INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+SELECT $1, $2, $3, m FROM unnest($4::bigint[]) AS m
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, members); err != nil {
 			return 0, err
 		}
 	}
@@ -190,18 +194,20 @@ func (s *ExplorationStore) ReplaceDigests(ctx context.Context, staleIDs []int64,
 VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`, s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
 			return err
 		}
-		for _, member := range replacement.MemberIDs {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, member); err != nil {
+		if len(replacement.MemberIDs) > 0 {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+SELECT $1, $2, $3, m FROM unnest($4::bigint[]) AS m
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, replacement.MemberIDs); err != nil {
 				return err
 			}
 		}
 	}
-	for _, id := range staleIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, id, RelCovers); err != nil {
+	if len(staleIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id = ANY($2::bigint[]) AND rel=$3`, s.expID, staleIDs, RelCovers); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=$3 AND kind=$4`, StateDigestSuperseded, id, s.expID, KindDigest); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state=$1 WHERE id = ANY($2::bigint[]) AND exploration_id=$3 AND kind=$4`, StateDigestSuperseded, staleIDs, s.expID, KindDigest); err != nil {
 			return err
 		}
 	}

@@ -177,7 +177,7 @@ func (d *DB) SetNotificationChannelEnabled(ctx context.Context, id int64, enable
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck // 提交成功后是 no-op
+	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `UPDATE notification_channels SET enabled=$2 WHERE id=$1`, id, enabled)
 	if err != nil {
@@ -284,7 +284,7 @@ func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, de
 	if err != nil {
 		return 0, 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // 提交成功后是 no-op
+	defer tx.Rollback()
 
 	channels, err := listEnabledNotificationChannelsTx(ctx, tx)
 	if err != nil {
