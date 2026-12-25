@@ -125,7 +125,16 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			if ev.ToolResultDisposition == harness.ToolResultActual {
 				disposition = "actual"
 			}
-			metadata, _ := json.Marshal(map[string]any{"execution_provenance": "runtime", "result_disposition": disposition, "output_scope": "saved_tool_result"})
+			type toolResultMetadata struct {
+				ExecutionProvenance string `json:"execution_provenance"`
+				ResultDisposition   string `json:"result_disposition"`
+				OutputScope         string `json:"output_scope"`
+			}
+			metadata, _ := json.Marshal(toolResultMetadata{
+				ExecutionProvenance: "runtime",
+				ResultDisposition:   disposition,
+				OutputScope:         "saved_tool_result",
+			})
 			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
 				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out, Metadata: metadata})
 		case harness.KindText:

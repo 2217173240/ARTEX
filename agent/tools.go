@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -112,6 +113,23 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// Layer 1/3 surface budget ledger & policy for lineage/breaker enforcement in add_intent.
+	surfaceLedger SurfaceLedger
+	surfacePolicy SurfaceBudgetPolicy
+	// Host-owned telemetry provider injected into planner graph_overview (trailing user turn).
+	hostTelemetry func(context.Context, int64) HostTelemetrySnapshot
+}
+
+// SetSurfaceLedger wires the PostgreSQL surface-budget ledger and policy used
+// to enforce Layer 1/3 lineage and circuit-breaker checks in add_intent.
+func (t *ToolSet) SetSurfaceLedger(ledger SurfaceLedger, policy SurfaceBudgetPolicy) {
+	t.surfaceLedger = ledger
+	t.surfacePolicy = policy.Normalized()
+}
+
+// SetHostTelemetry wires the host telemetry callback surfaced in graph_overview.
+func (t *ToolSet) SetHostTelemetry(fn func(context.Context, int64) HostTelemetrySnapshot) {
+	t.hostTelemetry = fn
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -361,6 +379,13 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 // the model needn't spend a turn calling the tool — every plan round starts with
 // an empty context and always needs this first).
 func (t *ToolSet) graphOverviewData() map[string]any {
+	return t.graphOverviewDataWithHotSet(nil)
+}
+
+// graphOverviewDataWithHotSet computes the situational snapshot while optionally
+// reusing a precomputed cold-graph hotSet (e.g. from Compactor.OnPlannerRoundWithHotSet)
+// to avoid a duplicate full-graph PostgreSQL read.
+func (t *ToolSet) graphOverviewDataWithHotSet(preloadedHot map[int64]bool) map[string]any {
 	out := map[string]any{}
 	if t.ts == nil {
 		return out
@@ -372,13 +397,196 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			queryErrors[field] = err.Error()
 		}
 	}
-	evidenceTotals, evidenceErr := t.ts.Stats()
+	const (
+		allRows            = 1 << 30
+		lineageEdgesCap    = 5000
+		openIntentsCap     = 30
+		runningIntentsCap  = 300
+		recentIntentScan   = 300
+		findingListCap     = 10
+		recentFactsCap     = 20
+		recentEvidenceCap  = 20
+		recentDoneCap      = 12
+		coldDigestsCap     = 15
+		goalsCap           = 100
+		hintsCap           = 50
+		findingsScanCap    = 1000
+		factsScanCap       = 1000
+		evidenceScanCap    = 1000
+	)
+
+	var (
+		evidenceTotals   map[string]int
+		evidenceErr      error
+		goals            []*db.Node
+		goalsErr         error
+		hints            []*db.Node
+		hintsErr         error
+		edges            []db.Edge
+		edgesErr         error
+		covered          map[int64]int64
+		coveredErr       error
+		hotAtRender      map[int64]bool
+		fr               []*db.Node
+		frontierErr      error
+		running          []*db.Node
+		runningTotal     int
+		runningErr       error
+		recentIntents    []*db.Node
+		recentDoneErr    error
+		doneIntentsTotal int
+		doneTotalErr     error
+		frontierOpen     int
+		openTotalErr     error
+		vulnNodes        []*db.Node
+		findingsErr      error
+		factNodes        []*db.Node
+		factsErr         error
+		obsNodes         []*db.Node
+		obsErr           error
+		gateNodes        []*db.Node
+		gateErr          error
+		activeDigests    []*db.Node
+		coversByDigest   map[int64][]int64
+		useSnapshotDigest bool
+	)
+
+	// Load the full exploration snapshot once so lineage, hot/cold revival,
+	// lists, and active digests share a single PG round-trip pair instead of
+	// 12+ separate list/graph queries, while keeping authoritative SQL counts
+	// (`Stats`, `RunningIntents`, `CountOpenIntents`) independent so partial
+	// SQL errors surface per-field in `query_errors`.
+	hotAtRender = preloadedHot
+	if allNodes, nodesErr := t.ts.Nodes(allRows); nodesErr == nil {
+		allEdges, allEdgesErr := t.ts.Edges(allRows)
+		evidenceTotals, evidenceErr = t.ts.Stats()
+		running, runningTotal, runningErr = t.ts.RunningIntents(runningIntentsCap)
+		frontierOpen, openTotalErr = t.ts.CountOpenIntents()
+		activeDigestSet := make(map[int64]bool)
+		var cgNodes []cgNode
+		if hotAtRender == nil {
+			cgNodes = make([]cgNode, 0, len(allNodes))
+		}
+		for _, n := range allNodes {
+			if hotAtRender == nil {
+				cgNodes = append(cgNodes, cgNode{ID: n.ID, Kind: n.Kind, State: n.State})
+			}
+			if n.Kind == db.KindDigest && n.State == db.StateDigestActive {
+				activeDigestSet[n.ID] = true
+				activeDigests = append(activeDigests, n)
+			}
+		}
+		var openAll []*db.Node
+		intentsSeen := 0
+		for i := len(allNodes) - 1; i >= 0; i-- {
+			n := allNodes[i]
+			switch n.Kind {
+			case db.KindGoal:
+				if len(goals) < goalsCap {
+					goals = append(goals, n)
+				}
+			case db.KindHint:
+				if len(hints) < hintsCap {
+					hints = append(hints, n)
+				}
+			case db.KindIntent:
+				if intentsSeen < recentIntentScan {
+					recentIntents = append(recentIntents, n)
+					intentsSeen++
+				}
+				switch n.State {
+				case "open":
+					openAll = append(openAll, n)
+				case "done", "blocked", "exhausted":
+					doneIntentsTotal++
+				}
+			case db.KindFinding:
+				if len(vulnNodes) < findingsScanCap {
+					vulnNodes = append(vulnNodes, n)
+				}
+			case db.KindFact:
+				if len(factNodes) < factsScanCap {
+					factNodes = append(factNodes, n)
+				}
+			case db.KindObservation:
+				if len(obsNodes) < evidenceScanCap {
+					obsNodes = append(obsNodes, n)
+				}
+			case db.KindValidityGate:
+				if len(gateNodes) < evidenceScanCap {
+					gateNodes = append(gateNodes, n)
+				}
+			}
+		}
+		sort.Slice(openAll, func(i, j int) bool {
+			if openAll[i].Priority != openAll[j].Priority {
+				return openAll[i].Priority > openAll[j].Priority
+			}
+			return openAll[i].ID < openAll[j].ID
+		})
+		if len(openAll) > openIntentsCap {
+			openAll = openAll[:openIntentsCap]
+		}
+		fr = openAll
+
+		if allEdgesErr == nil {
+			edges = allEdges
+			if len(edges) > lineageEdgesCap {
+				edges = edges[:lineageEdgesCap]
+			}
+			covered = make(map[int64]int64)
+			coversByDigest = make(map[int64][]int64, len(activeDigests))
+			var cgEdges []cgEdge
+			if hotAtRender == nil {
+				cgEdges = make([]cgEdge, 0, len(allEdges))
+			}
+			for _, e := range allEdges {
+				if hotAtRender == nil {
+					cgEdges = append(cgEdges, cgEdge{From: e.From, Rel: e.Rel, To: e.To})
+				}
+				if e.Rel == db.RelCovers && activeDigestSet[e.From] {
+					if _, seen := covered[e.To]; !seen {
+						covered[e.To] = e.From
+					}
+					coversByDigest[e.From] = append(coversByDigest[e.From], e.To)
+				}
+			}
+			if hotAtRender == nil {
+				hotAtRender = newColdGraph(cgNodes, cgEdges).hotSet()
+			}
+			useSnapshotDigest = true
+		} else {
+			edgesErr = allEdgesErr
+			coveredErr = allEdgesErr
+			if hotAtRender == nil {
+				queryError("cold_graph", allEdgesErr)
+			}
+		}
+	} else {
+		if hotAtRender == nil {
+			queryError("cold_graph", nodesErr)
+		}
+		evidenceTotals, evidenceErr = t.ts.Stats()
+		goals, goalsErr = t.ts.ListByKind(db.KindGoal, goalsCap)
+		hints, hintsErr = t.ts.ListByKind(db.KindHint, hintsCap)
+		edges, edgesErr = t.ts.Edges(lineageEdgesCap)
+		covered, coveredErr = t.ts.CoveredMembers()
+		fr, frontierErr = t.ts.Frontier(openIntentsCap)
+		running, runningTotal, runningErr = t.ts.RunningIntents(runningIntentsCap)
+		recentIntents, recentDoneErr = t.ts.ListByKind(db.KindIntent, recentIntentScan)
+		doneIntentsTotal, doneTotalErr = t.ts.CountFinishedIntents()
+		frontierOpen, openTotalErr = t.ts.CountOpenIntents()
+		vulnNodes, findingsErr = t.ts.ListByKind(db.KindFinding, findingsScanCap)
+		factNodes, factsErr = t.ts.ListByKind(db.KindFact, factsScanCap)
+		obsNodes, obsErr = t.ts.ListByKind(db.KindObservation, evidenceScanCap)
+		gateNodes, gateErr = t.ts.ListByKind(db.KindValidityGate, evidenceScanCap)
+	}
+
 	for field, kind := range map[string]string{"findings_total": db.KindFinding, "facts": db.KindFact, db.KindObservation + "_total": db.KindObservation, db.KindValidityGate + "_total": db.KindValidityGate} {
 		out[field] = evidenceTotals[kind]
 		queryError(field, evidenceErr)
 	}
 	// goals summary folded in so the planner needn't call list_goals each round.
-	goals, goalsErr := t.ts.ListByKind(db.KindGoal, 100)
 	gsum := make([]map[string]any, 0, len(goals))
 	for _, g := range goals {
 		var p map[string]any
@@ -389,7 +597,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	queryError("goals", goalsErr)
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
 	// planner reads them every round when generating intents (否则只写不读).
-	hints, hintsErr := t.ts.ListByKind(db.KindHint, 50)
 	hsum := make([]map[string]any, 0, len(hints))
 	for _, h := range hints {
 		var p map[string]any
@@ -406,7 +613,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// derived_from — possibly several facts combined) and its yields (the
 	// facts/findings it produced). factFrom maps a fact → the intent that
 	// produced it. This is the relationship layer the flat lists lacked.
-	edges, edgesErr := t.ts.Edges(5000)
 	queryError("lineage", edgesErr)
 	parentsOf := map[int64][]int64{}
 	yieldsOf := map[int64][]int64{}
@@ -425,33 +631,18 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// §6 render-time revival check: a covered member that has become hot again (a new
 	// intent derived from it) must reappear this round — so `hidden` folds a member out
 	// only when it is covered AND still cold.
-	covered, coveredErr := t.ts.CoveredMembers()
 	queryError("covered_members", coveredErr)
-	// Render-time hot set (ancestor of a live intent / fact under a live intent).
-	// §6 revival check: a covered member that revived (now hot) must NOT stay folded
-	// — hidden() only folds a member out when it is covered AND still cold. Computed
-	// every round (cheap for real graph sizes); nil map degrades safely.
-	var hotAtRender map[int64]bool
-	if cg, _, err := loadColdGraph(t.ts); err == nil {
-		hotAtRender = cg.hotSet()
-	} else {
-		queryError("cold_graph", err)
-	}
 	hidden := func(id int64) bool { _, c := covered[id]; return hotAtRender != nil && c && !hotAtRender[id] }
-	const openIntentsCap = 30
-	fr, frontierErr := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 	queryError("open_intents", frontierErr)
-	running, runningTotal, runningErr := t.ts.RunningIntents(300)
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
 	out["running_intents_total"] = runningTotal
 	out["running_intents_truncated"] = runningTotal > len(running)
 	for _, field := range []string{"running_intents", "running_intents_total", "running_intents_truncated"} {
 		queryError(field, runningErr)
 	}
-	all, recentDoneErr := t.ts.ListByKind(db.KindIntent, 300)
 	var recentDone []*db.Node
-	for _, n := range all {
+	for _, n := range recentIntents {
 		switch n.State {
 		case "done", "blocked", "exhausted":
 			if hidden(n.ID) {
@@ -463,28 +654,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// done_intents_total：已结束意图（done/blocked/exhausted）总数，与 recent_done_intents
 	// 平行命名——后者只是它的最新窗口截断视图。两键并排即自描述："看到的是 N/总数"，
 	// 让 planner 去重时别把"没显示"当成"没派过"，无需在提示词里另行解释。
-	if dt, err := t.ts.CountFinishedIntents(); err == nil {
-		out["done_intents_total"] = dt
+	if doneTotalErr == nil {
+		out["done_intents_total"] = doneIntentsTotal
 	} else {
-		queryError("done_intents_total", err)
+		queryError("done_intents_total", doneTotalErr)
 	}
 	// frontier_open：开放意图真实总数（open_intents 只是其中优先级最高的前 N 条截断视图）。
-	if fo, err := t.ts.CountOpenIntents(); err == nil {
-		out["frontier_open"] = fo
+	if openTotalErr == nil {
+		out["frontier_open"] = frontierOpen
 	} else {
-		queryError("frontier_open", err)
+		queryError("frontier_open", openTotalErr)
 	}
-	// findings (confirmed vulns) and facts (worker exploration results) are
-	// now distinct node kinds. recent_facts surfaces fact summaries (esp.
-	// negative results) so the planner sees them in one call; full content
-	// via node_detail(id).
-	vulnNodes, findingsErr := t.ts.ListByKind(db.KindFinding, 1000)
-	factNodes, factsErr := t.ts.ListByKind(db.KindFact, 1000) // newest first
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
-	const findingListCap = 10
 	findingList := make([]map[string]any, 0, findingListCap)
 	for _, n := range vulnNodes {
 		if len(findingList) >= findingListCap {
@@ -503,7 +687,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// recent_facts：非折叠事实里最新的一窗（≤N，factNodes 按 id 降序即最新在前）。已折进
 	// digest 且仍冷的（hidden）走 cold_digests，不在此重复。每条 {id, summary, from_intent?,
 	// confidence?}；evidence 等详情用 node_detail(id)。更早的用 list_facts 翻。
-	const recentFactsCap = 20
 	recentFacts := make([]map[string]any, 0, recentFactsCap)
 	for _, n := range factNodes {
 		if len(recentFacts) >= recentFactsCap {
@@ -531,31 +714,36 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if evidenceErr != nil {
 		out["evidence_error"] = evidenceErr.Error()
 	}
-	for _, kind := range []string{db.KindObservation, db.KindValidityGate} {
-		nodes, err := t.ts.ListByKind(kind, 1000)
-		if err != nil {
-			out["evidence_error"] = err.Error()
-			queryError("recent_"+kind, err)
+	for _, item := range []struct {
+		kind  string
+		nodes []*db.Node
+		err   error
+	}{
+		{db.KindObservation, obsNodes, obsErr},
+		{db.KindValidityGate, gateNodes, gateErr},
+	} {
+		if item.err != nil {
+			out["evidence_error"] = item.err.Error()
+			queryError("recent_"+item.kind, item.err)
 			continue
 		}
 		if evidenceErr == nil {
-			out[kind+"_total"] = evidenceTotals[kind]
+			out[item.kind+"_total"] = evidenceTotals[item.kind]
 		}
-		entries := make([]map[string]any, 0, 20)
-		for _, node := range nodes {
+		entries := make([]map[string]any, 0, recentEvidenceCap)
+		for _, node := range item.nodes {
 			if hidden(node.ID) {
 				continue
 			}
 			entries = append(entries, compactNode(node))
-			if len(entries) == 20 {
+			if len(entries) == recentEvidenceCap {
 				break
 			}
 		}
-		out["recent_"+kind] = entries
+		out["recent_"+item.kind] = entries
 	}
 	// recent_done_intents：非折叠的已结束意图里最新的一窗（≤N，recentDone 已按 id 降序）。
 	// 更早的看 done_intents_total 计数 + node_detail(id)。
-	const recentDoneCap = 12
 	if len(recentDone) > recentDoneCap {
 		recentDone = recentDone[:recentDoneCap]
 	}
@@ -563,8 +751,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	queryError("recent_done_intents", recentDoneErr)
 	// cold-digest §6.1: 折叠冷区的 digest body，按最新成员时间降序取前 N；被截的更旧 digest
 	// 只给裸 id（仍可 expand_digest 展开），避免冷区唯一出口被无限拉长。
-	const coldDigestsCap = 15
-	if cds, more := coldDigestsRecent(t.ts, coldDigestsCap); len(cds) > 0 {
+	var cds []map[string]any
+	var more []int64
+	if useSnapshotDigest {
+		cds, more = coldDigestsFromSnapshot(activeDigests, coversByDigest, coldDigestsCap)
+	} else {
+		cds, more = coldDigestsRecent(t.ts, coldDigestsCap)
+	}
+	if len(cds) > 0 {
 		out["cold_digests"] = cds // [{id, body, member_count}] —— 直接读 body (§6.1)
 		if len(more) > 0 {
 			out["cold_digests_more"] = more // 被截断的更旧 digest 的 id；用 expand_digest(id) 展开
@@ -612,6 +806,132 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				out["coverage"] = m
 			}
 		}
+	}
+	if t.hostTelemetry != nil {
+		snap := t.hostTelemetry(context.Background(), t.taskID)
+		if len(snap.SurfaceBudgets) > 0 {
+			out["surface_budgets"] = snap.SurfaceBudgets
+		}
+		if len(snap.TarpitWarnings) > 0 {
+			out["tarpit_warnings"] = snap.TarpitWarnings
+		}
+		if len(snap.GuardAttributions) > 0 {
+			out["guard_attributions"] = snap.GuardAttributions
+		}
+		if snap.TaskBudgetStatus != nil {
+			out["task_budget_status"] = snap.TaskBudgetStatus
+		}
+	}
+	out["incomplete"] = len(queryErrors) > 0
+	out["query_errors"] = queryErrors
+	return out
+}
+
+// workerGraphOverviewData builds a lightweight situational snapshot for
+// Worker.execute: it omits coverage (already stripped for workers), related_tasks
+// (up to 48k runes of cross-task reads), and full-graph loadColdGraph scans.
+func (t *ToolSet) workerGraphOverviewData() map[string]any {
+	out := map[string]any{}
+	if t.ts == nil {
+		return out
+	}
+	queryErrors := map[string]string{}
+	queryError := func(field string, err error) {
+		if err != nil {
+			out[field] = nil
+			queryErrors[field] = err.Error()
+		}
+	}
+	evidenceTotals, evidenceErr := t.ts.Stats()
+	for field, kind := range map[string]string{"findings_total": db.KindFinding, "facts": db.KindFact} {
+		out[field] = evidenceTotals[kind]
+		queryError(field, evidenceErr)
+	}
+	goals, goalsErr := t.ts.ListByKind(db.KindGoal, 100)
+	gsum := make([]map[string]any, 0, len(goals))
+	for _, g := range goals {
+		var p map[string]any
+		_ = json.Unmarshal(g.Payload, &p)
+		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+	}
+	out["goals"] = gsum
+	queryError("goals", goalsErr)
+
+	hints, hintsErr := t.ts.ListByKind(db.KindHint, 50)
+	hsum := make([]map[string]any, 0, len(hints))
+	for _, h := range hints {
+		var p map[string]any
+		_ = json.Unmarshal(h.Payload, &p)
+		hint := map[string]any{"id": h.ID, "state": h.State, "text": p["text"]}
+		if findingTrafficBindingEnabled() && p["traffic_refs"] != nil {
+			hint["traffic_refs"] = p["traffic_refs"]
+		}
+		hsum = append(hsum, hint)
+	}
+	out["hints"] = hsum
+	queryError("hints", hintsErr)
+
+	covered, coveredErr := t.ts.CoveredMembers()
+	queryError("covered_members", coveredErr)
+	hidden := func(id int64) bool { _, c := covered[id]; return c }
+
+	const openIntentsCap = 20
+	fr, frontierErr := t.ts.Frontier(openIntentsCap)
+	out["open_intents"] = compactIntents(fr, nil, nil)
+	queryError("open_intents", frontierErr)
+
+	running, runningTotal, runningErr := t.ts.RunningIntents(100)
+	out["running_intents"] = compactIntents(running, nil, nil)
+	out["running_intents_total"] = runningTotal
+	out["running_intents_truncated"] = runningTotal > len(running)
+	for _, field := range []string{"running_intents", "running_intents_total", "running_intents_truncated"} {
+		queryError(field, runningErr)
+	}
+
+	const findingListCap = 10
+	vulnNodes, findingsErr := t.ts.ListByKind(db.KindFinding, findingListCap)
+	findingList := make([]map[string]any, 0, len(vulnNodes))
+	for _, n := range vulnNodes {
+		var fp map[string]any
+		_ = json.Unmarshal(n.Payload, &fp)
+		findingList = append(findingList, map[string]any{"id": n.ID, "summary": fp["summary"]})
+	}
+	out["finding_list"] = findingList
+	queryError("finding_list", findingsErr)
+
+	const recentFactsCap = 20
+	factNodes, factsErr := t.ts.ListByKind(db.KindFact, 100)
+	recentFacts := make([]map[string]any, 0, recentFactsCap)
+	for _, n := range factNodes {
+		if len(recentFacts) >= recentFactsCap {
+			break
+		}
+		if hidden(n.ID) {
+			continue
+		}
+		m := compactNode(n)
+		var fp map[string]any
+		if json.Unmarshal(n.Payload, &fp) == nil {
+			if c, ok := fp["confidence"].(string); ok && c != "" {
+				m["confidence"] = c
+			}
+		}
+		recentFacts = append(recentFacts, m)
+	}
+	out["recent_facts"] = recentFacts
+	queryError("recent_facts", factsErr)
+
+	const coldDigestsCap = 10
+	if cds, more := coldDigestsRecent(t.ts, coldDigestsCap); len(cds) > 0 {
+		out["cold_digests"] = cds
+		if len(more) > 0 {
+			out["cold_digests_more"] = more
+		}
+	}
+	if description, goal, err := t.ts.Root(); err == nil {
+		out["task"] = map[string]any{"description": description, "goal": goal}
+	} else {
+		queryError("task", err)
 	}
 	out["incomplete"] = len(queryErrors) > 0
 	out["query_errors"] = queryErrors
@@ -1146,6 +1466,10 @@ type intentItem struct {
 // 节点（不能挂在别的意图/目标/提示上）。顶层全新方向留空 parent_ids，兜底连 origin fact。
 // 这样"每个意图都连到 fact 节点、且是发现驱动而非凭空规划"从创建路径上被强制。
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
+	return t.addOneIntentContext(context.Background(), it)
+}
+
+func (t *ToolSet) addOneIntentContext(ctx context.Context, it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
 	}
@@ -1180,6 +1504,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			return 0, fmt.Errorf("%s", b.String())
 		}
 	}
+	// Layer 1 & 3 circuit breaker: enforce lineage depth cap and quarantined
+	// surface budgets before creating the intent node (deny-and-continue for
+	// batched sibling intents targeting distinct healthy surfaces).
+	if err := t.checkSurfaceCircuitBreaker(ctx, parents, anchors); err != nil {
+		return 0, err
+	}
 	payload := map[string]any{"summary": it.Summary}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
@@ -1204,6 +1534,106 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	return id, nil
 }
 
+type anchoredSurface struct {
+	host     string
+	skeleton string
+}
+
+func (t *ToolSet) checkSurfaceCircuitBreaker(ctx context.Context, parents, anchors []int64) error {
+	if t.surfaceLedger == nil || t.taskID <= 0 || t.ts == nil {
+		return nil
+	}
+	policy := t.surfacePolicy.Normalized()
+	budgets, budgetsErr := t.surfaceLedger.ListSurfaceBudgets(ctx, t.taskID)
+	progressByRoot := map[int64]bool{}
+	if budgetsErr == nil {
+		for _, sb := range budgets {
+			if sb.RootIntentID > 0 && sb.Attempts > 0 && sb.ZeroGainStreak == 0 && sb.State != db.BreakerOpen {
+				progressByRoot[sb.RootIntentID] = true
+			}
+		}
+	}
+
+	lineageRoots := map[int64]bool{}
+	for _, parentID := range parents {
+		rootID, intentHops, hasFinding, err := t.ts.LineageStats(ctx, parentID)
+		if err != nil {
+			continue
+		}
+		if rootID > 0 {
+			lineageRoots[rootID] = true
+			// Count intent hops (not intermediate fact edges) and waive the
+			// depth cap whenever the chain has a verified finding or active
+			// verified progress (ZeroGainStreak == 0) so legitimate multi-step
+			// exploit chains are never falsely rejected.
+			if policy.MaxLineageDepth > 0 && !hasFinding && !progressByRoot[rootID] && intentHops+1 >= policy.MaxLineageDepth {
+				return fmt.Errorf("surface quarantined: lineage depth %d reached cap %d (root intent #%d); pivot to a distinct attack surface or return 0 intents if none remain", intentHops+1, policy.MaxLineageDepth, rootID)
+			}
+		}
+	}
+
+	var surfaces []anchoredSurface
+	if t.as != nil && len(anchors) > 0 {
+		if assets, err := t.as.GetByIDs(anchors); err == nil {
+			for _, a := range assets {
+				host, skel := assetSurfaceCoords(a)
+				if host != "" {
+					surfaces = append(surfaces, anchoredSurface{host: host, skeleton: skel})
+				}
+			}
+		}
+	}
+
+	if budgetsErr != nil || len(budgets) == 0 {
+		return nil
+	}
+	for _, sb := range budgets {
+		if sb.State != db.BreakerOpen {
+			continue
+		}
+		if sb.RootIntentID > 0 && lineageRoots[sb.RootIntentID] {
+			return fmt.Errorf("surface quarantined (%s, state=open, reason=%s, root_intent=#%d): pivot to a distinct attack surface or return 0 intents if all reachable surfaces are quarantined", sb.SurfaceKey, sb.TripReason, sb.RootIntentID)
+		}
+		for _, s := range surfaces {
+			if surfaceBudgetMatchesAnchor(sb, s) {
+				return fmt.Errorf("surface quarantined (%s, state=open, reason=%s): pivot to a distinct attack surface or return 0 intents if all reachable surfaces are quarantined", sb.SurfaceKey, sb.TripReason)
+			}
+		}
+	}
+	return nil
+}
+
+func assetSurfaceCoords(a *db.Asset) (host, skeleton string) {
+	if a == nil {
+		return "", ""
+	}
+	if strings.TrimSpace(a.URL) != "" {
+		if h, skel := SurfaceFromURL(a.URL); h != "" {
+			return h, skel
+		}
+	}
+	if strings.TrimSpace(a.Domain) != "" {
+		return normalizeSurfaceHost(a.Domain), ""
+	}
+	if strings.TrimSpace(a.IP) != "" {
+		return normalizeSurfaceHost(a.IP), ""
+	}
+	return "", ""
+}
+
+func surfaceBudgetMatchesAnchor(sb db.SurfaceBudget, anchor anchoredSurface) bool {
+	if sb.Host == "" || anchor.host == "" || !strings.EqualFold(sb.Host, anchor.host) {
+		return false
+	}
+	if sb.Skeleton == "" || sb.Skeleton == "/*" {
+		return true
+	}
+	if anchor.skeleton != "" {
+		return sb.Skeleton == anchor.skeleton
+	}
+	return sb.Skeleton == "/"
+}
+
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
@@ -1214,7 +1644,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":   intp("优先级 0-10，默认5"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Intents    []intentItem `json:"intents"`
 				intentItem              // 单条模式：顶层 summary/asset_ids/parent_ids/priority
@@ -1230,7 +1660,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			errs := map[string]string{}
 			createdAny := false
 			for i, it := range items {
-				id, err := t.addOneIntent(it)
+				id, err := t.addOneIntentContext(ctx, it)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
@@ -2111,6 +2541,22 @@ func (t *ToolSet) workerOutputResult(id int64) (actool.Result, error) {
 	}
 	if intentNode == nil || intentNode.Kind != db.KindIntent {
 		return actool.Errorf("intent_id 不属于本任务或其直接关联任务"), nil
+	}
+	if !intentNode.Inherited {
+		summary, detail, isErr, found, err := t.ts.LatestWorkerOutput(context.Background(), id)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		if !found {
+			return actool.Text("（该 work 尚无任何输出）"), nil
+		}
+		if detail == "" {
+			detail = summary
+		}
+		return jsonResult(map[string]any{
+			"intent_id": id, "final_text": detail,
+			"summary": summary, "is_error": isErr,
+		})
 	}
 	acts, _, err := t.ts.ActivityListWithSources(id, 0, 1000)
 	if err != nil {

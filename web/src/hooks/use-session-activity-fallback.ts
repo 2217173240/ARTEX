@@ -16,6 +16,39 @@ import {
 } from "@/lib/session-history";
 import type { Activity } from "@/lib/types";
 
+function hasSeq(sorted: Activity[], seq: number): boolean {
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cur = sorted[mid].seq;
+    if (cur === seq) return true;
+    if (cur < seq) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
+
+function selectFreshActivities(current: Activity[], incoming: Activity[]): Activity[] {
+  if (current.length === 0) return incoming;
+  const lastSeq = current[current.length - 1].seq;
+  let allFresh = true;
+  for (let i = 0; i < incoming.length; i++) {
+    const seq = incoming[i].seq;
+    if (seq <= lastSeq && hasSeq(current, seq)) {
+      allFresh = false;
+      break;
+    }
+  }
+  if (allFresh) return incoming;
+  const fresh: Activity[] = [];
+  for (let i = 0; i < incoming.length; i++) {
+    const item = incoming[i];
+    if (item.seq > lastSeq || !hasSeq(current, item.seq)) fresh.push(item);
+  }
+  return fresh;
+}
+
 export function useSessionActivityFallback({
   taskId,
   activeKey,
@@ -84,8 +117,7 @@ export function useSessionActivityFallback({
       merge: (incoming) => {
         patchStore(activeKey, (s) => {
           if (fallbackScopeRef.current !== fallbackScope) return s;
-          const seen = new Set(s.items.map((item) => item.seq));
-          const fresh = incoming.filter((item) => !seen.has(item.seq));
+          const fresh = selectFreshActivities(s.items, incoming);
           if (!fresh.length) return s;
           let items = mergeBySeq(s.items, fresh);
           let hasMore = s.hasMore;

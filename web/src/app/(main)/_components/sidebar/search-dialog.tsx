@@ -18,6 +18,7 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { useI18n } from "@/lib/i18n";
+import { isEditableShortcutTarget, isSearchShortcut } from "@/lib/search-shortcut";
 import type { NavMainItem } from "@/navigation/sidebar/sidebar-items";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
@@ -86,10 +87,10 @@ export function SearchDialog() {
 
   React.useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.key === "j" && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        setOpen((prev) => !prev);
-      }
+      if (!isSearchShortcut(e) || e.repeat) return;
+      if (isEditableShortcutTarget(e.target)) return;
+      e.preventDefault();
+      setOpen(true);
     };
     document.addEventListener("keydown", down);
     return () => document.removeEventListener("keydown", down);
@@ -146,7 +147,14 @@ export function SearchDialog() {
         </kbd>
       </Button>
       <CommandDialog open={open} onOpenChange={handleOpenChange}>
-        <Command>
+        <Command
+          onKeyDown={(e) => {
+            // Handle the shortcut before cmdk uses Ctrl+J to move the selection.
+            if (!isSearchShortcut(e.nativeEvent)) return;
+            e.preventDefault();
+            if (!e.repeat) handleOpenChange(false);
+          }}
+        >
           <CommandInput placeholder={uiText("搜索页面…")} value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>{uiText("未找到结果")}</CommandEmpty>

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,7 +34,7 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`Your daily usage quota has been exhausted.`,
 	}
 	for _, message := range positive {
-		if !IsQuotaExhaustedMessage(message) {
+		if !IsQuotaExhaustedError(errors.New(message)) {
 			t.Errorf("expected quota classification for %q", message)
 		}
 	}
@@ -59,7 +60,7 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`context length exceeded`,
 	}
 	for _, message := range negative {
-		if IsQuotaExhaustedMessage(message) {
+		if IsQuotaExhaustedError(errors.New(message)) {
 			t.Errorf("unexpected quota classification for %q", message)
 		}
 	}
@@ -139,7 +140,7 @@ func TestProviderDoesNotRetryExplicitQuota429(t *testing.T) {
 			streamErr = err
 		}
 	}
-	if streamErr == nil || !IsQuotaExhaustedMessage(streamErr.Error()) {
+	if streamErr == nil || !IsQuotaExhaustedError(streamErr) {
 		t.Fatalf("expected explicit quota error, got %v", streamErr)
 	}
 	if got := requests.Load(); got != 1 {
@@ -165,7 +166,7 @@ func TestProviderCompleteDoesNotRetryOpenCodeGoUsageLimit429(t *testing.T) {
 	_, _, _, err = provider.Complete(context.Background(), llm.CompletionRequest{
 		Messages: []llm.Message{llm.UserText("ping")},
 	})
-	if err == nil || !IsQuotaExhaustedMessage(err.Error()) {
+	if err == nil || !IsQuotaExhaustedError(err) {
 		t.Fatalf("expected explicit quota error, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "status 402") {

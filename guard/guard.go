@@ -76,35 +76,35 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
 	}
-	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	return g.applyIntercept(ctx, ev, cmd)
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
 // Both rules and the fallback judge receive the complete tool input. For
 // ExecuteExtraTool, rules are evaluated on both the inner dispatched tool and
-// the wrapper, keeping the stricter decision.
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+// the wrapper, keeping the stricter decision. Each call emits exactly one audit
+// entry carrying the final verdict and extracted command.
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) hook.Result {
 	if g.interceptor == nil {
-		return hook.Result{}
+		return g.allow(ev.ToolName, cmd)
 	}
 	innerTool, innerInput, wrapped := intercept.UnwrapExtraTool(ev.ToolName, ev.Input)
 	wrapperEnabled, err := g.interceptor.IsToolEnabled(ev.ToolName)
 	if err != nil {
 		log.Printf("[guard] intercept configuration read failed for tool %q: %v", ev.ToolName, err)
-		return g.block(ev.ToolName, systemBlockMessage("拦截配置读取失败，平台阻止执行"), "")
+		return g.block(ev.ToolName, systemBlockMessage("拦截配置读取失败，平台阻止执行"), cmd)
 	}
 	innerEnabled := false
 	if wrapped {
 		innerEnabled, err = g.interceptor.IsToolEnabled(innerTool)
 		if err != nil {
 			log.Printf("[guard] intercept configuration read failed for tool %q: %v", innerTool, err)
-			return g.block(ev.ToolName, systemBlockMessage("拦截配置读取失败，平台阻止执行"), "")
+			return g.block(ev.ToolName, systemBlockMessage("拦截配置读取失败，平台阻止执行"), cmd)
 		}
 	}
 	checkInner := wrapped && (wrapperEnabled || innerEnabled)
 	if !wrapperEnabled && !checkInner {
-		return hook.Result{}
+		return g.allow(ev.ToolName, cmd)
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 	var d ruleDecision
@@ -112,7 +112,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		dec, matched, err := g.interceptor.Match(innerTool, innerInput)
 		if err != nil {
 			log.Printf("[guard] intercept rule read failed for tool %q: %v", innerTool, err)
-			return g.block(ev.ToolName, systemBlockMessage("拦截规则读取失败，平台阻止执行"), "")
+			return g.block(ev.ToolName, systemBlockMessage("拦截规则读取失败，平台阻止执行"), cmd)
 		}
 		d.consider(dec, innerTool, innerInput, matched)
 	}
@@ -120,7 +120,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		dec, matched, err := g.interceptor.Match(ev.ToolName, ev.Input)
 		if err != nil {
 			log.Printf("[guard] intercept rule read failed for tool %q: %v", ev.ToolName, err)
-			return g.block(ev.ToolName, systemBlockMessage("拦截规则读取失败，平台阻止执行"), "")
+			return g.block(ev.ToolName, systemBlockMessage("拦截规则读取失败，平台阻止执行"), cmd)
 		}
 		d.consider(dec, ev.ToolName, ev.Input, matched)
 	}
@@ -134,10 +134,10 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		dec, judged, err := g.interceptor.Judge(ctx, judgeTool, judgeInput)
 		if err != nil {
 			log.Printf("[guard] judge configuration read failed for tool %q: %v", judgeTool, err)
-			return g.block(ev.ToolName, systemBlockMessage("模型审批配置读取失败，平台阻止执行"), "")
+			return g.block(ev.ToolName, systemBlockMessage("模型审批配置读取失败，平台阻止执行"), cmd)
 		}
 		if !judged {
-			return hook.Result{}
+			return g.allow(ev.ToolName, cmd)
 		}
 		d.consider(dec, judgeTool, judgeInput, true)
 	}
@@ -147,33 +147,33 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		// Fail closed: never allow an unrecognized intercept action to slip through.
 		log.Printf("[guard] unknown intercept action %q for tool %q; blocking fail-closed", dec.Action, d.tool)
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", dec.Action)), "")
+		return g.block(ev.ToolName, systemBlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", dec.Action)), cmd)
 	}
 	switch action {
 	case intercept.ActionDeny:
 		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+		return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
 	case intercept.ActionAllow:
 		// Record explicit rule and model approvals so review details remain auditable.
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "allowed")
-		return hook.Result{}
+		return g.allow(ev.ToolName, cmd)
 	case intercept.ActionAsk:
 		// If the worker context is already cancelled (task stopped / killed), block
 		// immediately without creating a pending record — avoids orphaned DB entries
 		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
+			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), cmd)
 		}
 		convID := intercept.ConvIDFromContext(ctx)
 		if !g.interceptor.HandleAsk(ctx, convID, dec, d.tool, d.input) {
-			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
+			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), cmd)
 		}
-		return hook.Result{}
+		return g.allow(ev.ToolName, cmd)
 	default:
 		log.Printf("[guard] unknown intercept action %q for tool %q; blocking fail-closed", action, d.tool)
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", action)), "")
+		return g.block(ev.ToolName, systemBlockMessage(fmt.Sprintf("未知拦截动作 %q，平台安全管控阻止执行", action)), cmd)
 	}
 }
 
@@ -264,6 +264,11 @@ func (g *Guard) Attributions() map[string]int {
 		out[k] = v
 	}
 	return out
+}
+
+func (g *Guard) allow(tool, cmd string) hook.Result {
+	g.record(tool, "allow", "", cmd)
+	return hook.Result{}
 }
 
 func (g *Guard) block(tool, reason, cmd string) hook.Result {

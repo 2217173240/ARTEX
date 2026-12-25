@@ -293,10 +293,17 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	if limiter == nil {
 		limiter = &RequestLimiter{}
 	}
+	// Keep timeout protection and OpenAI chunk compat outside quotaAwareTransport
+	// so quotaAwareHTTPClient preserves *http.Transport as base and LLM recording
+	// still captures raw provider responses.
+	transport := newLLMTimeoutTransport(client.Transport, LLMResponseHeaderTimeout(), LLMStreamIdleTimeout())
+	if c.Format == llm.FormatOpenAI {
+		transport = openAIContentCompatTransport{base: transport}
+	}
 	// The attempt limiter surrounds the existing session/capture/quota transport;
 	// every SDK retry passes through it, and cancelled waiters never reach it.
 	clientCopy := *client
-	clientCopy.Transport = rateLimitedTransport{base: client.Transport, limiter: limiter}
+	clientCopy.Transport = rateLimitedTransport{base: transport, limiter: limiter}
 	lc := llm.Config{
 		Format:     c.Format,
 		BaseURL:    c.BaseURL,
@@ -327,13 +334,6 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	}
 	return wrapCallTimeout(prov, c), nil
 }
-
-// IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
-// billing, credit, quota, or account/plan usage-limit exhaustion signals.
-// Generic 429/rate-limit text, authentication failures, network errors, and
-// server failures are excluded. The semantics live in the Norma error boundary
-// (llm.IsQuotaExhaustedText) so the transport and the typed classifier agree.
-func IsQuotaExhaustedMessage(message string) bool { return llm.IsQuotaExhaustedText(message) }
 
 // IsQuotaExhaustedError classifies a model-call error: a typed *llm.APIError
 // is decided by its structured kind; other errors use the shared fallback.
@@ -396,7 +396,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if readErr != nil {
 		return resp, nil
 	}
-	if IsQuotaExhaustedMessage(string(body)) {
+	if llm.NewHTTPError("", http.StatusTooManyRequests, body).Kind == llm.KindQuotaExhausted {
 		resp.StatusCode = http.StatusPaymentRequired
 		resp.Status = "402 Payment Required"
 	}
@@ -415,11 +415,14 @@ func requestBodySnapshot(req *http.Request) string {
 		return ""
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(rc)
-	if err != nil {
+	var sb strings.Builder
+	if req.ContentLength > 0 {
+		sb.Grow(int(req.ContentLength))
+	}
+	if _, err := io.Copy(&sb, rc); err != nil {
 		return ""
 	}
-	return string(b)
+	return sb.String()
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
@@ -432,6 +435,7 @@ func quotaAwareHTTPClientWithTransport(proxy, sessionHeaderKey string, customTra
 		transport = customTransport
 	} else {
 		transport = http.DefaultTransport.(*http.Transport).Clone()
+		ApplyLLMTransportTimeouts(transport)
 		proxy = strings.TrimSpace(proxy)
 		if proxy == "" {
 			transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量

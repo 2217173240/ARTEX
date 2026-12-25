@@ -7,7 +7,10 @@
 // any model reachable through either wire format.
 package llm
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Role identifies the author of a message.
 type Role string
@@ -147,13 +150,27 @@ func (m Message) ToolUses() []ContentBlock {
 
 // Text concatenates all text blocks of a message.
 func (m Message) Text() string {
-	var s string
+	var first string
+	hasFirst := false
+	var sb strings.Builder
 	for _, b := range m.Content {
-		if b.Type == BlockText {
-			s += b.Text
+		if b.Type != BlockText {
+			continue
 		}
+		if !hasFirst {
+			first = b.Text
+			hasFirst = true
+			continue
+		}
+		if sb.Len() == 0 {
+			sb.WriteString(first)
+		}
+		sb.WriteString(b.Text)
 	}
-	return s
+	if sb.Len() > 0 {
+		return sb.String()
+	}
+	return first
 }
 
 // Usage reports token accounting, including prompt-cache tokens (FR-03.8).

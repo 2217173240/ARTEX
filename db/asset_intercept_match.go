@@ -2,7 +2,6 @@ package db
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -50,6 +49,60 @@ func (r AssetInterceptRule) Reason() string {
 // normalizeDomainForMatch extracts a lowercased hostname without scheme, path,
 // port, or trailing dots so domain rules match consistently across host:port,
 // URLs, and trailing-dot FQDNs.
+// toLowerASCIIFast lowercases ASCII input without allocating when all bytes are
+// already lowercase ASCII. Any non-ASCII byte delegates to strings.ToLower.
+func toLowerASCIIFast(s string) string {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x80 {
+			return strings.ToLower(s)
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+	buf := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		buf[i] = b
+	}
+	return string(buf)
+}
+
+// isPlainASCIIDomain reports whether a lowercased string contains only ASCII
+// LDH/dot bytes and no "xn--" punycode label, so idna.Lookup.ToASCII is a no-op
+// (or an error that preserves the input unchanged).
+func isPlainASCIIDomain(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	labelStart := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '.' {
+			if i-labelStart >= 4 && s[labelStart] == 'x' && s[labelStart+1] == 'n' && s[labelStart+2] == '-' && s[labelStart+3] == '-' {
+				return false
+			}
+			labelStart = i + 1
+			continue
+		}
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+			return false
+		}
+	}
+	if len(s)-labelStart >= 4 && s[labelStart] == 'x' && s[labelStart+1] == 'n' && s[labelStart+2] == '-' && s[labelStart+3] == '-' {
+		return false
+	}
+	return true
+}
+
 func normalizeDomainForMatch(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -68,14 +121,18 @@ func normalizeDomainForMatch(raw string) string {
 	} else if idx := strings.IndexByte(s, '/'); idx >= 0 {
 		s = s[:idx]
 	}
-	s = stripHostPort(s)
-	s = strings.ToLower(strings.TrimSpace(s))
+	if strings.IndexByte(s, ':') >= 0 {
+		s = stripHostPort(s)
+	}
+	s = toLowerASCIIFast(strings.TrimSpace(s))
 	s = strings.TrimRight(s, ".")
 	if s == "" {
 		return ""
 	}
-	if ascii, err := idna.Lookup.ToASCII(s); err == nil && ascii != "" {
-		s = strings.ToLower(strings.TrimRight(ascii, "."))
+	if !isPlainASCIIDomain(s) {
+		if ascii, err := idna.Lookup.ToASCII(s); err == nil && ascii != "" {
+			s = strings.TrimRight(toLowerASCIIFast(ascii), ".")
+		}
 	}
 	return s
 }
@@ -90,12 +147,15 @@ func CanonicalInterceptDomain(s string) string {
 }
 
 func canonicalInterceptDomain(s string) (d string, mapped bool) {
-	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	d = strings.TrimSuffix(toLowerASCIIFast(strings.TrimSpace(s)), ".")
 	if d == "" {
 		return "", false
 	}
+	if isPlainASCIIDomain(d) {
+		return d, true
+	}
 	if ascii, err := idna.Lookup.ToASCII(d); err == nil && ascii != "" {
-		return strings.ToLower(ascii), true
+		return toLowerASCIIFast(ascii), true
 	}
 	return d, false
 }
@@ -193,86 +253,263 @@ func ValidFuzzyDomainPattern(s string) (string, error) {
 	return d, nil
 }
 
+func parseCanonicalIP(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap().WithZone(""), true
+	}
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap().WithZone(""), true
+	}
+	return netip.Addr{}, false
+}
+
 // CanonicalInterceptIP returns the canonical lowercase textual representation
 // of raw (unmapping IPv4-mapped IPv6 addresses and stripping ports/zones), or ""
 // if raw cannot be parsed as an IP address.
 func CanonicalInterceptIP(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	addr, ok := parseCanonicalIP(raw)
+	if !ok {
 		return ""
 	}
-	if ap, err := netip.ParseAddrPort(s); err == nil {
-		return ap.Addr().Unmap().WithZone("").String()
-	}
-	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
-	if addr, err := netip.ParseAddr(s); err == nil {
-		return addr.Unmap().WithZone("").String()
-	}
-	return ""
+	return addr.String()
 }
 
-// matchOne 判断单条启用规则是否命中给定的域名/IP/URL 候选串，返回命中的具体值。
-func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
+func prefixContainsAddr(p netip.Prefix, a netip.Addr) bool {
+	if p.Addr().Is6() && a.Is4() {
+		a = netip.AddrFrom16(a.As16())
+	}
+	return p.Contains(a)
+}
+
+type compiledAssetRule struct {
+	rule      AssetInterceptRule
+	kind      string
+	pattern   string
+	norm      string
+	dotSuffix string
+	isDotRule bool
+	addr      netip.Addr
+	hasAddr   bool
+	prefix    netip.Prefix
+	hasPrefix bool
+}
+
+func compileAssetRule(r AssetInterceptRule) (compiledAssetRule, bool) {
 	p := strings.TrimSpace(r.Pattern)
 	if p == "" {
-		return "", false
+		return compiledAssetRule{}, false
 	}
+	cr := compiledAssetRule{rule: r, kind: r.Kind, pattern: p}
 	switch r.Kind {
 	case "exact_domain":
-		lp := normalizeDomainPattern(p)
-		if lp == "" {
-			return "", false
+		cr.norm = normalizeDomainPattern(p)
+		if cr.norm == "" {
+			return compiledAssetRule{}, false
 		}
-		for _, d := range domains {
-			if nd := normalizeDomainForMatch(d); nd != "" && nd == lp {
+	case "exact_ip":
+		if addr, ok := parseCanonicalIP(p); ok {
+			cr.addr = addr
+			cr.hasAddr = true
+		}
+	case "exact_url":
+	case "domain_suffix":
+		cr.norm = DomainSuffixPattern(p)
+		if cr.norm == "" {
+			return compiledAssetRule{}, false
+		}
+		cr.dotSuffix = "." + cr.norm
+	case "fuzzy_domain":
+		cr.norm = normalizeDomainPattern(p)
+		if cr.norm == "" {
+			return compiledAssetRule{}, false
+		}
+		cr.isDotRule = strings.HasPrefix(cr.norm, ".")
+	case "fuzzy_ip":
+		if addr, ok := parseCanonicalIP(p); ok {
+			cr.norm = addr.String()
+		} else {
+			cr.norm = toLowerASCIIFast(p)
+		}
+	case "fuzzy_url":
+		cr.norm = toLowerASCIIFast(p)
+	case "cidr":
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			return compiledAssetRule{}, false
+		}
+		cr.prefix = prefix
+		cr.hasPrefix = true
+	default:
+		return compiledAssetRule{}, false
+	}
+	return cr, true
+}
+
+type compiledAssetRules struct {
+	hasEnabled bool
+	rules      []compiledAssetRule
+}
+
+func compileAssetInterceptRules(rules []AssetInterceptRule) compiledAssetRules {
+	var out compiledAssetRules
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		out.hasEnabled = true
+		if cr, ok := compileAssetRule(r); ok {
+			out.rules = append(out.rules, cr)
+		}
+	}
+	return out
+}
+
+type normIPCache struct {
+	trimmedDone bool
+	lowerDone   bool
+	addrDone    bool
+	canonDone   bool
+	trimmed     string
+	lower       string
+	addr        netip.Addr
+	hasAddr     bool
+	canon       string
+}
+
+type assetMatchState struct {
+	domains     []string
+	ips         []string
+	urls        []string
+	normDomains []string
+	domainsDone []bool
+	normIPs     []normIPCache
+	lowerURLs   []string
+	urlsDone    []bool
+}
+
+func newAssetMatchState(domains, ips, urls []string) assetMatchState {
+	return assetMatchState{domains: domains, ips: ips, urls: urls}
+}
+
+func (st *assetMatchState) domainAt(i int) string {
+	if st.normDomains == nil {
+		st.normDomains = make([]string, len(st.domains))
+		st.domainsDone = make([]bool, len(st.domains))
+	}
+	if !st.domainsDone[i] {
+		st.normDomains[i] = normalizeDomainForMatch(st.domains[i])
+		st.domainsDone[i] = true
+	}
+	return st.normDomains[i]
+}
+
+func (st *assetMatchState) ipSlot(i int) *normIPCache {
+	if st.normIPs == nil {
+		st.normIPs = make([]normIPCache, len(st.ips))
+	}
+	return &st.normIPs[i]
+}
+
+func (st *assetMatchState) ipAddrAt(i int) (netip.Addr, bool) {
+	slot := st.ipSlot(i)
+	if !slot.addrDone {
+		slot.addr, slot.hasAddr = parseCanonicalIP(st.ips[i])
+		slot.addrDone = true
+	}
+	return slot.addr, slot.hasAddr
+}
+
+func (st *assetMatchState) ipTrimmedAt(i int) string {
+	slot := st.ipSlot(i)
+	if !slot.trimmedDone {
+		slot.trimmed = strings.TrimSpace(st.ips[i])
+		slot.trimmedDone = true
+	}
+	return slot.trimmed
+}
+
+func (st *assetMatchState) ipLowerAt(i int) string {
+	slot := st.ipSlot(i)
+	if !slot.lowerDone {
+		slot.lower = toLowerASCIIFast(st.ipTrimmedAt(i))
+		slot.lowerDone = true
+	}
+	return slot.lower
+}
+
+func (st *assetMatchState) ipCanonAt(i int) string {
+	slot := st.ipSlot(i)
+	if !slot.canonDone {
+		if addr, ok := st.ipAddrAt(i); ok {
+			slot.canon = addr.String()
+		}
+		slot.canonDone = true
+	}
+	return slot.canon
+}
+
+func (st *assetMatchState) urlLowerAt(i int) string {
+	if st.lowerURLs == nil {
+		st.lowerURLs = make([]string, len(st.urls))
+		st.urlsDone = make([]bool, len(st.urls))
+	}
+	if !st.urlsDone[i] {
+		st.lowerURLs[i] = toLowerASCIIFast(st.urls[i])
+		st.urlsDone[i] = true
+	}
+	return st.lowerURLs[i]
+}
+
+func matchCompiledRule(cr compiledAssetRule, st *assetMatchState) (string, bool) {
+	switch cr.kind {
+	case "exact_domain":
+		for i, d := range st.domains {
+			if nd := st.domainAt(i); nd != "" && nd == cr.norm {
 				return d, true
 			}
 		}
 	case "exact_ip":
-		cp := CanonicalInterceptIP(p)
-		for _, ip := range ips {
-			if cp != "" {
-				if CanonicalInterceptIP(ip) == cp {
+		if cr.hasAddr {
+			for i, ip := range st.ips {
+				if addr, ok := st.ipAddrAt(i); ok && addr == cr.addr {
 					return ip, true
 				}
-				continue
 			}
-			if strings.EqualFold(strings.TrimSpace(ip), p) {
+			return "", false
+		}
+		for i, ip := range st.ips {
+			if strings.EqualFold(st.ipTrimmedAt(i), cr.pattern) {
 				return ip, true
 			}
 		}
 	case "exact_url":
-		for _, u := range urls {
-			if strings.TrimSpace(u) == p {
+		for _, u := range st.urls {
+			if strings.TrimSpace(u) == cr.pattern {
 				return u, true
 			}
 		}
 	case "domain_suffix":
-		want := DomainSuffixPattern(p)
-		if want == "" {
-			return "", false
-		}
-		for _, d := range domains {
-			if nd := normalizeDomainForMatch(d); nd != "" && (nd == want || strings.HasSuffix(nd, "."+want)) {
+		for i, d := range st.domains {
+			if nd := st.domainAt(i); nd != "" && (nd == cr.norm || strings.HasSuffix(nd, cr.dotSuffix)) {
 				return d, true
 			}
 		}
 	case "fuzzy_domain":
-		lp := normalizeDomainPattern(p)
-		if lp == "" {
-			return "", false
-		}
-		isDotRule := strings.HasPrefix(lp, ".")
-		for _, d := range domains {
-			ld := normalizeDomainForMatch(d)
+		for i, d := range st.domains {
+			ld := st.domainAt(i)
 			if ld == "" {
 				continue
 			}
-			if isDotRule {
-				if strings.HasSuffix(ld, lp) || strings.Contains(ld, lp+".") {
+			if cr.isDotRule {
+				if strings.HasSuffix(ld, cr.norm) || strings.Contains(ld, cr.norm+".") {
 					return d, true
 				}
-			} else if strings.Contains(ld, lp) {
+			} else if strings.Contains(ld, cr.norm) {
 				return d, true
 			}
 		}
@@ -280,54 +517,73 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 		// Match both the raw written spelling and its canonical IP form (e.g. ::1
 		// matches 0:0:0:0:0:0:0:1 and ::0001). Whole-address rules are canonicalized;
 		// partial prefix rules such as 10.0. keep raw substring matching.
-		lp := strings.ToLower(p)
-		if cp := CanonicalInterceptIP(p); cp != "" {
-			lp = cp
-		}
-		for _, ip := range ips {
-			raw := strings.ToLower(strings.TrimSpace(ip))
+		for i, ip := range st.ips {
+			raw := st.ipLowerAt(i)
 			if raw == "" {
 				continue
 			}
-			if strings.Contains(raw, lp) {
+			if strings.Contains(raw, cr.norm) {
 				return ip, true
 			}
-			if cip := CanonicalInterceptIP(raw); cip != "" && strings.Contains(cip, lp) {
+			if cip := st.ipCanonAt(i); cip != "" && strings.Contains(cip, cr.norm) {
 				return ip, true
 			}
 		}
 	case "fuzzy_url":
-		lp := strings.ToLower(p)
-		for _, u := range urls {
-			if u != "" && strings.Contains(strings.ToLower(u), lp) {
+		for i, u := range st.urls {
+			if u != "" && strings.Contains(st.urlLowerAt(i), cr.norm) {
 				return u, true
 			}
 		}
 	case "cidr":
-		_, ipnet, err := net.ParseCIDR(p)
-		if err != nil {
+		if !cr.hasPrefix {
 			return "", false
 		}
-		for _, ip := range ips {
-			// Canonical first: net.ParseIP rejects zone-qualified IPv6 literals.
-			if cip := CanonicalInterceptIP(ip); cip != "" {
-				if pip := net.ParseIP(cip); pip != nil && ipnet.Contains(pip) {
-					return ip, true
-				}
+		for i, ip := range st.ips {
+			// Canonical first: rejects zone-qualified IPv6 literals identically.
+			if addr, ok := st.ipAddrAt(i); ok && prefixContainsAddr(cr.prefix, addr) {
+				return ip, true
 			}
 		}
 	}
 	return "", false
 }
 
+func (m compiledAssetRules) match(st *assetMatchState) (AssetInterceptRule, string, bool) {
+	for _, cr := range m.rules {
+		if v, ok := matchCompiledRule(cr, st); ok {
+			return cr.rule, v, true
+		}
+	}
+	return AssetInterceptRule{}, "", false
+}
+
+// matchOne 判断单条启用规则是否命中给定的域名/IP/URL 候选串，返回命中的具体值。
+func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
+	cr, ok := compileAssetRule(r)
+	if !ok {
+		return "", false
+	}
+	st := newAssetMatchState(domains, ips, urls)
+	return matchCompiledRule(cr, &st)
+}
+
 // MatchAssetInterceptRules 返回第一条命中给定 域名/IP/URL 候选串的启用规则，及命中的具体值。
 // 供 insert_assets 用原始输入（尚未落库的 assetInputItem）匹配。
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
+	if len(rules) == 0 {
+		return AssetInterceptRule{}, "", false
+	}
+	st := newAssetMatchState(domains, ips, urls)
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
 		}
-		if v, ok := matchOne(r, domains, ips, urls); ok {
+		cr, ok := compileAssetRule(r)
+		if !ok {
+			continue
+		}
+		if v, ok := matchCompiledRule(cr, &st); ok {
 			return r, v, true
 		}
 	}
@@ -352,7 +608,7 @@ func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
 	if a.URL != "" {
 		if u, err := url.Parse(a.URL); err == nil {
 			if h := u.Hostname(); h != "" {
-				if CanonicalInterceptIP(h) != "" {
+				if _, ok := parseCanonicalIP(h); ok {
 					add(&ips, h)
 				} else {
 					add(&domains, h)
@@ -402,16 +658,45 @@ type AssetGateDecision struct {
 //
 // allowRules 为空/无启用项时，允许闸门不生效（即不启用白名单，全部放行），
 // 避免「未配置允许规则」把所有资产挡掉。
-func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
-	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
+func evaluateCompiledAssetGate(block, allow compiledAssetRules, st *assetMatchState) AssetGateDecision {
+	if rule, _, ok := block.match(st); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
-	if hasEnabledRule(allowRules) {
-		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
+	if allow.hasEnabled {
+		if _, _, ok := allow.match(st); !ok {
 			return AssetGateDecision{Allowed: false, Reason: "不在任务允许(白名单)范围内，不允许测试"}
 		}
 	}
 	return AssetGateDecision{Allowed: true}
+}
+
+func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
+	st := newAssetMatchState(domains, ips, urls)
+	if rule, _, ok := matchRulesWithState(blockRules, &st); ok {
+		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
+	}
+	if hasEnabledRule(allowRules) {
+		if _, _, ok := matchRulesWithState(allowRules, &st); !ok {
+			return AssetGateDecision{Allowed: false, Reason: "不在任务允许(白名单)范围内，不允许测试"}
+		}
+	}
+	return AssetGateDecision{Allowed: true}
+}
+
+func matchRulesWithState(rules []AssetInterceptRule, st *assetMatchState) (AssetInterceptRule, string, bool) {
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		cr, ok := compileAssetRule(r)
+		if !ok {
+			continue
+		}
+		if v, ok := matchCompiledRule(cr, st); ok {
+			return r, v, true
+		}
+	}
+	return AssetInterceptRule{}, "", false
 }
 
 // AssetInterceptHit 描述一个被闸门拒绝的资产（拦截命中 或 不在允许范围）。
@@ -459,10 +744,13 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 	if err != nil {
 		return nil, err
 	}
+	blockCompiled := compileAssetInterceptRules(blockRules)
+	allowCompiled := compileAssetInterceptRules(allowRules)
 	var hits []AssetInterceptHit
 	for _, a := range assets {
 		domains, ips, urls := a.interceptCandidates()
-		if d := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
+		st := newAssetMatchState(domains, ips, urls)
+		if d := evaluateCompiledAssetGate(blockCompiled, allowCompiled, &st); !d.Allowed {
 			hits = append(hits, AssetInterceptHit{Asset: a, Reason: d.Reason})
 		}
 	}

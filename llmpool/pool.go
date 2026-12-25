@@ -8,6 +8,7 @@ import (
 	"log"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -85,10 +86,15 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			committed := false
 			var pending []llm.StreamEvent
 			var failed error
+			var failedCode int
+			var failedKind llm.ErrorKind
 			for ev, err := range m.Prov.Stream(ctx, req) {
-				if err != nil && !committed && shouldFailover(ctx, err) {
-					failed = err
-					break // discard this attempt's metadata; no output reached the caller
+				if err != nil && !committed {
+					code, kind, ok := classifyFailover(ctx, err)
+					if ok {
+						failed, failedCode, failedKind = err, code, kind
+						break // discard this attempt's metadata; no output reached the caller
+					}
 				}
 				if !committed && err == nil && !streamEventCommitsOutput(ev) {
 					pending = append(pending, ev)
@@ -120,8 +126,8 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				return
 			}
 			lastErr = failed
-			if !isContentPolicyRefusal(failed) {
-				hard := isHardFailure(failed)
+			if failedKind != llm.KindContentPolicy {
+				hard := isHardFailureClassified(failedCode, failedKind)
 				if p.health.Trip(m.ID, trimErr(failed), hard) {
 					log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
 				}
@@ -171,14 +177,15 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			p.health.Pass(m.ID)
 			return msg, sr, usage, nil
 		}
-		if !shouldFailover(ctx, err) {
+		code, kind, ok := classifyFailover(ctx, err)
+		if !ok {
 			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
 			// without tripping or resetting health, matching Stream's non-failover path.
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
-		if !isContentPolicyRefusal(err) {
-			hard := isHardFailure(err)
+		if kind != llm.KindContentPolicy {
+			hard := isHardFailureClassified(code, kind)
 			if p.health.Trip(m.ID, trimErr(err), hard) {
 				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
 			}
@@ -243,14 +250,6 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 	return out
 }
 
-// statusOf returns the HTTP status carried by err, or 0 if it isn't one. Typed
-// provider errors (*llm.APIError) carry it structurally; llm.Classify owns the
-// single fallback for third-party wrappers that flattened the chain to text.
-func statusOf(err error) int {
-	status, _ := llm.Classify(err)
-	return status
-}
-
 // shouldFailover reports whether err justifies trying the next profile.
 //
 // Never fails over on context cancellation — that's the user stopping a task or a
@@ -259,36 +258,45 @@ func statusOf(err error) int {
 // provider content/safety refusal (isContentPolicyRefusal): a different model may
 // accept the same request. A malformed or over-long 400 fails identically
 // everywhere and is not retried.
-func shouldFailover(ctx context.Context, err error) bool {
+func classifyFailover(ctx context.Context, err error) (code int, kind llm.ErrorKind, failover bool) {
 	if err == nil {
-		return false
+		return 0, "", false
 	}
 	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
-		return false
+		return 0, "", false
 	}
 	var timeout interface{ LLMCallTimeout() bool }
 	if errors.As(err, &timeout) && timeout.LLMCallTimeout() {
-		return true
+		return 0, "", true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return false
+		return 0, "", false
 	}
-	switch code := statusOf(err); {
+	code, kind = llm.Classify(err)
+	if kind == llm.KindContextOverflow {
+		return code, kind, false
+	}
+	switch {
 	case code == 0:
-		return true // no status → transport-level failure (reset / DNS / timeout)
+		return code, kind, true // no status → transport-level failure (reset / DNS / timeout)
 	case code == 400:
-		return isContentPolicyRefusal(err)
+		return code, kind, kind == llm.KindContentPolicy
 	case code == 422:
 		// Upstream gateways (e.g. axonhub invalid_model_error) use 422 for
 		// unavailable models, which is profile-specific; handled as transient
 		// failure so healthy profiles are not tripped by a single bad request.
-		return true
+		return code, kind, true
 	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
-		return true
+		return code, kind, true
 	case code >= 500:
-		return true
+		return code, kind, true
 	}
-	return false
+	return code, kind, false
+}
+
+func shouldFailover(ctx context.Context, err error) bool {
+	_, _, ok := classifyFailover(ctx, err)
+	return ok
 }
 
 // isContentPolicyRefusal reports whether a 400 is a provider content/safety
@@ -308,19 +316,31 @@ func IsContentPolicyRefusal(err error) bool { return isContentPolicyRefusal(err)
 // isHardFailure reports whether the failure is deterministic (the profile will
 // keep failing until a human fixes it) rather than transient. Hard failures open
 // the breaker on the first occurrence.
-func isHardFailure(err error) bool {
-	switch statusOf(err) {
+func isHardFailureClassified(code int, kind llm.ErrorKind) bool {
+	if kind == llm.KindQuotaExhausted {
+		return true
+	}
+	switch code {
 	case 401, 402, 403, 404:
 		return true
 	}
 	return false
 }
 
+func isHardFailure(err error) bool {
+	code, kind := llm.Classify(err)
+	return isHardFailureClassified(code, kind)
+}
+
 // trimErr shortens an error for logs/UI — provider bodies can be long.
 func trimErr(err error) string {
 	s := strings.TrimSpace(strings.ReplaceAll(err.Error(), "\n", " "))
 	if len(s) > 300 {
-		s = s[:300] + "…"
+		end := 300
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		s = s[:end] + "…"
 	}
 	return s
 }

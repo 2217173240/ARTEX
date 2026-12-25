@@ -317,6 +317,36 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker, session strin
 }
 
 // record persists one LLM call to PostgreSQL before the provider stream returns.
+type recordedUsage struct {
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+}
+
+type recordedResponse struct {
+	Text       string        `json:"text"`
+	StopReason string        `json:"stop_reason"`
+	Usage      recordedUsage `json:"usage"`
+	Thinking   string        `json:"thinking,omitempty"`
+}
+
+type recordedThinking struct {
+	Type   string `json:"type"`
+	Effort string `json:"effort"`
+}
+
+type recordedRequest struct {
+	System      []string          `json:"system"`
+	Messages    []llm.Message     `json:"messages"`
+	MaxTokens   int               `json:"max_tokens"`
+	Thinking    *recordedThinking `json:"thinking,omitempty"`
+	Tools       []string          `json:"tools,omitempty"`
+	ToolsCount  int               `json:"tools_count,omitempty"`
+	Temperature *float64          `json:"temperature,omitempty"`
+	Stop        []string          `json:"stop,omitempty"`
+}
+
 // 显式任务归属使用数据库生命周期检查，阻止任务删除或归档后的迟到正文。
 func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error, ownerTaskID int64) {
 	latency := int(time.Since(start).Milliseconds())
@@ -328,32 +358,23 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	}
 
 	// Build response body JSON.
-	resp := map[string]any{
-		"text":        text,
-		"stop_reason": stopReason,
-		"usage": map[string]int{
-			"input_tokens":       usage.InputTokens,
-			"output_tokens":      usage.OutputTokens,
-			"cache_read_tokens":  usage.CacheReadTokens,
-			"cache_write_tokens": usage.CacheWriteTokens,
+	respBody, _ := json.Marshal(recordedResponse{
+		Text:       text,
+		StopReason: stopReason,
+		Usage: recordedUsage{
+			InputTokens:      usage.InputTokens,
+			OutputTokens:     usage.OutputTokens,
+			CacheReadTokens:  usage.CacheReadTokens,
+			CacheWriteTokens: usage.CacheWriteTokens,
 		},
-	}
-	if thinking != "" {
-		resp["thinking"] = thinking
-	}
-	respBody, _ := json.Marshal(resp)
-
-	model := ""
-	if len(req.System) > 0 {
-		// model is not in CompletionRequest; use the configured model name
-	}
-	model = r.model
+		Thinking: thinking,
+	})
 
 	rec := &db.LLMRecord{
 		SessionID:    session,
 		TaskID:       taskID,
 		Worker:       worker,
-		Model:        model,
+		Model:        r.model,
 		ProfileName:  r.prof,
 		LatencyMs:    latency,
 		InputTokens:  usage.InputTokens,
@@ -384,10 +405,12 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 
 // serializeRequest builds a JSON representation of the completion request.
 func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
-	m := map[string]any{
-		"system":     req.System,
-		"messages":   req.Messages,
-		"max_tokens": req.MaxTokens,
+	out := recordedRequest{
+		System:      req.System,
+		Messages:    req.Messages,
+		MaxTokens:   req.MaxTokens,
+		Temperature: req.Temperature,
+		Stop:        req.Stop,
 	}
 	// 记录本次调用实际发出的思考参数。type 采用「有效值」：每请求覆盖 req.Thinking
 	// 优先于配置级 thinkingType(与 norma buildBody 的判定一致，如 compaction 摘要会
@@ -397,7 +420,7 @@ func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
 		effType = req.Thinking
 	}
 	if effType != "" || r.reasoningEffort != "" {
-		m["thinking"] = map[string]string{"type": effType, "effort": r.reasoningEffort}
+		out.Thinking = &recordedThinking{Type: effType, Effort: r.reasoningEffort}
 	}
 	if len(req.Tools) > 0 {
 		// Store tool names only (full schemas are huge).
@@ -405,15 +428,9 @@ func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
 		for i, t := range req.Tools {
 			names[i] = t.Name
 		}
-		m["tools"] = names
-		m["tools_count"] = len(req.Tools)
+		out.Tools = names
+		out.ToolsCount = len(req.Tools)
 	}
-	if req.Temperature != nil {
-		m["temperature"] = *req.Temperature
-	}
-	if len(req.Stop) > 0 {
-		m["stop"] = req.Stop
-	}
-	b, _ := json.Marshal(m)
+	b, _ := json.Marshal(out)
 	return string(b)
 }

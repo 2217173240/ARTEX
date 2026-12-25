@@ -37,19 +37,42 @@ const MaxRecentExchanges = 20
 
 var ErrContextBudget = errors.New("旁路上下文压缩后仍超过模型预算，请缩小问题范围或调整模型上下文配置")
 
+type byteCounter int
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	*c += byteCounter(len(p))
+	return len(p), nil
+}
+
+func toolsTokenCost(tools []llm.ToolSchema) int {
+	tokens := 0
+	var cw byteCounter
+	enc := json.NewEncoder(&cw)
+	for _, tool := range tools {
+		cw = 0
+		if err := enc.Encode(tool); err == nil && cw > 0 {
+			// json.Encoder.Encode appends a single trailing '\n'.
+			tokens += (int(cw-1)+2)/3 + 8
+		} else {
+			tokens += 8
+		}
+	}
+	return tokens
+}
+
+func estimateInputTokensWithTools(req llm.CompletionRequest, toolsCost int) int {
+	tokens := compaction.EstimateTokens(req.Messages)*4/3 + 32 + len(req.Messages)*8 + toolsCost
+	for _, text := range req.System {
+		tokens += (len(text)+2)/3 + 8
+	}
+	return tokens
+}
+
 // EstimateInputTokens follows norma's byte-based block estimate with its 4/3
 // safety factor. Include system/schema and framing costs too; JSON characters
 // are not tokens (and marshaling HTML can add many non-semantic escapes).
 func EstimateInputTokens(req llm.CompletionRequest) int {
-	tokens := compaction.EstimateTokens(req.Messages)*4/3 + 32 + len(req.Messages)*8
-	for _, text := range req.System {
-		tokens += (len(text)+2)/3 + 8
-	}
-	for _, tool := range req.Tools {
-		b, _ := json.Marshal(tool)
-		tokens += (len(b)+2)/3 + 8
-	}
-	return tokens
+	return estimateInputTokensWithTools(req, toolsTokenCost(req.Tools))
 }
 
 func outputBudget(req llm.CompletionRequest, configured int) int {
@@ -107,9 +130,11 @@ func BuildRequest(s Snapshot, history []Exchange, question string) (llm.Completi
 	if len(success) > MaxRecentExchanges {
 		success = success[len(success)-MaxRecentExchanges:]
 	}
+	toolsCost := toolsTokenCost(req.Tools)
+	budget := inputBudget(s, req.MaxTokens)
 	for {
 		req = assemble(req, base, "", success, question)
-		if EstimateInputTokens(req) <= inputBudget(s, req.MaxTokens) {
+		if estimateInputTokensWithTools(req, toolsCost) <= budget {
 			return req, nil
 		}
 		if len(success) == 0 {

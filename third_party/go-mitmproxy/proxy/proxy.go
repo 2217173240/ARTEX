@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -70,19 +71,28 @@ func (proxy *Proxy) AddAddon(addon Addon) {
 
 func (proxy *Proxy) Start() error {
 	go func() {
-		if err := proxy.attacker.start(); err != nil {
+		if err := proxy.attacker.start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error(err)
 		}
 	}()
 	return proxy.entry.start()
 }
 
+func (proxy *Proxy) StartListener(ln net.Listener) error {
+	go func() {
+		if err := proxy.attacker.start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error(err)
+		}
+	}()
+	return proxy.entry.serve(ln)
+}
+
 func (proxy *Proxy) Close() error {
-	return proxy.entry.close()
+	return errors.Join(proxy.entry.close(), proxy.attacker.close())
 }
 
 func (proxy *Proxy) Shutdown(ctx context.Context) error {
-	return proxy.entry.shutdown(ctx)
+	return errors.Join(proxy.entry.shutdown(ctx), proxy.attacker.shutdown(ctx))
 }
 
 func (proxy *Proxy) GetCertificate() x509.Certificate {

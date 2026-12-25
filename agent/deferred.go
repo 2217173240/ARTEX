@@ -80,6 +80,16 @@ func seedUnlockFromHistory(msgs []llm.Message, unlockSkill func(string)) {
 		if m.Role != llm.RoleAssistant || i+1 == len(msgs) || msgs[i+1].Role != llm.RoleUser {
 			continue
 		}
+		hasSkill := false
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolUse && b.Name == "Skill" && b.ID != "" {
+				hasSkill = true
+				break
+			}
+		}
+		if !hasSkill {
+			continue
+		}
 		uses := m.ToolUses()
 		callCounts := make(map[string]int, len(uses))
 		for _, b := range uses {

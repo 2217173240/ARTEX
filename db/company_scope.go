@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"unicode"
@@ -216,6 +217,8 @@ func scopeHostname(raw string) (host string, wildcard bool, err error) {
 	return host, wildcard, nil
 }
 
+var v4MappedSpaceStart = netip.MustParseAddr("::ffff:0.0.0.0")
+
 // ParseScopeLine classifies and validates one scope line (root domain / IP /
 // CIDR). Guardrails reject bare TLDs and over-broad networks so a rule can never
 // swallow the internet. IP ranges must be expressed as CIDR.
@@ -226,15 +229,29 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 		return r, fmt.Errorf("空行")
 	}
 	// CIDR first because URL parsing treats its slash as a path separator.
-	if _, ipnet, err := net.ParseCIDR(raw); err == nil {
-		ones, bits := ipnet.Mask.Size()
-		if bits == 32 && ones < 16 {
+	if p, err := netip.ParsePrefix(raw); err == nil {
+		p = p.Masked()
+		addr := p.Addr()
+		if addr.Is4In6() {
+			// IPv4-mapped IPv6 ranges (e.g. ::ffff:0.0.0.0/96 or ::ffff:10.0.0.0/104)
+			// must obey the IPv4 /16 floor instead of the IPv6 /32 floor.
+			v4Bits := p.Bits() - 96
+			if v4Bits < 16 {
+				return r, fmt.Errorf("网段过宽(IPv4 需 >= /16): %s", raw)
+			}
+			r.Kind, r.Net = "cidr", netip.PrefixFrom(addr.Unmap(), v4Bits).Masked().String()
+			return r, nil
+		}
+		if addr.Is6() && p.Bits() < 96 && p.Contains(v4MappedSpaceStart) {
+			return r, fmt.Errorf("网段过宽(覆盖 IPv4 映射空间): %s", raw)
+		}
+		if addr.Is4() && p.Bits() < 16 {
 			return r, fmt.Errorf("网段过宽(IPv4 需 >= /16): %s", raw)
 		}
-		if bits == 128 && ones < 32 {
+		if addr.Is6() && p.Bits() < 32 {
 			return r, fmt.Errorf("网段过宽(IPv6 需 >= /32): %s", raw)
 		}
-		r.Kind, r.Net = "cidr", ipnet.String()
+		r.Kind, r.Net = "cidr", p.String()
 		return r, nil
 	}
 	// Single IP.

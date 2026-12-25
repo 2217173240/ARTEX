@@ -190,34 +190,34 @@ These serve as the fallback; there is no separate default.css file. */
   }
 
   html[data-font="inter"] body {
-    --font-sans: var(--font-inter);
+    --font-sans: var(--font-geist);
   }
   html[data-font="notoSans"] body {
-    --font-sans: var(--font-noto-sans);
+    --font-sans: var(--font-geist);
   }
   html[data-font="nunitoSans"] body {
-    --font-sans: var(--font-nunito-sans);
+    --font-sans: var(--font-geist);
   }
   html[data-font="figtree"] body {
-    --font-sans: var(--font-figtree);
+    --font-sans: var(--font-geist);
   }
   html[data-font="roboto"] body {
-    --font-sans: var(--font-roboto);
+    --font-sans: var(--font-geist);
   }
   html[data-font="geist"] body {
     --font-sans: var(--font-geist);
   }
   html[data-font="raleway"] body {
-    --font-sans: var(--font-raleway);
+    --font-sans: var(--font-geist);
   }
   html[data-font="dmSans"] body {
-    --font-sans: var(--font-dm-sans);
+    --font-sans: var(--font-geist);
   }
   html[data-font="publicSans"] body {
-    --font-sans: var(--font-public-sans);
+    --font-sans: var(--font-geist);
   }
   html[data-font="outfit"] body {
-    --font-sans: var(--font-outfit);
+    --font-sans: var(--font-geist);
   }
   html[data-font="geistMono"] body {
     --font-sans: var(--font-geist-mono);
@@ -226,22 +226,22 @@ These serve as the fallback; there is no separate default.css file. */
     --font-sans: var(--font-geist-pixel-square);
   }
   html[data-font="jetBrainsMono"] body {
-    --font-sans: var(--font-jetbrains-mono);
+    --font-sans: var(--font-geist-mono);
   }
   html[data-font="notoSerif"] body {
-    --font-sans: var(--font-noto-serif);
+    --font-sans: var(--font-geist);
   }
   html[data-font="robotoSlab"] body {
-    --font-sans: var(--font-roboto-slab);
+    --font-sans: var(--font-geist);
   }
   html[data-font="merriweather"] body {
-    --font-sans: var(--font-merriweather);
+    --font-sans: var(--font-geist);
   }
   html[data-font="lora"] body {
-    --font-sans: var(--font-lora);
+    --font-sans: var(--font-geist);
   }
   html[data-font="playfairDisplay"] body {
-    --font-sans: var(--font-playfair-display);
+    --font-sans: var(--font-geist);
   }
 }
 

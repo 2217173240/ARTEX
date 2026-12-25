@@ -18,6 +18,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
 import type { FindingRetest } from "@/lib/types";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 const statusLabels = {
   pending: "等待启动",
@@ -74,11 +75,11 @@ export function FindingRetestPanel({
     };
   }, [load]);
 
+  const hasActiveRetest = Boolean(items?.some(active));
   React.useEffect(() => {
-    if (error || !items?.some(active)) return;
-    const timer = setTimeout(() => void load(), 3000);
-    return () => clearTimeout(timer);
-  }, [error, items, load]);
+    if (error || !hasActiveRetest) return;
+    return startVisibilityPoll(load, 3000, { immediate: false });
+  }, [error, hasActiveRetest, load]);
 
   const running = items?.find(active);
 

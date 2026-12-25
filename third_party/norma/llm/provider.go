@@ -21,6 +21,8 @@ const (
 	SEThinkingDelta     StreamEventType = "thinking_delta"
 	SEThinkingSignature StreamEventType = "thinking_signature"
 	SEToolUseStart      StreamEventType = "tool_use_start"
+	// SEToolUseStop marks the end of a tool_use block's argument stream.
+	SEToolUseStop       StreamEventType = "tool_use_stop"
 	SEToolUseSignature  StreamEventType = "tool_use_signature"
 	SEToolInputJSON     StreamEventType = "tool_input_delta"
 	SEMessageDelta      StreamEventType = "message_delta" // carries stop_reason / usage

@@ -9,10 +9,16 @@ import (
 // normalized StreamEvents. The harness feeds every event to Add; once the
 // stream ends, Message returns the finished assistant turn (text, thinking, and
 // tool_use blocks in arrival order).
+type toolIndexEntry struct {
+	block int
+	tool  int
+}
+
 type Accumulator struct {
 	blocks            []ContentBlock
 	toolInputs        []*strings.Builder
-	toolIndexes       map[int]int
+	toolBlockPos      []int
+	toolIndexes       map[int]toolIndexEntry
 	pendingInputs     map[int]*strings.Builder
 	pendingSignatures map[int]string
 	textBuf           *strings.Builder
@@ -49,11 +55,12 @@ func (a *Accumulator) Add(ev StreamEvent) {
 		a.flushThinking()
 		a.blocks = append(a.blocks, ContentBlock{Type: BlockToolUse, ID: ev.ToolID, Name: ev.ToolName})
 		a.toolInputs = append(a.toolInputs, &strings.Builder{})
+		a.toolBlockPos = append(a.toolBlockPos, len(a.blocks)-1)
 		if ev.ToolIndex != nil {
 			if a.toolIndexes == nil {
-				a.toolIndexes = make(map[int]int)
+				a.toolIndexes = make(map[int]toolIndexEntry)
 			}
-			a.toolIndexes[*ev.ToolIndex] = len(a.blocks) - 1
+			a.toolIndexes[*ev.ToolIndex] = toolIndexEntry{block: len(a.blocks) - 1, tool: len(a.toolInputs) - 1}
 			if input := a.pendingInputs[*ev.ToolIndex]; input != nil {
 				a.toolInputs[len(a.toolInputs)-1].WriteString(input.String())
 				delete(a.pendingInputs, *ev.ToolIndex)
@@ -63,8 +70,8 @@ func (a *Accumulator) Add(ev StreamEvent) {
 		}
 	case SEToolInputJSON:
 		if ev.ToolIndex != nil {
-			if block, ok := a.toolIndexes[*ev.ToolIndex]; ok {
-				a.toolInput(block).WriteString(ev.Text)
+			if entry, ok := a.toolIndexes[*ev.ToolIndex]; ok {
+				a.toolInputs[entry.tool].WriteString(ev.Text)
 			} else {
 				if a.pendingInputs == nil {
 					a.pendingInputs = make(map[int]*strings.Builder)
@@ -79,8 +86,8 @@ func (a *Accumulator) Add(ev StreamEvent) {
 		}
 	case SEToolUseSignature:
 		if ev.ToolIndex != nil {
-			if block, ok := a.toolIndexes[*ev.ToolIndex]; ok {
-				a.blocks[block].ThoughtSignature = ev.Text
+			if entry, ok := a.toolIndexes[*ev.ToolIndex]; ok {
+				a.blocks[entry.block].ThoughtSignature = ev.Text
 			} else {
 				if a.pendingSignatures == nil {
 					a.pendingSignatures = make(map[int]string)
@@ -95,6 +102,8 @@ func (a *Accumulator) Add(ev StreamEvent) {
 				}
 			}
 		}
+	case SEToolUseStop:
+		// Block boundaries are tracked by ToolIndex on start/delta; nothing to accumulate.
 	case SEMessageDelta:
 		if ev.StopReason != "" {
 			a.StopReason = ev.StopReason
@@ -106,14 +115,13 @@ func (a *Accumulator) Add(ev StreamEvent) {
 	}
 }
 
-func (a *Accumulator) toolInput(block int) *strings.Builder {
-	tool := 0
-	for i := 0; i < block; i++ {
-		if a.blocks[i].Type == BlockToolUse {
-			tool++
-		}
+// ToolBlockAt returns the ordinal-th tool_use block recorded so far without
+// flushing pending text/thinking buffers or re-validating prior tool inputs.
+func (a *Accumulator) ToolBlockAt(ordinal int) ContentBlock {
+	if ordinal < 0 || ordinal >= len(a.toolBlockPos) {
+		return ContentBlock{}
 	}
-	return a.toolInputs[tool]
+	return a.blocks[a.toolBlockPos[ordinal]]
 }
 
 func (a *Accumulator) flushText() {

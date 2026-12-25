@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1122,6 +1123,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // 兜底审批累计 token 用量
 
+	return s.handlerFor(mux)
+}
+
+func (s *Server) handlerFor(mux *http.ServeMux) http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend. The optional Basic gate wraps both API and static assets. With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
@@ -1140,7 +1145,7 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Referrer-Policy", "same-origin")
 		webui.ServeHTTP(w, r)
 	})
-	return s.requireBasicAuth(root)
+	return s.recoverPanic(s.requireBasicAuth(root))
 }
 
 // --- handlers ---
@@ -1598,7 +1603,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
-	log.Printf("[engine] LLM configured via UI: %s / %s", cfg.Provider(), cfg.Model)
+	log.Printf("[engine] LLM configured via UI: %s / %s", sanitizeLogValue(cfg.Provider()), sanitizeLogValue(cfg.Model))
 	s.getLLM(w, r)
 }
 
@@ -1816,7 +1821,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
+	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", sanitizeLogValue(t.ID), sanitizeLogValue(req.Description), sanitizeLogValue(req.Goal))
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
@@ -1955,7 +1960,12 @@ func completeTargetMatch(re *regexp.Regexp, text string) ([]string, bool) {
 	if m == nil {
 		return nil, false
 	}
-	match := re.FindStringSubmatch(text)
+	match := make([]string, len(m)/2)
+	for i := range match {
+		if m[2*i] >= 0 {
+			match[i] = text[m[2*i]:m[2*i+1]]
+		}
+	}
 	if end := m[1]; end < len(text) {
 		c := text[end]
 		if c == ':' || c == '-' || c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
@@ -2003,6 +2013,17 @@ func (s *Server) llmHost() string {
 	return ""
 }
 
+func formatTargetURL(scheme, host string, port int) string {
+	cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+		if strings.Contains(cleanHost, ":") {
+			return scheme + "://[" + cleanHost + "]"
+		}
+		return scheme + "://" + cleanHost
+	}
+	return scheme + "://" + net.JoinHostPort(cleanHost, strconv.Itoa(port))
+}
+
 func (s *Server) seed(t *Task, text string) {
 	scheme, host, port, ok := parseTarget(text)
 	if !ok {
@@ -2022,10 +2043,7 @@ func (s *Server) seed(t *Task, text string) {
 		return
 	}
 
-	u := scheme + "://" + host
-	if !(scheme == "https" && port == 443) && !(scheme == "http" && port == 80) {
-		u += ":" + strconv.Itoa(port)
-	}
+	u := formatTargetURL(scheme, host, port)
 	var rootID int64
 	if as := s.m.Assets(); as != nil {
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -2548,7 +2566,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	switch format {
 	case "md-single":
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
+		_ = report.WriteFindingsMarkdown(w, fs, now)
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
 		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
@@ -2565,7 +2583,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "findings.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_ = report.WriteFindingsCSV(w, fs)
 	case "json":
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
@@ -3287,26 +3305,30 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch, unsub := logSink.subscribe()
+	ch, unsub := logSink.subscribeEncoded()
 	defer unsub()
 	ping := time.NewTicker(streamAuthInterval)
 	defer ping.Stop()
-	send := func(l LogLine) {
-		b, _ := json.Marshal(l)
+	sendRaw := func(b []byte) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
 	lifecycle := s.lifecycleCtx()
 	serverDone := lifecycle.Done()
 	lines, cursor := logSink.recent(since, 1000)
-	for _, l := range lines {
-		if lifecycle.Err() != nil {
-			return
+	if len(lines) > 0 {
+		var replayBuf bytes.Buffer
+		for _, l := range lines {
+			if lifecycle.Err() != nil {
+				return
+			}
+			if !authorized(false) {
+				return
+			}
+			b, _ := json.Marshal(l)
+			fmt.Fprintf(&replayBuf, "data: %s\n\n", b)
 		}
-		if !authorized(false) {
-			return
-		}
-		send(l)
+		_, _ = w.Write(replayBuf.Bytes())
 	}
 	if cursor > since {
 		since = cursor
@@ -3327,14 +3349,14 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 			if lifecycle.Err() != nil {
 				return
 			}
-			if l.Seq <= since {
+			if l.seq <= since {
 				continue
 			}
-			since = l.Seq
+			since = l.seq
 			if !authorized(false) {
 				return
 			}
-			send(l)
+			sendRaw(l.bytes())
 		case <-ping.C:
 			if !authorized(true) {
 				return
@@ -3388,16 +3410,15 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Subscribe BEFORE replaying history so events in between aren't lost; dedup the
 	// overlap by skipping channel events whose id was already replayed.
-	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
+	ch, unsub := s.engine.Broadcaster().SubscribeEncoded(t.ID)
 	defer unsub()
 	ping := time.NewTicker(streamAuthInterval)
 	defer ping.Stop()
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
-	sendSSE := func(a db.Activity) {
-		b, _ := json.Marshal(activityDTO(a))
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
+	sendRawSSE := func(id int64, b []byte) {
+		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", id, b)
 		flusher.Flush()
 	}
 
@@ -3411,6 +3432,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	lifecycle := s.lifecycleCtx()
 	serverDone := lifecycle.Done()
 	const replayBatch = 500
+	var replayBuf bytes.Buffer
 	for {
 		if lifecycle.Err() != nil {
 			return
@@ -3423,14 +3445,20 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
 			return
 		}
-		for _, a := range items {
-			if lifecycle.Err() != nil {
-				return
+		if len(items) > 0 {
+			replayBuf.Reset()
+			for _, a := range items {
+				if lifecycle.Err() != nil {
+					return
+				}
+				if !authorized(false) {
+					return
+				}
+				b, _ := json.Marshal(activityDTO(a))
+				fmt.Fprintf(&replayBuf, "id: %d\ndata: %s\n\n", a.ID, b)
 			}
-			if !authorized(false) {
-				return
-			}
-			sendSSE(a)
+			_, _ = w.Write(replayBuf.Bytes())
+			flusher.Flush()
 		}
 		if cursor > since {
 			since = cursor
@@ -3439,7 +3467,6 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	flusher.Flush()
 
 	ctx := r.Context()
 	for {
@@ -3455,17 +3482,17 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if lifecycle.Err() != nil {
 				return
 			}
-			if a.ID <= since {
+			if a.id <= since {
 				continue // already replayed
 			}
-			if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
+			if intentPtr != nil && (a.nodeID == nil || *a.nodeID != *intentPtr) {
 				continue // scoped session: only this intent's steps
 			}
-			since = a.ID
+			since = a.id
 			if !authorized(false) {
 				return
 			}
-			sendSSE(a)
+			sendRawSSE(a.id, a.bytes())
 		case <-ping.C:
 			if !authorized(true) {
 				return
@@ -4392,4 +4419,15 @@ func atoiDefault(s string, d int) int {
 		return n
 	}
 	return d
+}
+
+// sanitizeLogValue replaces ASCII control characters (including CR/LF) with
+// spaces so user-supplied values cannot forge additional log lines.
+func sanitizeLogValue(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
 }

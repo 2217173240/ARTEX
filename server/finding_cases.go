@@ -505,9 +505,16 @@ func (s *Server) reviewFindingCases(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "漏洞组不可用")
 			return
 		}
-		if ctx := r.URL.Query().Get("context_task"); ctx != "" && (c.TaskID == nil || ctx != i64s(*c.TaskID)) {
-			writeErr(w, 403, "继承漏洞组只读")
-			return
+		if ctx := r.URL.Query().Get("context_task"); ctx != "" {
+			_, inherited, allowed := findingProvenanceInTask(s.m.ResolveTask(ctx), c.TaskID)
+			if !allowed {
+				writeErr(w, 404, "任务中没有该漏洞组")
+				return
+			}
+			if inherited {
+				writeErr(w, 403, "继承漏洞组只读")
+				return
+			}
 		}
 		fs, _, err := s.m.pg.FindingCaseMembers(cid, 1, 100000)
 		if err != nil {
@@ -651,18 +658,17 @@ func (s *Server) checkCaseReviewScope(ctx context.Context, name string, a findin
 			}
 		}
 	case "update_finding_case_report":
-		fs, _, err := s.m.pg.FindingCaseMembers(parseProfileID(a.CaseID), 1, 100000)
+		fs, total, err := s.m.pg.FindingCaseMembers(parseProfileID(a.CaseID), 1, 100000)
 		if err != nil {
 			return err
 		}
-		found := false
-		for _, f := range fs {
-			if allowed[f.ID] {
-				found = true
-			}
-		}
-		if !found {
+		if len(fs) == 0 || total > len(fs) {
 			return errors.New("该漏洞组不属于人工所选范围")
+		}
+		for _, f := range fs {
+			if !allowed[f.ID] {
+				return errors.New("该漏洞组包含未选择的既有成员，请明确选择完整组")
+			}
 		}
 	}
 	return nil

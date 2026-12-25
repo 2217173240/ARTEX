@@ -5,8 +5,12 @@ import { loadWebModule } from "../../../test/web-module.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const { translate, I18nProvider, LOCALE_STORAGE_KEY } = loadWebModule("./index.tsx", import.meta.url);
+const { translate, loadLocale, I18nProvider, LOCALE_STORAGE_KEY, tActive, useI18n } = loadWebModule(
+  "./index.tsx",
+  import.meta.url,
+);
 const { LanguageToggle } = loadWebModule("../../components/language-toggle.tsx", import.meta.url);
+await loadLocale("en");
 
 test("Chinese default, English labels, parameter substitution, and unknown content", () => {
   assert.equal(translate("zh-CN", "上传文件"), "上传文件");
@@ -62,4 +66,25 @@ test("language selector exposes translated accessible label and switches locale"
   await page.choose("zh-CN");
   assert.equal(page.select.value, "zh-CN");
   assert.equal(page.select.getAttribute("aria-label"), "界面语言");
+});
+
+test("tActive stays synchronized during render on hydration and locale toggles", async (t) => {
+  function ActiveReader() {
+    useI18n();
+    return createElement("span", { "data-testid": "active-label" }, tActive("上传文件"));
+  }
+  const { container, render } = mountDOM(t);
+  localStorage.clear();
+  t.after(() => localStorage.clear());
+  localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  await render(createElement(I18nProvider, null, createElement(LanguageToggle), createElement(ActiveReader)));
+  const span = container.querySelector('[data-testid="active-label"]');
+  const select = container.querySelector("select");
+  assert.equal(span.textContent, "Upload file");
+  select.value = "zh-CN";
+  await act(() => select.dispatchEvent(new window.Event("change", { bubbles: true })));
+  assert.equal(span.textContent, "上传文件");
+  select.value = "en";
+  await act(() => select.dispatchEvent(new window.Event("change", { bubbles: true })));
+  assert.equal(span.textContent, "Upload file");
 });

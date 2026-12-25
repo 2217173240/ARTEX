@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"strconv"
 	"strings"
@@ -11,15 +12,18 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+var sseEventSep = []byte("\n\n")
+
 // sseReader wraps an io.Reader to parse SSE events and trigger hooks
 type sseReader struct {
-	flow     *Flow
-	proxy    *Proxy
-	reader   *bufio.Reader
-	buffer   []byte      // 当前事件累积的数据
-	started  bool
-	ended    bool
-	mu       sync.Mutex
+	flow    *Flow
+	proxy   *Proxy
+	reader  *bufio.Reader
+	buffer  []byte // 当前事件累积的数据
+	scanPos int    // 下次查找分隔符的起始偏移
+	started bool
+	ended   bool
+	mu      sync.Mutex
 }
 
 // newSSEReader creates a new SSE reader wrapper
@@ -51,17 +55,15 @@ func (sr *sseReader) Read(p []byte) (n int, err error) {
 		sr.parseEvents()
 	}
 
-	if err != nil {
-		// 流结束，触发 SSEEnd
-		if sr.started {
-			sr.flushEvent() // 处理最后一个可能不完整的事件
-			sr.triggerEnd()
-		}
-		return n, err
-	}
-
 	if !sr.started {
 		sr.started = true
+	}
+
+	if err != nil {
+		// 流结束，触发 SSEEnd
+		sr.flushEvent() // 处理最后一个可能不完整的事件
+		sr.triggerEnd()
+		return n, err
 	}
 
 	return n, nil
@@ -69,35 +71,39 @@ func (sr *sseReader) Read(p []byte) (n int, err error) {
 
 // parseEvents parses SSE events from the buffer
 func (sr *sseReader) parseEvents() {
-	// 在 buffer 中查找事件分隔符 \n\n
+	consumed := 0
 	for {
-		// 查找下一个事件结束位置
-		eventEnd := sr.findEventEnd()
-		if eventEnd == -1 {
-			// 没有找到完整事件，等待更多数据
+		searchFrom := sr.scanPos
+		if searchFrom < consumed {
+			searchFrom = consumed
+		}
+		if searchFrom > consumed && searchFrom-1 < len(sr.buffer) && sr.buffer[searchFrom-1] == '\n' {
+			searchFrom--
+		}
+		idx := bytes.Index(sr.buffer[searchFrom:], sseEventSep)
+		if idx < 0 {
+			if len(sr.buffer) > consumed {
+				sr.scanPos = len(sr.buffer) - 1
+			} else {
+				sr.scanPos = consumed
+			}
 			break
 		}
-
-		// 提取一个完整的事件
-		eventData := string(sr.buffer[:eventEnd])
-		if len(eventData) > 0 {
-			// 解析并触发事件
-			sr.parseAndFlushEvent(eventData)
+		eventEnd := searchFrom + idx
+		if eventEnd > consumed {
+			sr.parseAndFlushEvent(string(sr.buffer[consumed:eventEnd]))
 		}
-
-		// 移除已处理的数据（包括 \n\n）
-		sr.buffer = sr.buffer[eventEnd+2:]
+		consumed = eventEnd + len(sseEventSep)
+		sr.scanPos = consumed
 	}
-}
-
-// findEventEnd 在 buffer 中查找 \n\n 的位置
-func (sr *sseReader) findEventEnd() int {
-	for i := 0; i < len(sr.buffer)-1; i++ {
-		if sr.buffer[i] == '\n' && sr.buffer[i+1] == '\n' {
-			return i
-		}
+	if consumed > 0 {
+		rem := copy(sr.buffer, sr.buffer[consumed:])
+		sr.buffer = sr.buffer[:rem]
+		sr.scanPos = max(0, sr.scanPos-consumed)
 	}
-	return -1
+	if len(sr.buffer) == 0 && cap(sr.buffer) > 64*1024 {
+		sr.buffer = make([]byte, 0, 1024)
+	}
 }
 
 // parseAndFlushEvent 解析并触发一个事件
@@ -138,6 +144,7 @@ func (sr *sseReader) flushEvent() {
 
 	// 清空 buffer
 	sr.buffer = sr.buffer[:0]
+	sr.scanPos = 0
 }
 
 // parseEvent 解析 SSE 事件文本

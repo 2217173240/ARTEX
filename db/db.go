@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
 )
@@ -87,6 +89,15 @@ func coordinateWithSchemaMigration(tx *sql.Tx) error {
 	return nil
 }
 
+// coordinateWithSchemaMigrationShared allows read-only archive snapshots to run
+// concurrently while remaining mutually exclusive with startup DDL.
+func coordinateWithSchemaMigrationShared(tx *sql.Tx) error {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, schemaMigrationLockKey); err != nil {
+		return fmt.Errorf("coordinate with schema migration (shared): %w", err)
+	}
+	return nil
+}
+
 // DSN resolves the PostgreSQL connection string and reports where it came from.
 // Precedence: env ARTEX_PG_DSN > config file (config.json). There is no
 // built-in default — it errors if neither source is configured.
@@ -96,7 +107,11 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	agentMu    sync.RWMutex
+	agentCache map[string]*Agent
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -123,7 +138,10 @@ func ensureDatabase(dsn string) error {
 	var exists bool
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + strings.ReplaceAll(dbName, `"`, `""`) + `"`); err != nil {
+		if strings.ContainsRune(dbName, 0) {
+			return fmt.Errorf("create database %q: invalid database name", dbName)
+		}
+		if _, err := admin.Exec(`CREATE DATABASE ` + pgx.Identifier{dbName}.Sanitize()); err != nil {
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}
@@ -194,7 +212,7 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, &connectionError{operation: "ping postgres", cause: err}
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
@@ -327,6 +345,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV5(); err != nil {
 		return fmt.Errorf("seed intercept rules v5: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV6(); err != nil {
+		return fmt.Errorf("seed intercept rules v6: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -411,6 +432,9 @@ const (
 
 	oldJSDeleteMethodPattern = `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`
 	jsDeleteMethodPattern    = `(?i)axios\.delete\s*\(|method\\?['"]?\s*[:=]\s*\\?['"]DELETE\\?['"]`
+
+	oldDeleteCriticalSystemDirsPattern = `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`
+	deleteCriticalSystemDirsPattern    = `\brm\b[^"'\n]{0,60}["'\s](?:/(?:[^A-Za-z0-9_.-]|$)|/(?:etc|bin|usr|boot|var|lib|sys|proc|dev|sbin|root)(?:[^A-Za-z0-9_.-]|$))`
 )
 
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
@@ -444,7 +468,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] 删除系统关键目录",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`,
+			pattern:  deleteCriticalSystemDirsPattern,
 			action:   "deny",
 			message:  "禁止删除系统关键路径",
 			priority: 100,
@@ -744,4 +768,22 @@ func (d *DB) seedDefaultInterceptRulesV5() error {
 		}
 	}
 	return d.SetSetting("intercept_default_rules_v5", "done")
+}
+
+// seedDefaultInterceptRulesV6 narrows "[内置] 删除系统关键目录" in place so bare
+// "/" no longer matches unrelated absolute paths (e.g. /workspace/testfile,
+// /tmp/x) and critical directory names require a boundary (/etcetera_scratch no
+// longer matches /etc). Untouched rows matching the old seed text are updated;
+// operator edits, disabled flags, and deleted rows remain untouched.
+func (d *DB) seedDefaultInterceptRulesV6() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v6"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(
+		`UPDATE intercept_rules SET pattern = $1 WHERE name = $2 AND pattern = $3`,
+		deleteCriticalSystemDirsPattern, "[内置] 删除系统关键目录", oldDeleteCriticalSystemDirsPattern,
+	); err != nil {
+		return fmt.Errorf("rule %q: %w", "[内置] 删除系统关键目录", err)
+	}
+	return d.SetSetting("intercept_default_rules_v6", "done")
 }

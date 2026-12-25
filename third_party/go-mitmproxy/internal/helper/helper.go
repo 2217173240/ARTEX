@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,25 +14,55 @@ import (
 )
 
 // 尝试将 Reader 读取至 buffer 中
-// 如果未达到 limit，则成功读取进入 buffer
+// 如果未超过 limit，则成功读取进入 buffer
 // 否则 buffer 返回 nil，且返回新 Reader，状态为未读取前
 func ReaderToBuffer(r io.Reader, limit int64) ([]byte, io.Reader, error) {
-	buf := bytes.NewBuffer(make([]byte, 0))
-	lr := io.LimitReader(r, limit)
-
-	_, err := io.Copy(buf, lr)
-	if err != nil {
-		return nil, nil, err
+	if limit <= 0 {
+		return nil, r, nil
+	}
+	readLimit := limit
+	if limit < math.MaxInt64 {
+		readLimit = limit + 1
+	}
+	initCap := int64(32 * 1024)
+	if readLimit < initCap {
+		initCap = readLimit
+	}
+	buf := make([]byte, 0, int(initCap))
+	var chunk [32 * 1024]byte
+	lr := io.LimitReader(r, readLimit)
+	for {
+		n, err := lr.Read(chunk[:])
+		if n > 0 {
+			if len(buf)+n > cap(buf) {
+				nextCap := int64(cap(buf)) * 2
+				need := int64(len(buf) + n)
+				if nextCap < need {
+					nextCap = need
+				}
+				if nextCap > readLimit {
+					nextCap = readLimit
+				}
+				grown := make([]byte, len(buf), int(nextCap))
+				copy(grown, buf)
+				buf = grown
+			}
+			buf = append(buf, chunk[:n]...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
-	// 达到上限
-	if int64(buf.Len()) == limit {
-		// 返回新的 Reader
-		return nil, io.MultiReader(bytes.NewBuffer(buf.Bytes()), r), nil
+	// 严格超过上限时才转为流式读取
+	if int64(len(buf)) > limit {
+		return nil, io.MultiReader(bytes.NewReader(buf), r), nil
 	}
 
-	// 返回 buffer
-	return buf.Bytes(), nil, nil
+	return buf, nil, nil
 }
 
 func NewStructFromFile(filename string, v interface{}) error {
@@ -48,7 +79,8 @@ func NewStructFromFile(filename string, v interface{}) error {
 var portMap = map[string]string{
 	"http":   "80",
 	"https":  "443",
-	"socks5": "1080",
+	"socks5":  "1080",
+	"socks5h": "1080",
 	"ws":     "80",
 	"wss":    "443",
 }

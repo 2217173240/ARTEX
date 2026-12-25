@@ -87,7 +87,7 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	}
 
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	client, err := emailDial(ctx, addr, host, implicitTLS)
+	client, err := emailDialFunc(ctx, addr, host, implicitTLS)
 	if err != nil {
 		return 0, err
 	}
@@ -150,6 +150,8 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 // 而 smtp.NewClient 握手失败时会把对端返回的那一行包进错误、经 last_error
 // 由投递历史接口回显，构成半盲读原语；「连接被拒 vs 超时」的耗时差异还能
 // 用来探测端口。拨号阶段是最终生效点，也覆盖 DNS 重绑定。
+var emailDialFunc = emailDial
+
 func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.Client, error) {
 	d := &net.Dialer{Timeout: emailDialTimeout, Control: blockInternalDial}
 	var conn net.Conn

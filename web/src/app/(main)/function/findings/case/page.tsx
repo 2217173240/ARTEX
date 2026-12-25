@@ -30,6 +30,7 @@ import { api } from "@/lib/api";
 import { findingReturnHref, findingReturnTab, returnTaskId } from "@/lib/finding-navigation";
 import { useI18n } from "@/lib/i18n";
 import type { FindingCaseDetail } from "@/lib/types";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 function CaseDetailInner() {
   const { locale, t: uiText } = useI18n();
@@ -45,30 +46,31 @@ function CaseDetailInner() {
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [selected, setSelected] = React.useState<Set<string>>(() => new Set());
-  const [refresh, setRefresh] = React.useState(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh explicitly reloads group after a detach.
+  const requestSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
   React.useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      try {
-        const v = await api.getFindingCase(id, contextTask);
-        if (active) {
-          setSnapshot({ key: requestKey, value: v });
-          setError("");
-        }
-      } catch (e) {
-        if (active) setError((e as Error).message);
-      } finally {
-        if (active) timer = setTimeout(load, 5000);
-      }
-    }
-    if (id) void load();
+    mountedRef.current = true;
     return () => {
-      active = false;
-      clearTimeout(timer);
+      mountedRef.current = false;
     };
-  }, [id, contextTask, refresh, requestKey]);
+  }, []);
+  const load = React.useCallback(async () => {
+    if (!id) return;
+    const seq = ++requestSeqRef.current;
+    try {
+      const v = await api.getFindingCase(id, contextTask);
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setSnapshot({ key: requestKey, value: v });
+        setError("");
+      }
+    } catch (e) {
+      if (mountedRef.current && seq === requestSeqRef.current) setError((e as Error).message);
+    }
+  }, [id, contextTask, requestKey]);
+  React.useEffect(() => {
+    if (!id) return;
+    return startVisibilityPoll(load, 5000);
+  }, [id, load]);
   React.useEffect(() => {
     void requestKey;
     setSelected(new Set());
@@ -108,7 +110,7 @@ function CaseDetailInner() {
       }
       setSelected((current) => new Set([...current].filter((fid) => !succeeded.includes(fid))));
       if (failures.length) toast.error(failures.join("；"));
-      setRefresh((v) => v + 1);
+      void load();
       if (succeeded.length) toast.success(uiText("已移出 {v0} 条，原始记录保留", { v0: succeeded.length }));
     } catch (e) {
       toast.error((e as Error).message);
@@ -132,7 +134,7 @@ function CaseDetailInner() {
       <Alert>
         <AlertDescription>
           {error}
-          <Button variant="link" onClick={() => setRefresh((v) => v + 1)}>
+          <Button variant="link" onClick={() => void load()}>
             {uiText("重试")}
           </Button>
           <Button asChild variant="link">
@@ -158,7 +160,7 @@ function CaseDetailInner() {
         <Alert>
           <AlertDescription>
             {error}
-            <Button variant="link" onClick={() => setRefresh((v) => v + 1)}>
+            <Button variant="link" onClick={() => void load()}>
               {uiText("重试")}
             </Button>
           </AlertDescription>

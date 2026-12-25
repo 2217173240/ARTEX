@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -252,6 +255,27 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// proxyAuthSecret is an ephemeral 32-byte per-process HMAC secret signing
+	// per-worker proxy credentials (t<taskID>-i<intentID>:<hmac>) for Layer 5.
+	proxyAuthSecret []byte
+	tarpitHookMu    sync.RWMutex
+	tarpitHook      func(traffic.TarpitSignal)
+
+	// Short-TTL in-memory cache for checkEgressScope rules so hot proxy traffic
+	// does not hit PostgreSQL twice on every HTTP request.
+	scopeCacheMu sync.RWMutex
+	scopeCache   map[int64]cachedScopeRules
+}
+
+const (
+	egressScopeCacheTTL        = 5 * time.Second
+	maxEgressScopeCacheEntries = 512
+)
+
+type cachedScopeRules struct {
+	blockRules []pgdb.AssetInterceptRule
+	allowRules []pgdb.AssetInterceptRule
+	expiresAt  time.Time
 }
 
 // Settings keys the UI toggles at runtime.
@@ -394,6 +418,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		_ = pg.Close()
+		return nil, fmt.Errorf("generate proxy auth secret: %w", err)
+	}
+	m.proxyAuthSecret = secret
 	// Load the global egress proxy before starting listeners so a read error
 	// fails closed instead of silently falling back to direct egress.
 	if err := m.loadGlobalProxy(pg); err != nil {
@@ -405,9 +435,16 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-				if taskID <= 0 {
-					return false, errors.New("归档流量暂存日志缺少任务 ID")
+			err = tr.RecoverHostDeleteStages(func(archiveID int64, taskID int64) (bool, error) {
+				if archiveID <= 0 || taskID <= 0 {
+					return false, errors.New("归档流量暂存日志缺少归档或任务 ID")
+				}
+				archive, archErr := pg.GetTaskArchive(archiveID)
+				if archErr != nil {
+					return false, archErr
+				}
+				if archive == nil || archive.TaskID != taskID || archive.ArchivePath == "" || archive.SHA256 == "" {
+					return false, nil
 				}
 				task, taskErr := pg.GetTask(taskID)
 				if taskErr != nil {
@@ -424,13 +461,22 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}
 		}
 		if tr != nil {
-			m.traffic = tr
-			go func() {
-				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
-				if err := tr.Start(); err != nil {
+			tr.SetEgressGuard(traffic.NewEgressGuard(traffic.EgressPolicy{
+				AuthSecret:   m.proxyAuthSecret,
+				ScopeChecker: m.checkEgressScope,
+			}))
+			tr.SetTarpitHook(m.dispatchTarpitSignal)
+			if err := tr.StartBackground(func(err error) {
+				if err != nil {
 					log.Printf("[traffic] proxy stopped: %v", err)
 				}
-			}()
+			}); err != nil {
+				log.Printf("[traffic] disabled: %v", err)
+				_ = tr.Close()
+			} else {
+				m.traffic = tr
+				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
+			}
 		}
 	}
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
@@ -771,7 +817,7 @@ func encodeJSON(v any) json.RawMessage {
 // traffic tools, gated by the global capture switch: empty when capture is off, so
 // no agent gets traffic_search/traffic_get regardless of binding.
 func (m *Manager) HostTools() []actool.CoreTool {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if !m.traffic.Active() || !m.TrafficEnabled() {
 		return nil
 	}
 	return m.traffic.Tools()
@@ -790,7 +836,7 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 // So the global proxy takes effect in both modes: at the MITM's upstream when
 // capturing, in the agent's own bash env / WebFetch when not.
 func (m *Manager) ProxyAddr() string {
-	if m.traffic != nil && m.TrafficEnabled() {
+	if m.traffic.Active() && m.TrafficEnabled() {
 		return m.traffic.ProxyAddr()
 	}
 	m.mu.RLock()
@@ -804,10 +850,140 @@ func (m *Manager) ProxyAddr() string {
 // preserves real target certs, so no custom CA is needed there. Its emptiness is
 // also the worker's "recording off" signal (see workerSystem).
 func (m *Manager) ProxyCACert() string {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if !m.traffic.Active() || !m.TrafficEnabled() {
 		return ""
 	}
 	return m.traffic.CACertPath()
+}
+
+// ProxyAuthSecret returns the ephemeral HMAC secret used to authenticate worker
+// requests through the local recording proxy. Returns nil when traffic capture
+// is off so external globalProxy credentials are never overwritten.
+func (m *Manager) ProxyAuthSecret() []byte {
+	if m == nil || m.traffic == nil || !m.TrafficEnabled() || len(m.proxyAuthSecret) == 0 {
+		return nil
+	}
+	return bytes.Clone(m.proxyAuthSecret)
+}
+
+// SetTarpitListener installs a callback invoked whenever Layer 4 telemetry emits
+// a new TarpitSignal on the recording proxy.
+func (m *Manager) SetTarpitListener(fn func(traffic.TarpitSignal)) {
+	if m == nil {
+		return
+	}
+	m.tarpitHookMu.Lock()
+	m.tarpitHook = fn
+	m.tarpitHookMu.Unlock()
+}
+
+func (m *Manager) dispatchTarpitSignal(sig traffic.TarpitSignal) {
+	if m == nil {
+		return
+	}
+	log.Printf("[telemetry] tarpit signal kind=%s host=%q skeleton=%q probes=%d p0=%.3f rps=%.1f detail=%q",
+		sig.Kind, sig.Host, sig.Skeleton, sig.Probes, sig.GoodTuringP0, sig.VelocityRPS, sig.Detail)
+	m.tarpitHookMu.RLock()
+	fn := m.tarpitHook
+	m.tarpitHookMu.RUnlock()
+	if fn != nil {
+		fn(sig)
+	}
+}
+
+// InvalidateEgressScopeCache evicts cached egress scope rules for taskID (or
+// all tasks when taskID <= 0, e.g. when global asset intercept rules change).
+func (m *Manager) InvalidateEgressScopeCache(taskID int64) {
+	if m == nil {
+		return
+	}
+	m.scopeCacheMu.Lock()
+	if m.scopeCache != nil {
+		if taskID <= 0 {
+			clear(m.scopeCache)
+		} else {
+			delete(m.scopeCache, taskID)
+		}
+	}
+	m.scopeCacheMu.Unlock()
+}
+
+func (m *Manager) loadEgressScopeRules(taskID int64) ([]pgdb.AssetInterceptRule, []pgdb.AssetInterceptRule, bool) {
+	now := time.Now()
+	m.scopeCacheMu.RLock()
+	if m.scopeCache != nil {
+		if entry, ok := m.scopeCache[taskID]; ok && now.Before(entry.expiresAt) {
+			m.scopeCacheMu.RUnlock()
+			return entry.blockRules, entry.allowRules, true
+		}
+	}
+	m.scopeCacheMu.RUnlock()
+
+	blockRules, err := m.pg.ListAssetInterceptRules()
+	if err != nil {
+		return nil, nil, false
+	}
+	var allowRules []pgdb.AssetInterceptRule
+	if taskID > 0 {
+		tb, ta, err := m.assets.TaskInterceptRulesSplit(taskID)
+		if err == nil {
+			blockRules = append(blockRules, tb...)
+			allowRules = ta
+		}
+	}
+
+	m.scopeCacheMu.Lock()
+	if m.scopeCache == nil {
+		m.scopeCache = make(map[int64]cachedScopeRules)
+	}
+	if len(m.scopeCache) >= maxEgressScopeCacheEntries {
+		for k, v := range m.scopeCache {
+			if !now.Before(v.expiresAt) {
+				delete(m.scopeCache, k)
+			}
+		}
+		if len(m.scopeCache) >= maxEgressScopeCacheEntries {
+			clear(m.scopeCache)
+		}
+	}
+	m.scopeCache[taskID] = cachedScopeRules{
+		blockRules: blockRules,
+		allowRules: allowRules,
+		expiresAt:  now.Add(egressScopeCacheTTL),
+	}
+	m.scopeCacheMu.Unlock()
+	return blockRules, allowRules, true
+}
+
+// checkEgressScope enforces global and task-level asset intercept rules at Layer 5
+// proxy egress. Returns nil when no blocking rule matches and allow rules permit.
+func (m *Manager) checkEgressScope(taskID int64, host string) error {
+	if m == nil || m.pg == nil || m.assets == nil {
+		return nil
+	}
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return nil
+	}
+	blockRules, allowRules, ok := m.loadEgressScopeRules(taskID)
+	if !ok || (len(blockRules) == 0 && len(allowRules) == 0) {
+		return nil
+	}
+	bareHost := h
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil && parsedHost != "" {
+		bareHost = parsedHost
+	}
+	var domains, ips []string
+	if ip := net.ParseIP(strings.Trim(bareHost, "[]")); ip != nil {
+		ips = []string{ip.String()}
+	} else {
+		domains = []string{bareHost}
+	}
+	urls := []string{"http://" + h}
+	if d := pgdb.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
+		return errors.New(d.Reason)
+	}
+	return nil
 }
 
 // proxyWithoutCredentials strips any userinfo from a proxy URL for logs and
@@ -1471,6 +1647,11 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 		})
 	}
 	m.mu.Unlock()
+	if pgdb.IsTerminal(status) && m.traffic != nil {
+		if g := m.traffic.EgressGuard(); g != nil {
+			g.ClearTask(n)
+		}
+	}
 	return true, nil
 }
 
@@ -1502,6 +1683,11 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	if pgdb.IsTerminal(status) && m.traffic != nil {
+		if g := m.traffic.EgressGuard(); g != nil {
+			g.ClearTask(n)
+		}
+	}
 	return nil
 }
 
@@ -1632,6 +1818,10 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 		}
 	}
 	m.mu.Unlock()
+	m.InvalidateEgressScopeCache(numericID)
+	if m.traffic != nil && numericID > 0 {
+		m.traffic.ClearTask(numericID)
+	}
 }
 
 type stagedTaskPath struct {

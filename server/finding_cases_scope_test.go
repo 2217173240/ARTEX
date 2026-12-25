@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -144,5 +147,53 @@ func TestRetestToolRejectsConclusiveVerdictWithoutNegativeControl(t *testing.T) 
 		if !res.IsError {
 			t.Fatalf("%s without negative_control must be rejected, got %s", verdict, res.Flatten())
 		}
+	}
+}
+
+func TestCheckCaseReviewScopeRejectsPartialCaseReportUpdate(t *testing.T) {
+	s, task, ids := testCaseServer(t)
+	ctx := t.Context()
+	cid, err := s.m.pg.MergeFindingCase(ctx, task, ids[:2], "shared defect", "same root cause", "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := s.m.pg.CreateConversation("reporter", "partial-review", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID)
+	raw, _ := json.Marshal(ids[:1]) // Only 1 of 2 case members selected.
+	if _, err := s.m.pg.Exec(`INSERT INTO finding_case_review_runs(conversation_id,task_id,finding_ids) VALUES($1,$2,$3)`, conv.ID, task, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	reviewCtx := intercept.WithConvID(ctx, conv.ID)
+	if err := s.checkCaseReviewScope(reviewCtx, "update_finding_case_report", findingCaseRequest{CaseID: json.RawMessage(fmt.Sprint(cid))}); err == nil {
+		t.Fatal("partial selection was allowed to update unified case report")
+	}
+
+	// Selecting the full case must succeed.
+	fullRaw, _ := json.Marshal(ids[:2])
+	if _, err := s.m.pg.Exec(`UPDATE finding_case_review_runs SET finding_ids=$2 WHERE conversation_id=$1`, conv.ID, string(fullRaw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkCaseReviewScope(reviewCtx, "update_finding_case_report", findingCaseRequest{CaseID: json.RawMessage(fmt.Sprint(cid))}); err != nil {
+		t.Fatalf("full selection unexpectedly rejected: %v", err)
+	}
+}
+
+func TestReviewFindingCasesCanonicalizesActiveContextTaskAlias(t *testing.T) {
+	s, taskID, ids := testCaseServer(t)
+	cid, err := s.m.pg.MergeFindingCase(t.Context(), taskID, ids[:2], "active alias", "same root cause", "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.m.active = fmt.Sprint(taskID)
+	s.m.tasks = map[string]*Task{fmt.Sprint(taskID): {ID: fmt.Sprint(taskID)}}
+	req := httptest.NewRequest(http.MethodPost, "/api/exploration/finding-case-review?context_task=active", strings.NewReader(fmt.Sprintf(`{"case_id":%d}`, cid)))
+	w := httptest.NewRecorder()
+	s.reviewFindingCases(w, req)
+	// Must pass context_task ownership check (not fail with 403 inherited read-only).
+	if w.Code == http.StatusForbidden {
+		t.Fatalf("context_task=active was falsely rejected as inherited read-only: %d %s", w.Code, w.Body.String())
 	}
 }

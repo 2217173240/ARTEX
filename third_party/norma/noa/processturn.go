@@ -5,7 +5,9 @@ func assignRefsNode() PipelineNode {
 	return nodeFunc{
 		name: "assign-refs",
 		run: func(io NodeIO, ctx PipelineContext) NodeIO {
-			state := CloneState(io.State)
+			// AssignRefs clones Existing.ByRaw/ByRef without mutating them, so avoid
+			// cloning the whole state a second time here.
+			state := io.State
 			res := AssignRefs(io.Messages, AssignRefsOptions{
 				Existing:  state.MessageRefs,
 				NextIndex: HighestUsedIndex(state.MessageRefs) + 1,
@@ -34,6 +36,10 @@ type ProcessTurnInput struct {
 	// TokenCount is the measured size of the context this turn, used for every
 	// pressure and growth decision.
 	TokenCount int
+	// ResolveTokenCount, when non-nil, receives the token count of the pruned
+	// view produced by sizingNodes so callers can apply a provider floor without
+	// running sizingNodes twice per turn.
+	ResolveTokenCount func(projectedTokens int) int
 	// CountTokens overrides the built-in estimator.
 	CountTokens TokenCountFn
 }
@@ -65,7 +71,13 @@ func ProcessTurn(in ProcessTurnInput) ProcessTurnResult {
 		Messages: append([]CoreMessage(nil), in.Messages...),
 		State:    in.State,
 	}
-	io = RunPipeline(pipelineNodes(), io, ctx)
+	if in.ResolveTokenCount != nil {
+		io = RunPipeline(sizingNodes(), io, ctx)
+		ctx.TokenCount = in.ResolveTokenCount(countMessagesTokens(io.Messages, in.CountTokens))
+		io = RunPipeline(postSizingNodes(), io, ctx)
+	} else {
+		io = RunPipeline(pipelineNodes(), io, ctx)
+	}
 	return ProcessTurnResult{
 		Messages:       io.Messages,
 		State:          io.State,
@@ -84,8 +96,12 @@ func ProcessTurn(in ProcessTurnInput) ProcessTurnResult {
 //	hide-compress-calls  trims history that prune left behind
 //	emergency-truncate   runs BEFORE the nudge so the nudge can report it
 //	nudge-inject         appends to a view nothing else will touch
+func postSizingNodes() []PipelineNode {
+	return []PipelineNode{emergencyTruncateNode(), nudgeInjectNode()}
+}
+
 func pipelineNodes() []PipelineNode {
-	return append(sizingNodes(), emergencyTruncateNode(), nudgeInjectNode())
+	return append(sizingNodes(), postSizingNodes()...)
 }
 
 // sizingNodes is the prefix of the pipeline that decides how big the request
@@ -118,6 +134,17 @@ func sizingNodes() []PipelineNode {
 // content AND stripped the orphans, before emergency-truncate has cut anything.
 // The cost is one extra run of the sizing prefix per turn: O(n) over the view,
 // against a provider round trip.
+func countMessagesTokens(msgs []CoreMessage, count TokenCountFn) int {
+	if count == nil {
+		count = DefaultCountTokens
+	}
+	total := 0
+	for _, m := range msgs {
+		total += count(m.Text)
+	}
+	return total
+}
+
 func ProjectedTokenCount(msgs []CoreMessage, state CompressionState, cfg Config, count TokenCountFn) int {
 	ensureMaps(&state)
 	io := RunPipeline(sizingNodes(), NodeIO{
@@ -125,12 +152,5 @@ func ProjectedTokenCount(msgs []CoreMessage, state CompressionState, cfg Config,
 		State:    CloneState(state),
 	}, PipelineContext{Config: cfg, CountTokens: count})
 
-	if count == nil {
-		count = DefaultCountTokens
-	}
-	total := 0
-	for _, m := range io.Messages {
-		total += count(m.Text)
-	}
-	return total
+	return countMessagesTokens(io.Messages, count)
 }

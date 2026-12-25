@@ -25,6 +25,8 @@ var (
 		netip.MustParsePrefix("64:ff9b::/96"),
 		netip.MustParsePrefix("64:ff9b:1::/48"),
 	}
+	thisNetworkV4 = netip.MustParsePrefix("0.0.0.0/8")
+	v4CompatV6    = netip.MustParsePrefix("::/96")
 )
 
 // ProxyURL is a validated outbound proxy URL (http, https, socks5, or socks5h)
@@ -174,8 +176,11 @@ func CheckDialAddress(prefix, address string, allowLoopback bool) error {
 			return fmt.Errorf("%s: blocked dial to cloud metadata address %s", prefix, addr)
 		}
 	}
-	if addr.IsUnspecified() {
+	if addr.IsUnspecified() || thisNetworkV4.Contains(addr) {
 		return fmt.Errorf("%s: blocked dial to unspecified address %s", prefix, addr)
+	}
+	if v4CompatV6.Contains(addr) && !addr.IsLoopback() {
+		return fmt.Errorf("%s: blocked dial to deprecated IPv4-compatible address %s", prefix, addr)
 	}
 	if addr.IsMulticast() {
 		return fmt.Errorf("%s: blocked dial to multicast address %s", prefix, addr)
@@ -201,19 +206,22 @@ func ValidateSafeEndpointURL(prefix, rawURL string) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid http(s) endpoint URL", prefix)
 	}
-	if err := checkEndpointURL(prefix, u); err != nil {
+	if err := checkEndpointURL(prefix, u, true); err != nil {
 		return nil, err
 	}
 	return u, nil
 }
 
-func checkEndpointURL(prefix string, u *url.URL) error {
+func checkEndpointURL(prefix string, u *url.URL, allowLoopback bool) error {
 	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
 		return fmt.Errorf("%s: invalid http(s) endpoint URL", prefix)
 	}
 	host := strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
+	if !allowLoopback && strings.EqualFold(host, "localhost") {
+		return fmt.Errorf("%s: blocked dial to loopback host %s from non-loopback host", prefix, host)
+	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return CheckDialAddress(prefix, net.JoinHostPort(ip.String(), "80"), true)
+		return CheckDialAddress(prefix, net.JoinHostPort(ip.String(), "80"), allowLoopback)
 	}
 	return nil
 }
@@ -247,15 +255,20 @@ func NewSafeTransportWithPolicy(policy TargetPolicy) *http.Transport {
 	if dialTimeout <= 0 {
 		dialTimeout = 15 * time.Second
 	}
+	allowLoopback := func() bool {
+		if policy.AllowLoopback {
+			return true
+		}
+		if policy.AllowLoopbackFunc != nil {
+			return policy.AllowLoopbackFunc()
+		}
+		return false
+	}
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
 		Control: func(_, address string, _ syscall.RawConn) error {
-			allowLoopback := policy.AllowLoopback
-			if !allowLoopback && policy.AllowLoopbackFunc != nil {
-				allowLoopback = policy.AllowLoopbackFunc()
-			}
-			err := CheckDialAddress(prefix, address, allowLoopback)
+			err := CheckDialAddress(prefix, address, allowLoopback())
 			if err != nil && policy.MapDialError != nil {
 				return policy.MapDialError(address, err)
 			}
@@ -279,7 +292,7 @@ func NewSafeTransportWithPolicy(policy TargetPolicy) *http.Transport {
 		}
 		tr.Proxy = func(req *http.Request) (*url.URL, error) {
 			// A proxied connection dials the proxy, so check the destination literal here.
-			if err := checkEndpointURL(prefix, req.URL); err != nil {
+			if err := checkEndpointURL(prefix, req.URL, allowLoopback()); err != nil {
 				return nil, err
 			}
 			return selectProxy(req)

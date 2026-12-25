@@ -49,14 +49,19 @@ func newWebSocketHandler(proxy *Proxy) *webSocketHandler {
 // 用于让 websocket.Upgrader 能够升级连接
 type connResponseWriter struct {
 	conn        net.Conn
+	r           *bufio.Reader
 	header      http.Header
 	statusCode  int
 	wroteHeader bool
 }
 
-func newConnResponseWriter(conn net.Conn) *connResponseWriter {
+func newConnResponseWriter(conn net.Conn, r *bufio.Reader) *connResponseWriter {
+	if r == nil {
+		r = bufio.NewReader(conn)
+	}
 	return &connResponseWriter{
 		conn:   conn,
+		r:      r,
 		header: make(http.Header),
 	}
 }
@@ -80,7 +85,7 @@ func (w *connResponseWriter) WriteHeader(statusCode int) {
 // Hijack 劫持连接，返回底层的 net.Conn 和 bufio.ReadWriter
 // websocket.Upgrader.Upgrade() 需要调用这个方法
 func (w *connResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	buf := bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn))
+	buf := bufio.NewReadWriter(w.r, bufio.NewWriter(w.conn))
 	return w.conn, buf, nil
 }
 
@@ -122,7 +127,7 @@ func (h *webSocketHandler) handle(serverConn, clientConn net.Conn, f *Flow) erro
 	log.Debugf("Server WebSocket connected, subprotocol: %s", serverWS.Subprotocol())
 
 	// 步骤 3: 使用 Upgrader 升级客户端连接
-	respWriter := newConnResponseWriter(clientConn)
+	respWriter := newConnResponseWriter(clientConn, buf)
 
 	upgrader := &websocket.Upgrader{
 		ReadBufferSize:  1024,
@@ -259,7 +264,16 @@ func (h *webSocketHandler) handleWSS(res http.ResponseWriter, req *http.Request)
 		proxy:   h.proxy,
 		connCtx: connCtx,
 	}
-	connCtx.ServerConn = serverConn
+	if !connCtx.setServerConn(serverConn) {
+		_ = serverConn.Conn.Close()
+		return net.ErrClosed
+	}
+	serverWSOpened := false
+	defer func() {
+		if !serverWSOpened {
+			_ = serverConn.Conn.Close()
+		}
+	}()
 
 	// 步骤 3: 调用 addon 的 ServerConnected 回调
 	for _, addon := range connCtx.proxy.Addons {
@@ -282,6 +296,7 @@ func (h *webSocketHandler) handleWSS(res http.ResponseWriter, req *http.Request)
 		log.Errorf("Failed to dial WSS server: %v", err)
 		return err
 	}
+	serverWSOpened = true
 	defer serverWS.Close()
 
 	upgrader := &websocket.Upgrader{

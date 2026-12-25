@@ -33,7 +33,7 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 		maxOut = maxOutputTokens
 	}
 	return func(ctx context.Context, msgs []llm.Message) (string, error) {
-		work := pairForReplay(msgs)
+		work := llm.PairToolBlocks(msgs)
 		var lastErr error
 		for attempt := 0; attempt <= maxPTLRetries; attempt++ {
 			raw, err := streamSummary(ctx, p, maxOut, work, nonStreaming)
@@ -98,47 +98,6 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 		lastErr = callErr // transient — retry
 	}
 	return "", lastErr
-}
-
-// pairForReplay drops dangling tool_use / tool_result blocks so the replayed head
-// is a valid request (the working-set boundary may split a tool_use from its
-// result). Mirrors claude-code's ensureToolResultPairing intent (drop, not
-// synthesize — summarization only needs the surrounding text). Messages left
-// empty are removed.
-func pairForReplay(msgs []llm.Message) []llm.Message {
-	useIDs := map[string]bool{}
-	resIDs := map[string]bool{}
-	for _, m := range msgs {
-		for _, b := range m.Content {
-			switch b.Type {
-			case llm.BlockToolUse:
-				useIDs[b.ID] = true
-			case llm.BlockToolResult:
-				resIDs[b.ToolUseID] = true
-			}
-		}
-	}
-	out := make([]llm.Message, 0, len(msgs))
-	for _, m := range msgs {
-		nc := make([]llm.ContentBlock, 0, len(m.Content))
-		for _, b := range m.Content {
-			switch b.Type {
-			case llm.BlockToolUse:
-				if !resIDs[b.ID] {
-					continue
-				}
-			case llm.BlockToolResult:
-				if !useIDs[b.ToolUseID] {
-					continue
-				}
-			}
-			nc = append(nc, b)
-		}
-		if len(nc) > 0 {
-			out = append(out, llm.Message{Role: m.Role, Content: nc})
-		}
-	}
-	return out
 }
 
 // truncateHeadForPTLRetry drops the oldest API-round groups when the summary

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,7 +188,9 @@ func TestStopTaskCancelsRuntimeAndClearsLifecycleState(t *testing.T) {
 	e.started.Store(taskID, true)
 	e.lastAct.Store(taskID, int64(1))
 	e.paused.Store(taskID, true)
-	e.plannerRound.Store(taskID, 3)
+	var pr atomic.Int64
+	pr.Store(3)
+	e.plannerRound.Store(taskID, &pr)
 	e.coordStarted.Store(taskID, true)
 	e.deleteMu.RUnlock()
 

@@ -100,38 +100,105 @@ func matchGlob(pattern, path string) bool {
 
 func compileGlob(pattern string) func(string) bool {
 	pattern = filepath.ToSlash(pattern)
-	segments := strings.Split(pattern, "/")
+	if pattern == "**" {
+		return func(string) bool { return true }
+	}
 	baseOnly := !strings.Contains(pattern, "/")
-	return func(path string) bool {
-		path = filepath.ToSlash(path)
-		if baseOnly {
-			if ok, _ := filepath.Match(pattern, filepath.Base(path)); ok {
+	if baseOnly {
+		literal := !strings.ContainsAny(pattern, "*?[\\")
+		return func(path string) bool {
+			path = filepath.ToSlash(path)
+			base := filepath.Base(path)
+			if literal {
+				if base == pattern {
+					return true
+				}
+				return strings.IndexByte(path, '/') < 0 && path == pattern
+			}
+			if ok, _ := filepath.Match(pattern, base); ok {
 				return true
 			}
+			if strings.IndexByte(path, '/') >= 0 {
+				return false
+			}
+			ok, _ := filepath.Match(pattern, path)
+			return ok
 		}
-		return globSegments(segments, strings.Split(path, "/"))
+	}
+	segments := strings.Split(pattern, "/")
+	literals := make([]bool, len(segments))
+	for i, s := range segments {
+		literals[i] = s != "**" && !strings.ContainsAny(s, "*?[\\")
+	}
+	return func(path string) bool {
+		path = filepath.ToSlash(path)
+		var buf [16]string
+		parts := splitSlashInto(path, buf[:0])
+		return globSegmentsCompiled(segments, literals, parts)
 	}
 }
 
-func globSegments(pat, name []string) bool {
-	if len(pat) == 0 {
-		return len(name) == 0
+func splitSlashInto(path string, out []string) []string {
+	for {
+		i := strings.IndexByte(path, '/')
+		if i < 0 {
+			return append(out, path)
+		}
+		out = append(out, path[:i])
+		path = path[i+1:]
 	}
-	if pat[0] == "**" {
-		for i := 0; i <= len(name); i++ {
-			if globSegments(pat[1:], name[i:]) {
-				return true
+}
+
+func matchGlobSegment(pat, name string) bool {
+	if !strings.ContainsAny(pat, "*?[\\") {
+		return pat == name
+	}
+	ok, _ := filepath.Match(pat, name)
+	return ok
+}
+
+func globSegments(pat, name []string) bool {
+	return globSegmentsCompiled(pat, nil, name)
+}
+
+// globSegmentsCompiled matches segment patterns against path segments in O(P*S)
+// worst-case time and O(1) extra space. Backtracking only needs the most recent
+// "**" because earlier matches of any fixed block leave a superset of suffixes.
+func globSegmentsCompiled(pat []string, literals []bool, name []string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(name) {
+		if pi < len(pat) && pat[pi] == "**" {
+			starIdx = pi
+			matchIdx = si
+			pi++
+			continue
+		}
+		if pi < len(pat) {
+			var ok bool
+			if literals != nil && literals[pi] {
+				ok = pat[pi] == name[si]
+			} else {
+				ok = matchGlobSegment(pat[pi], name[si])
 			}
+			if ok {
+				pi++
+				si++
+				continue
+			}
+		}
+		if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+			continue
 		}
 		return false
 	}
-	if len(name) == 0 {
-		return false
+	for pi < len(pat) && pat[pi] == "**" {
+		pi++
 	}
-	if ok, _ := filepath.Match(pat[0], name[0]); !ok {
-		return false
-	}
-	return globSegments(pat[1:], name[1:])
+	return pi == len(pat)
 }
 
 // NewGrep builds the Grep tool: regex content search (RE2).

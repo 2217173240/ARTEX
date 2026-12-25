@@ -31,7 +31,7 @@ func TestCompressionResultBody(t *testing.T) {
 				if err == nil || err.Error() != wantError {
 					t.Fatalf("error = %v, want %q", err, wantError)
 				}
-				if compaction.IsOverflow(err) || IsQuotaExhaustedMessage(err.Error()) {
+				if compaction.IsOverflow(err) || IsQuotaExhaustedError(err) {
 					t.Fatalf("result rejection activated provider failure policy: %v", err)
 				}
 			})

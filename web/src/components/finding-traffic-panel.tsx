@@ -55,24 +55,33 @@ export function FindingTrafficPanel({
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
   const [note, setNote] = React.useState("");
   const [busy, setBusy] = React.useState(false);
-  const [reload, setReload] = React.useState(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: retry token intentionally refreshes this request.
+  const requestSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
   React.useEffect(() => {
-    let active = true;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const load = React.useCallback(() => {
+    const seq = ++requestSeqRef.current;
     setData(null);
     setError("");
     api
       .findingTraffic(findingId, contextTask)
       .then((value) => {
-        if (active) setData(value);
+        if (mountedRef.current && seq === requestSeqRef.current) setData(value);
       })
       .catch((e: Error) => {
-        if (active) setError(e.message);
+        if (mountedRef.current && seq === requestSeqRef.current) setError(e.message);
       });
+  }, [findingId, contextTask]);
+  React.useEffect(() => {
+    load();
     return () => {
-      active = false;
+      requestSeqRef.current++;
     };
-  }, [findingId, contextTask, reload]);
+  }, [load]);
 
   async function mutate(action: () => Promise<FindingTraffic>) {
     setBusy(true);
@@ -83,7 +92,7 @@ export function FindingTrafficPanel({
       toast.success(uiText("流量证据已更新"));
     } catch (e) {
       toast.error((e as Error).message);
-      setReload((n) => n + 1);
+      load();
     } finally {
       setBusy(false);
     }
@@ -121,7 +130,7 @@ export function FindingTrafficPanel({
             <Alert variant="destructive">
               <AlertDescription>
                 {error}
-                <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+                <Button variant="link" onClick={load}>
                   {uiText("重试")}
                 </Button>
               </AlertDescription>
@@ -225,7 +234,7 @@ export function FindingTrafficPanel({
           bound={data.bindings}
           onClose={() => setAdding(false)}
           onBound={() => {
-            setReload((n) => n + 1);
+            load();
             onChanged();
           }}
         />

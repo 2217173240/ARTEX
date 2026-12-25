@@ -34,16 +34,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { isImeComposing } from "@/lib/chat-send-mode";
+import { fmtBytesUnit } from "@/lib/format";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
-}
+const fmtSize = (n: number): string => fmtBytesUnit(n, { empty: "0 B", maxUnit: "GB" });
 function fmtTime(ms: number): string {
   return new Date(ms).toLocaleString(getActiveLocale(), {
     year: "2-digit",
@@ -72,6 +68,7 @@ export default function WorkspacePage() {
   const [pendingDelete, setPendingDelete] = React.useState<WorkspaceEntry | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const uploadRef = React.useRef<HTMLInputElement>(null);
+  const openFileSeqRef = React.useRef(0);
 
   const load = React.useCallback(
     (p: string) => {
@@ -104,10 +101,17 @@ export default function WorkspacePage() {
   }, [path]);
 
   const openFile = (e: WorkspaceEntry) => {
+    const reqSeq = ++openFileSeqRef.current;
     api
       .workspaceRead(e.path)
-      .then((f) => setEdit({ file: f, content: f.content ?? "", dirty: false, saving: false }))
-      .catch((err) => toast.error(uiText("打开文件失败：{v0}", { v0: (err as Error).message })));
+      .then((f) => {
+        if (reqSeq !== openFileSeqRef.current) return;
+        setEdit({ file: f, content: f.content ?? "", dirty: false, saving: false });
+      })
+      .catch((err) => {
+        if (reqSeq !== openFileSeqRef.current) return;
+        toast.error(uiText("打开文件失败：{v0}", { v0: (err as Error).message }));
+      });
   };
 
   const saveFile = () => {

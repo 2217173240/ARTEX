@@ -26,6 +26,9 @@ func TestTypedAPIErrorFailover(t *testing.T) {
 		{"401 auth", llm.NewHTTPError("anthropic", 401, []byte(`{"type":"error","error":{"type":"authentication_error","message":"bad key"}}`)), true, true, false},
 		{"503 overloaded", llm.NewHTTPError("anthropic", 503, []byte(`{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`)), true, false, false},
 		{"in-band stream error", &llm.APIError{Provider: "anthropic", Type: "overloaded_error", Message: "Overloaded", Kind: llm.KindTransient}, true, false, false},
+		{"in-band context overflow", &llm.APIError{Provider: "anthropic", Type: "invalid_request_error", Message: "prompt is too long", Kind: llm.KindContextOverflow}, false, false, false},
+		{"in-band quota exhausted", &llm.APIError{Provider: "openai", Code: "insufficient_quota", Message: "quota exceeded", Kind: llm.KindQuotaExhausted}, true, true, false},
+		{"429 quota exhausted", &llm.APIError{Provider: "openai", StatusCode: 429, Code: "insufficient_quota", Message: "quota exceeded", Kind: llm.KindQuotaExhausted}, true, true, false},
 		{"wrapped typed policy", fmt.Errorf("profile a: %w", llm.NewHTTPError("openai", 400, []byte(`{"error":{"code":"cyber_policy"}}`))), true, false, true},
 	}
 	for _, tc := range cases {

@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/internal/httpsecurity"
@@ -136,18 +137,19 @@ type Client struct {
 	sessionID string
 
 	// legacySSE is the pre-2025 MCP SSE transport used by servers such as GSL5.
-	legacySSE     bool
-	messageURL    string
-	streamBody    io.ReadCloser
-	streamCtx     context.Context
-	streamCancel  context.CancelFunc
-	streamDone    chan struct{}
-	pendingMu     sync.Mutex
-	pending       map[int]chan rpcResult
-	outputSchemas map[string]map[string]any // tool -> advertised outputSchema, from the last Tools()
-	listTimeout   time.Duration
-	protocol      string
-	initialized   bool
+	legacySSE      bool
+	messageURL     string
+	streamBody     io.ReadCloser
+	streamCtx      context.Context
+	streamCancel   context.CancelFunc
+	streamDone     chan struct{}
+	pendingMu      sync.Mutex
+	pending        map[int]chan rpcResult
+	outputSchemas  map[string]map[string]any // tool -> advertised outputSchema, from the last Tools()
+	listTimeout    time.Duration
+	protocol       string
+	initialized    bool
+	sessionExpired atomic.Bool
 }
 
 func normalizeHeaders(headers map[string]string) (map[string]string, error) {
@@ -657,6 +659,27 @@ func (c *Client) CallResult(ctx context.Context, tool string, args any) (*Result
 	return decodeResult(raw, schema)
 }
 
+// Alive reports whether the remote MCP transport and session remain usable.
+func (c *Client) Alive() bool {
+	if c == nil {
+		return false
+	}
+	if c.guard != nil && c.guard.ctx.Err() != nil {
+		return false
+	}
+	if c.sessionExpired.Load() {
+		return false
+	}
+	if c.legacySSE && c.streamDone != nil {
+		select {
+		case <-c.streamDone:
+			return false
+		default:
+		}
+	}
+	return true
+}
+
 // Close terminates the MCP session best-effort (DELETE with the session id, per the
 // Streamable HTTP spec). Servers that don't track sessions simply ignore it.
 func (c *Client) Close() error {
@@ -814,6 +837,9 @@ func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte,
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if sid != "" && resp.StatusCode == http.StatusNotFound {
+			c.sessionExpired.Store(true)
+		}
 		return nil, httpStatusError{code: resp.StatusCode}
 	}
 	if !expectResp {

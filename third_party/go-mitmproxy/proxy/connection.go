@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"sync"
 
 	uuid "github.com/satori/go.uuid"
 	"go.uber.org/atomic"
@@ -81,9 +82,65 @@ type ConnContext struct {
 	Intercept  bool          `json:"intercept"` // Indicates whether to parse HTTPS
 	FlowCount  atomic.Uint32 `json:"-"`         // Number of HTTP requests made on the same connection
 
+	mu                 sync.Mutex
+	clientClosed       bool
 	proxy              *Proxy
 	closeAfterResponse bool                        // after http response, http server will close the connection
 	dialFn             func(context.Context) error // when begin request, if there no ServerConn, use this func to dial
+}
+
+func (connCtx *ConnContext) setServerConn(sc *ServerConn) bool {
+	connCtx.mu.Lock()
+	if connCtx.clientClosed {
+		connCtx.mu.Unlock()
+		return false
+	}
+	connCtx.ServerConn = sc
+	connCtx.mu.Unlock()
+	return true
+}
+
+func (connCtx *ConnContext) getServerConn() *ServerConn {
+	connCtx.mu.Lock()
+	sc := connCtx.ServerConn
+	connCtx.mu.Unlock()
+	return sc
+}
+
+func (connCtx *ConnContext) markClientClosed() *ServerConn {
+	connCtx.mu.Lock()
+	connCtx.clientClosed = true
+	sc := connCtx.ServerConn
+	connCtx.mu.Unlock()
+	return sc
+}
+
+func (connCtx *ConnContext) setClientTLS(v bool) {
+	connCtx.mu.Lock()
+	if connCtx.ClientConn != nil {
+		connCtx.ClientConn.Tls = v
+	}
+	connCtx.mu.Unlock()
+}
+
+func (connCtx *ConnContext) isClientTLS() bool {
+	connCtx.mu.Lock()
+	v := connCtx.ClientConn != nil && connCtx.ClientConn.Tls
+	connCtx.mu.Unlock()
+	return v
+}
+
+func (connCtx *ConnContext) setCloseAfterResponse(v bool) {
+	connCtx.mu.Lock()
+	connCtx.closeAfterResponse = v
+	connCtx.mu.Unlock()
+}
+
+func (connCtx *ConnContext) shouldCloseAfterResponse() bool {
+	connCtx.mu.Lock()
+	v := connCtx.closeAfterResponse
+	connCtx.mu.Unlock()
+	return v
 }
 
 func newConnContext(c net.Conn, proxy *Proxy) *ConnContext {

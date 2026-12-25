@@ -1,6 +1,7 @@
 package llmpool
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -63,5 +64,134 @@ func TestZeroPolicyKeepsDefaults(t *testing.T) {
 	}
 	if d := time.Until(reg.Get(1).OpenUntil); d < 50*time.Second || d > 60*time.Second {
 		t.Fatalf("cooldown=%v, want the first ladder rung (~1min)", d)
+	}
+}
+
+func TestRegistryPersistSerializedWithLatestState(t *testing.T) {
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		dbState  State
+		dbExists bool
+		calls    int
+	)
+	reg := NewRegistry(
+		func(_ int64, st State) {
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			if n == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+			mu.Lock()
+			dbState = st
+			dbExists = true
+			mu.Unlock()
+		},
+		func(_ int64) {
+			mu.Lock()
+			dbState = State{}
+			dbExists = false
+			mu.Unlock()
+		},
+	)
+
+	done1 := make(chan struct{})
+	go func() {
+		reg.Trip(1, "first", true)
+		close(done1)
+	}()
+	<-firstEntered
+
+	done2 := make(chan struct{})
+	go func() {
+		reg.Trip(1, "second", true)
+		close(done2)
+	}()
+	// Wait until Trip #2 has updated in-memory state while persist #1 is still blocked.
+	deadline := time.Now().Add(2 * time.Second)
+	for reg.Get(1).Trips < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if reg.Get(1).Trips != 2 {
+		t.Fatalf("expected second Trip to advance memory state while first persist is blocked, got %+v", reg.Get(1))
+	}
+	close(releaseFirst)
+	<-done1
+	<-done2
+
+	mem := reg.Get(1)
+	mu.Lock()
+	gotDB, exists := dbState, dbExists
+	mu.Unlock()
+	if !exists || gotDB.Trips != mem.Trips || !gotDB.OpenUntil.Equal(mem.OpenUntil) {
+		t.Fatalf("persisted state diverged after concurrent Trip: db=(exists=%v %+v) mem=%+v", exists, gotDB, mem)
+	}
+
+	// Now block a Trip persist while Reset clears the profile; final DB row must be absent.
+	resetBlocked := make(chan struct{})
+	releaseReset := make(chan struct{})
+	var (
+		rmu       sync.Mutex
+		rdbExists = true
+		rcalls    int
+	)
+	reg2 := NewRegistry(
+		func(_ int64, _ State) {
+			rmu.Lock()
+			rcalls++
+			n := rcalls
+			rmu.Unlock()
+			if n == 1 {
+				close(resetBlocked)
+				<-releaseReset
+			}
+			rmu.Lock()
+			rdbExists = true
+			rmu.Unlock()
+		},
+		func(_ int64) {
+			rmu.Lock()
+			rdbExists = false
+			rmu.Unlock()
+		},
+	)
+	tDone := make(chan struct{})
+	go func() {
+		reg2.Trip(2, "hard", true)
+		close(tDone)
+	}()
+	<-resetBlocked
+	rDone := make(chan struct{})
+	go func() {
+		reg2.Reset(2)
+		close(rDone)
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for reg2.Get(2).Trips != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(releaseReset)
+	<-tDone
+	<-rDone
+
+	rmu.Lock()
+	finalExists := rdbExists
+	rmu.Unlock()
+	if finalExists {
+		t.Fatal("stale Trip persist resurrected a profile cleared by Reset")
+	}
+}
+
+func TestCoolForGuardsNonPositiveTrips(t *testing.T) {
+	reg := NewRegistry(nil, nil)
+	if got := reg.coolFor(0); got != backoff[0] {
+		t.Fatalf("coolFor(0) = %v, want %v", got, backoff[0])
+	}
+	if got := reg.coolFor(-3); got != backoff[0] {
+		t.Fatalf("coolFor(-3) = %v, want %v", got, backoff[0])
 	}
 }

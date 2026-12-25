@@ -122,6 +122,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { isArchiveRestoreMissingError } from "@/lib/archive-restore";
 import { isImeComposing } from "@/lib/chat-send-mode";
+import { fmtBytes, fmtDurationSec as fmtDuration } from "@/lib/format";
 import { getActiveLocale, tActive, useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
@@ -141,13 +142,6 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { startVisibilityPoll } from "@/lib/visibility-poll";
-
-// fmtBytes renders a human file size for the upload manifest.
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
 
 // UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
 // description, so re-uploads append under the same block instead of adding a new header.
@@ -178,18 +172,61 @@ function fmtTokens(n: number): string {
   return String(n);
 }
 
-// fmtDuration renders a run duration in seconds as a compact human string.
-function fmtDuration(sec: number): string {
-  if (sec <= 0) return "—";
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
+// Shared 1-second visibility-aware clock so running tasks tick inside small leaf
+// cells without re-rendering the entire TasksPage or TaskRow every second.
+const clockListeners = new Set<() => void>();
+let clockStop: (() => void) | null = null;
+let clockNowSec = Math.floor(Date.now() / 1000);
+
+function subscribeNowSec(listener: () => void): () => void {
+  clockListeners.add(listener);
+  if (clockStop === null) {
+    clockNowSec = Math.floor(Date.now() / 1000);
+    clockStop = startVisibilityPoll(() => {
+      clockNowSec = Math.floor(Date.now() / 1000);
+      for (const cb of clockListeners) cb();
+    }, 1000);
+  }
+  return () => {
+    clockListeners.delete(listener);
+    if (clockListeners.size === 0 && clockStop !== null) {
+      clockStop();
+      clockStop = null;
+    }
+  };
 }
+
+function getNowSecSnapshot(): number {
+  return clockNowSec;
+}
+
+function useNowSecond(enabled: boolean): number {
+  return React.useSyncExternalStore(
+    enabled ? subscribeNowSec : noopSubscribe,
+    enabled ? getNowSecSnapshot : zeroSnapshot,
+    zeroSnapshot,
+  );
+}
+
+function noopUnsubscribe() {
+  /* intentionally empty */
+}
+
+function noopSubscribe() {
+  return noopUnsubscribe;
+}
+
+function zeroSnapshot() {
+  return 0;
+}
+
+const ElapsedDuration = React.memo(function ElapsedDuration({ task }: { task: Task }) {
+  const running = task.status === "running";
+  const nowSec = useNowSecond(running);
+  const secs = taskDuration(task, running ? nowSec : 0);
+  if (secs <= 0) return <span className="text-muted-foreground">—</span>;
+  return <span className={running ? "text-foreground" : "text-muted-foreground"}>{fmtDuration(secs)}</span>;
+});
 
 // taskDuration is the task's run duration in seconds: created → now while running,
 // created → completion for a finished task, else created → last activity. 0 when it
@@ -336,7 +373,6 @@ export default function TasksPage() {
   const { field: sortField, direction: sortDirection } = sortPreference;
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(20);
-  const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
   const [batchControlling, setBatchControlling] = React.useState<"pause" | "resume" | null>(null);
   const [movingCategory, setMovingCategory] = React.useState(false);
   React.useEffect(() => {
@@ -390,12 +426,14 @@ export default function TasksPage() {
       );
     });
   }, [tasks, query, statusFilter, categoryFilter]);
-  const sortNowSec = sortField === "duration" ? nowSec : 0;
+  const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
+  const sortNowSec = useNowSecond(hasRunning && sortField === "duration");
   const ordered = React.useMemo(() => {
     return [...filtered].sort((left, right) => compareTasks(left, right, sortField, sortDirection, sortNowSec));
   }, [filtered, sortDirection, sortField, sortNowSec]);
   const sortTasksBy = React.useCallback(
     (field: TaskSortField) => {
+      setPage(1);
       setSortPreference((current) => {
         if (current.field !== field) return { field, direction: "desc" };
         return { field, direction: current.direction === "asc" ? "desc" : "asc" };
@@ -403,11 +441,6 @@ export default function TasksPage() {
     },
     [setSortPreference],
   );
-  // reset to page 1 whenever filters or ordering change
-  // biome-ignore lint/correctness/useExhaustiveDependencies: both filters intentionally reset pagination.
-  React.useEffect(() => {
-    setPage(1);
-  }, [query, statusFilter, categoryFilter, sortField, sortDirection]);
   const paginated = React.useMemo(
     () => ordered.slice((page - 1) * pageSize, page * pageSize),
     [ordered, page, pageSize],
@@ -510,14 +543,6 @@ export default function TasksPage() {
     if (categoryFilter === "all" || categoryFilter === UNCATEGORIZED_VALUE) return;
     if (!categories.some((category) => String(category.id) === categoryFilter)) setCategoryFilter("all");
   }, [categories, categoriesLoaded, categoryFilter]);
-  // 只在确有 running 任务时才每秒 tick——其余情况「运行时长」是静态值,空转的 tick 会白白
-  // 重渲染整张表。
-  const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
-  // tick every second so running tasks' 运行时长 counts up live.
-  React.useEffect(() => {
-    if (!hasRunning) return;
-    return startVisibilityPoll(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-  }, [hasRunning]);
   const deleteTask = React.useCallback(
     async (id: string, options: DeleteTaskOptions) => {
       try {
@@ -910,13 +935,19 @@ export default function TasksPage() {
                 <Input
                   placeholder={t("搜索描述 / 目标 / ID")}
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setPage(1);
+                  }}
                   className="pl-8"
                 />
                 {query && (
                   <button
                     type="button"
-                    onClick={() => setQuery("")}
+                    onClick={() => {
+                      setQuery("");
+                      setPage(1);
+                    }}
                     aria-label={t("清除搜索")}
                     className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2"
                   >
@@ -924,7 +955,13 @@ export default function TasksPage() {
                   </button>
                 )}
               </div>
-              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}>
+              <Select
+                value={statusFilter}
+                onValueChange={(v) => {
+                  setStatusFilter(v as TaskStatus | "all");
+                  setPage(1);
+                }}
+              >
                 <SelectTrigger className="w-36" aria-label={t("按任务状态筛选")}>
                   <SelectValue placeholder={t("状态")} />
                 </SelectTrigger>
@@ -939,7 +976,13 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
-              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+              <Select
+                value={categoryFilter}
+                onValueChange={(v) => {
+                  setCategoryFilter(v);
+                  setPage(1);
+                }}
+              >
                 <SelectTrigger className="w-40" aria-label={t("按任务分类筛选")}>
                   <SelectValue placeholder={t("任务分类")} />
                 </SelectTrigger>
@@ -1098,7 +1141,7 @@ export default function TasksPage() {
                       onSort={sortTasksBy}
                     />
                     <TableHead className="text-right">Token</TableHead>
-                    <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                    <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_var(--color-border)]">
                       {t("操作")}
                     </TableHead>
                   </TableRow>
@@ -1108,9 +1151,6 @@ export default function TasksPage() {
                     <TaskRow
                       key={task.id}
                       task={task}
-                      // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
-                      // 带来的整表重渲染,只让在跑的那几行走时长。
-                      nowSec={task.status === "running" ? nowSec : 0}
                       onDelete={deleteTask}
                       onControl={controlTask}
                       onRename={renameTask}
@@ -1290,7 +1330,6 @@ function ConcurrencySettingsDialog() {
 // wholesale on every parent render.
 const TaskRow = React.memo(function TaskRow({
   task,
-  nowSec,
   onDelete,
   onControl,
   onRename,
@@ -1300,7 +1339,6 @@ const TaskRow = React.memo(function TaskRow({
   onSelectedChange,
 }: {
   task: Task;
-  nowSec: number;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
@@ -1399,15 +1437,7 @@ const TaskRow = React.memo(function TaskRow({
         {fmtDateTime(task.created_unix)}
       </TableCell>
       <TableCell className="text-right text-xs whitespace-nowrap tabular-nums">
-        {(() => {
-          const secs = taskDuration(task, nowSec);
-          if (secs <= 0) return <span className="text-muted-foreground">—</span>;
-          return (
-            <span className={task.status === "running" ? "text-foreground" : "text-muted-foreground"}>
-              {fmtDuration(secs)}
-            </span>
-          );
-        })()}
+        <ElapsedDuration task={task} />
       </TableCell>
       <TableCell
         className="text-right text-xs whitespace-nowrap tabular-nums"
@@ -1434,7 +1464,7 @@ const TaskRow = React.memo(function TaskRow({
           "—"
         )}
       </TableCell>
-      <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
+      <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_var(--color-border)] group-hover:bg-[color-mix(in_oklab,var(--color-muted)_50%,var(--color-card))] group-data-[state=selected]:bg-muted">
         <div className="flex items-center justify-end gap-0.5">
           <Button size="icon" variant="ghost" asChild aria-label={t("查看任务详情")} title={t("查看任务详情")}>
             <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>

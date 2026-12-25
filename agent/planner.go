@@ -33,8 +33,11 @@ type Planner struct {
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
+	injectConstraints func() bool                                                 // resolver: inject task operation constraints into system prompt? (nil = yes)
+	compactor         *Compactor                                                  // cold-node compaction (§7); nil = disabled
+	surfaceLedger     SurfaceLedger                                               // Layer 1/3 surface budget ledger (optional)
+	surfacePolicy     SurfaceBudgetPolicy                                         // Layer 1/3 circuit-breaker policy
+	hostTelemetry     func(ctx context.Context, taskID int64) HostTelemetrySnapshot // host-owned Layer 1/4/5 telemetry for trailing user turn
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -54,6 +57,19 @@ func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 // planner wake-up to advance the round counter, maintain cold stamps, and
 // (off the hot path) fold cold nodes into digests. nil = feature disabled.
 func (p *Planner) SetCompactor(c *Compactor) { p.compactor = c }
+
+// SetSurfaceLedger wires the Layer 1/3 surface-budget ledger and circuit-breaker
+// policy enforced during planner add_intent calls.
+func (p *Planner) SetSurfaceLedger(ledger SurfaceLedger, policy SurfaceBudgetPolicy) {
+	p.surfaceLedger = ledger
+	p.surfacePolicy = policy.Normalized()
+}
+
+// SetHostTelemetry wires the host-owned Layer 1/4/5 telemetry provider surfaced
+// in the planner's trailing user-turn situational JSON.
+func (p *Planner) SetHostTelemetry(fn func(ctx context.Context, taskID int64) HostTelemetrySnapshot) {
+	p.hostTelemetry = fn
+}
 
 func (p *Planner) compactionWindow() int {
 	if p.windowFn != nil {
@@ -214,24 +230,16 @@ func intentSummary(ts *db.ExplorationStore, id int64) string {
 // workerOutput returns the finished worker's conclusion for an intent — the last
 // 'result' (else 'text') activity's full detail, truncated. Same source get_worker_output uses.
 func workerOutput(ts *db.ExplorationStore, id int64) string {
-	acts, _, err := ts.ActivityList(&id, 0, 1000)
+	summary, detail, _, found, err := ts.LatestWorkerOutput(context.Background(), id)
 	if err != nil {
 		return "(取输出失败)"
 	}
-	var pick *db.Activity
-	for i := range acts {
-		if acts[i].Kind == "result" {
-			pick = &acts[i]
-		} else if acts[i].Kind == "text" && pick == nil {
-			pick = &acts[i]
-		}
-	}
-	if pick == nil {
+	if !found {
 		return "(该 work 尚无输出记录)"
 	}
-	out, _ := ts.ActivityDetail(pick.ID)
+	out := detail
 	if out == "" {
-		out = pick.Summary
+		out = summary
 	}
 	return truncOutput(out, 800)
 }
@@ -356,6 +364,22 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	ledger, policy := p.surfaceLedger, p.surfacePolicy
+	if ledger == nil {
+		if ctxLedger, ctxPolicy, ok := surfaceLedgerFromContext(ctx); ok {
+			ledger, policy = ctxLedger, ctxPolicy
+		}
+	}
+	if ledger != nil {
+		tsx.SetSurfaceLedger(ledger, policy)
+	}
+	telemetryFn := p.hostTelemetry
+	if telemetryFn == nil {
+		telemetryFn = hostTelemetryFromContext(ctx)
+	}
+	if telemetryFn != nil {
+		tsx.SetHostTelemetry(telemetryFn)
+	}
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
@@ -371,12 +395,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// Catalog authorization must succeed before background LLM compaction starts.
 	// cold-digest §2.3/§7: maintain this task's round and cold-node stamps, then
-	// launch any needed compaction without delaying the planning round.
-	p.compactor.OnPlannerRound(ctx, ts)
+	// launch any needed compaction without delaying the planning round. Reuse
+	// hotSet in graphOverviewDataWithHotSet to avoid a duplicate full-graph read.
+	hotSet := p.compactor.OnPlannerRoundWithHotSet(ctx, ts)
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	overviewData := tsx.graphOverviewDataWithHotSet(hotSet)
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(overviewData)
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
@@ -442,17 +468,25 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 指令 + 跨唤醒待办（todo 是模型自己的规划便签，可再生，放 user 即可）。
 	// 开场白按「本轮有无具体变动」分两种：有变动 → 指向下方【实际变动】块；无变动
 	// (心跳定时巡检 / hint / 恢复等) → 别谎称"图发生了变化",转而提示顺带复查在跑意图。
+	quarantinedCount, budgetNotice := renderPlannerBudgetNotice(overviewData)
 	lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
 	if len(triggers) == 0 {
 		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。顺带复查在跑意图：长时间无进展或跑偏的用 steer_work 纠偏、方向整个错的用 kill_work 止损；再判定目标、决定是否补方向："
 		// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
 		// 也没排队方向)。明确告知 planner 并强制其本轮补出新方向,别只复查在跑意图后空转一轮。
 		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据下面的态势判定目标是否已达成,未达成则立即补方向："
+			if quarantinedCount > 0 {
+				lead = "本轮是**定时巡检（心跳到点）**的唤醒，且当前已无 open 或 running 意图，同时存在已熔断隔离的表面。若仍有未被隔离的全新攻击面则补派新意图；若所有可达攻击面均已隔离或无有效收益，本轮允许返回 0 意图，交由宿主执行诚实中止："
+			} else {
+				lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据下面的态势判定目标是否已达成,未达成则立即补方向："
+			}
 		}
 	}
-	input := lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆。仅当已有 open/running 意图在推进、或目标已达成时，本轮才可以不产出新意图。**" +
-		renderPlannerTodos(opts.Todos.List())
+	tailInstruction := "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆。仅当已有 open/running 意图在推进、或目标已达成时，本轮才可以不产出新意图。**"
+	if quarantinedCount > 0 {
+		tailInstruction = "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记；严禁在未拿到可验证证据时提前 prove_goal。若仍有未被隔离的全新攻击面，优先向该方向派发新意图；**若所有可达攻击面均已触发熔断隔离（state=open），允许本轮返回 0 个意图，宿主将据此执行诚实中止而非继续空耗预算。**"
+	}
+	input := lead + situational + budgetNotice + tailInstruction + renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
 	_, _, err = captureRun(ctx, opts, input,
@@ -463,4 +497,50 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 		})
 	return tsx.GoalMet, tsx.Reason, err
+}
+
+// renderPlannerBudgetNotice formats runtime host-owned surface breaker, tarpit,
+// and budget status for the planner's trailing user turn (never the static
+// system prompt before DynamicBoundary).
+func renderPlannerBudgetNotice(overview map[string]any) (openCount int, notice string) {
+	budgets, _ := overview["surface_budgets"].([]db.SurfaceBudget)
+	warnings, _ := overview["tarpit_warnings"].([]TarpitSummary)
+	status, _ := overview["task_budget_status"].(*TaskBudgetStatus)
+
+	var quarantined []string
+	for _, sb := range budgets {
+		if sb.State == db.BreakerOpen {
+			openCount++
+			quarantined = append(quarantined, fmt.Sprintf("%s（attempts=%d, zero_gain=%d, reason=%s）",
+				sb.SurfaceKey, sb.Attempts, sb.ZeroGainStreak, sb.TripReason))
+		}
+	}
+	if openCount == 0 && len(warnings) == 0 && status == nil {
+		return 0, ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n【宿主预算与表面熔断态势（由宿主代码实时核算）】：")
+	if status != nil {
+		b.WriteString(fmt.Sprintf("\n- 任务资源消耗：tokens=%d", status.TokensUsed))
+		if status.BudgetTokens > 0 {
+			b.WriteString(fmt.Sprintf("/%d", status.BudgetTokens))
+		}
+		b.WriteString(fmt.Sprintf("，requests=%d", status.RequestsUsed))
+		if status.BudgetRequests > 0 {
+			b.WriteString(fmt.Sprintf("/%d", status.BudgetRequests))
+		}
+		if status.MaxStallRounds > 0 {
+			b.WriteString(fmt.Sprintf("，连续无有效增益轮次=%d/%d", status.ZeroGainPlannerRounds, status.MaxStallRounds))
+		}
+	}
+	if len(quarantined) > 0 {
+		b.WriteString("\n- 已熔断隔离表面（add_intent 将拒绝向这些表面/血缘继续派发）：")
+		for _, q := range quarantined {
+			b.WriteString("\n  · " + q)
+		}
+	}
+	if len(warnings) > 0 {
+		b.WriteString(fmt.Sprintf("\n- Layer 4 流量异常/陷阱告警（%d 条）：见上方 tarpit_warnings。", len(warnings)))
+	}
+	return openCount, b.String()
 }

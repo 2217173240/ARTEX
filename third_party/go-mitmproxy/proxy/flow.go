@@ -188,10 +188,17 @@ func newWebSocketData() *WebSocketData {
 	}
 }
 
+const maxRetainedStreamItems = 256
+
 func (wsData *WebSocketData) addMessage(msgType int, content []byte, fromClient bool) {
 	msg := newWebSocketMessage(msgType, content, fromClient)
 	wsData.mu.Lock()
 	defer wsData.mu.Unlock()
+	if len(wsData.Messages) >= maxRetainedStreamItems {
+		copy(wsData.Messages, wsData.Messages[1:])
+		wsData.Messages[len(wsData.Messages)-1] = msg
+		return
+	}
 	wsData.Messages = append(wsData.Messages, msg)
 }
 
@@ -221,5 +228,10 @@ func newSSEData() *SSEData {
 func (sseData *SSEData) addEvent(event *SSEEvent) {
 	sseData.mu.Lock()
 	defer sseData.mu.Unlock()
+	if len(sseData.Events) >= maxRetainedStreamItems {
+		copy(sseData.Events, sseData.Events[1:])
+		sseData.Events[len(sseData.Events)-1] = event
+		return
+	}
 	sseData.Events = append(sseData.Events, event)
 }

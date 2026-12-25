@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -156,5 +157,55 @@ func TestReleaseCacheDoesNotPoisonOnCallerCancel(t *testing.T) {
 	}
 	if rel == nil || rel.TagName != good.TagName {
 		t.Fatalf("应拿到正常结果，得到 %+v", rel)
+	}
+}
+
+func TestUpdateRollbackSerializesAgainstConcurrentApplyAndRollback(t *testing.T) {
+	origRollback := rollbackFn
+	origHub := updHub
+	updHub = &updateHub{
+		cur:  updateProgress{Phase: selfupdate.PhaseIdle, Percent: -1},
+		subs: map[chan updateProgress]struct{}{},
+	}
+	t.Cleanup(func() {
+		rollbackFn = origRollback
+		updHub = origHub
+	})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	rollbackFn = func() error {
+		close(entered)
+		<-release
+		return errors.New("synthetic rollback error")
+	}
+
+	s := &Server{}
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.updateRollback(w, httptest.NewRequest(http.MethodPost, "/api/update/rollback", nil))
+		firstDone <- w
+	}()
+	<-entered
+
+	// Second concurrent rollback must get 409 Conflict.
+	w2 := httptest.NewRecorder()
+	s.updateRollback(w2, httptest.NewRequest(http.MethodPost, "/api/update/rollback", nil))
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("concurrent updateRollback status = %d, want 409 (%s)", w2.Code, w2.Body.String())
+	}
+	// Concurrent updateApply reservation via updHub.begin must also fail.
+	if updHub.begin("v9.9.9") {
+		t.Fatal("updHub.begin succeeded while updateRollback was running")
+	}
+
+	close(release)
+	w1 := <-firstDone
+	if w1.Code != http.StatusBadRequest {
+		t.Fatalf("first rollback status = %d, want 400 on synthetic error", w1.Code)
+	}
+	if _, running := updHub.snapshot(); running {
+		t.Fatal("updHub remained running after updateRollback returned")
 	}
 }

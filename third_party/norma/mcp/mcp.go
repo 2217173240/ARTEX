@@ -248,6 +248,19 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 	})
 }
 
+// Alive reports whether the underlying transport stream is still open.
+func (c *Client) Alive() bool {
+	if c == nil || c.conn == nil {
+		return false
+	}
+	select {
+	case <-c.conn.closeCh:
+		return false
+	default:
+		return true
+	}
+}
+
 // Close shuts down the client's transport.
 func (c *Client) Close() error {
 	if c.closer != nil {

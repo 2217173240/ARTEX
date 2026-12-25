@@ -58,6 +58,12 @@ func (c *terminalAdmissionConn) QueryContext(_ context.Context, q string, _ []dr
 	if strings.HasPrefix(q, "SELECT id,name,enabled,type,timezone,run_date,end_date,weekdays,start_time,end_time,created_at,updated_at,manual_until,") && strings.HasSuffix(q, " FROM task_schedules ORDER BY id") {
 		return &terminalAdmissionRows{values: make([]driver.Value, 14), done: true}, nil
 	}
+	if strings.Contains(q, "FOR UPDATE SKIP LOCKED") && strings.Contains(q, "UPDATE exploration_nodes") {
+		if c.d.arrived != nil {
+			c.d.once.Do(func() { close(c.d.arrived); <-c.d.release })
+		}
+		return &terminalAdmissionRows{values: []driver.Value{int64(42), "intent", []byte(`{"summary":"harmless probe"}`), int64(1), "running", "planner", "work#1", "", "", time.Now(), int64(1)}}, nil
+	}
 	if strings.Contains(q, "kind='intent' AND state='open'") && strings.HasPrefix(q, "SELECT id, kind, payload") {
 		if c.d.arrived != nil {
 			c.d.once.Do(func() { close(c.d.arrived); <-c.d.release })

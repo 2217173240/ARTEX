@@ -84,7 +84,8 @@ func TestBlobRangeIntegrityAndVerifiedCache(t *testing.T) {
 			t.Fatalf("expected exactly 1 full SHA256 verification across %d pages, got %d", pages, got)
 		}
 
-		// Direct Blob() streaming must still verify full SHA256 every time.
+		// Repeated Blob() opens reuse the (size, modNano) verified cache instead
+		// of re-hashing the full file on every call.
 		f, size, err := tr.Blob(hash)
 		if err != nil {
 			t.Fatalf("Blob() err=%v", err)
@@ -93,8 +94,8 @@ func TestBlobRangeIntegrityAndVerifiedCache(t *testing.T) {
 		if size != int64(len(body)) {
 			t.Fatalf("Blob() size=%d, want %d", size, len(body))
 		}
-		if got := tr.blobVerifyCnt.Load(); got != 2 {
-			t.Fatalf("expected Blob() to verify again (count=2), got %d", got)
+		if got := tr.blobVerifyCnt.Load(); got != 1 {
+			t.Fatalf("expected Blob() to reuse verified cache (count=1), got %d", got)
 		}
 	})
 
@@ -213,8 +214,8 @@ func TestBlobRangeIntegrityAndVerifiedCache(t *testing.T) {
 		tr.verifiedMu.RLock()
 		nCap := len(tr.verifiedBlobs)
 		tr.verifiedMu.RUnlock()
-		if nCap != 1 {
-			t.Fatalf("verifiedBlobs len after cap clear=%d, want 1", nCap)
+		if nCap != maxVerifiedBlobs {
+			t.Fatalf("verifiedBlobs len after single-entry cap eviction=%d, want %d", nCap, maxVerifiedBlobs)
 		}
 	})
 }

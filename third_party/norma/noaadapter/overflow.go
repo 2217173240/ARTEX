@@ -81,6 +81,7 @@ func overflowWindowFromError(err error) int {
 		if n := ParseOverflowWindow(ae.Body); n > 0 {
 			return n
 		}
+		return 0
 	}
 	return ParseOverflowWindow(err.Error())
 }

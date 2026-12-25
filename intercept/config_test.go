@@ -50,7 +50,8 @@ func (configTestConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("unexpected prepare")
 }
 func (configTestConn) Close() error              { return nil }
-func (configTestConn) Begin() (driver.Tx, error) { return nil, errors.New("unexpected transaction") }
+func (configTestConn) Begin() (driver.Tx, error)             { return nil, errors.New("unexpected transaction") }
+func (configTestConn) CheckNamedValue(*driver.NamedValue) error { return nil }
 func (c configTestConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	s := c.store
 	if strings.Contains(query, "FROM intercept_rules") {
@@ -65,6 +66,20 @@ func (c configTestConn) QueryContext(_ context.Context, query string, args []dri
 		return rows, nil
 	}
 	if strings.Contains(query, "FROM settings") {
+		if strings.Contains(query, "ANY") {
+			keys, _ := args[0].Value.([]string)
+			rows := &configTestRows{columns: []string{"key", "value"}}
+			for _, key := range keys {
+				s.settingReads++
+				if err := s.settingErrs[key]; err != nil {
+					return nil, err
+				}
+				if v, ok := s.settings[key]; ok {
+					rows.values = append(rows.values, []driver.Value{key, v})
+				}
+			}
+			return rows, nil
+		}
 		s.settingReads++
 		key := args[0].Value.(string)
 		if err := s.settingErrs[key]; err != nil {

@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -36,7 +37,7 @@ func (d *DB) CompleteTaskArchive(
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
@@ -63,17 +64,14 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	// Prevent task/asset ownership from changing while exclusivity is rechecked.
-	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	taskIDText := strconv.FormatInt(taskID, 10)
+	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, taskIDText); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+	if _, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, taskIDText); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2`, strconv.FormatInt(taskID, 10), expID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2`, taskIDText, expID); err != nil {
 		return err
 	}
 	for _, table := range []string{"skill_usage", "tool_usage"} {
@@ -112,11 +110,17 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
-		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
 	} {
 		if _, err := tx.Exec(statement.query, statement.args...); err != nil {
 			return err
 		}
+	}
+	// Prevent task/asset ownership from changing while anchors cascade and exclusivity is rechecked.
+	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM exploration_nodes WHERE exploration_id=$1`, expID); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`UPDATE assets SET task_ids=array_remove(task_ids,$1) WHERE $1=ANY(task_ids)`, taskID); err != nil {
 		return err
@@ -159,7 +163,7 @@ WHERE id=$1`, archiveID, ArchiveReady, archivePath, sha256, originalSize, compre
 // idempotent for accounting/traffic retry scenarios and returns non-fatal
 // warnings for global objects that intentionally are not recreated.
 func (d *DB) RestoreTaskArchive(archiveID int64, snapshot *TaskArchiveSnapshot, remainingTimeoutSeconds int64) ([]string, error) {
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, nil)
+	return d.restoreTaskArchive(context.Background(), archiveID, snapshot, remainingTimeoutSeconds, nil, nil)
 }
 
 // RestoreTaskArchiveWithLLMRecords restores a v2 package whose heavyweight LLM
@@ -173,14 +177,34 @@ func (d *DB) RestoreTaskArchiveWithLLMRecords(
 	if llmRecords == nil {
 		return nil, errors.New("nil streamed LLM record reader")
 	}
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, llmRecords)
+	return d.restoreTaskArchive(context.Background(), archiveID, snapshot, remainingTimeoutSeconds, llmRecords, nil)
 }
 
-func (d *DB) restoreTaskArchive(
+// RestoreTaskArchiveWithEvidence coordinates schemaMigrationLockKey (rank 1)
+// and findingEvidenceLockKey (rank 2) inside a single transaction so evidence
+// bodies are installed and pinned until metadata commits without inverting lock
+// order or holding two connections simultaneously.
+func (d *DB) RestoreTaskArchiveWithEvidence(
+	ctx context.Context,
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
 	remainingTimeoutSeconds int64,
 	llmRecords io.Reader,
+	installEvidence func() error,
+) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return d.restoreTaskArchive(ctx, archiveID, snapshot, remainingTimeoutSeconds, llmRecords, installEvidence)
+}
+
+func (d *DB) restoreTaskArchive(
+	ctx context.Context,
+	archiveID int64,
+	snapshot *TaskArchiveSnapshot,
+	remainingTimeoutSeconds int64,
+	llmRecords io.Reader,
+	installEvidence func() error,
 ) ([]string, error) {
 	if snapshot == nil || !IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return nil, ErrTaskArchiveFormatMismatch
@@ -194,13 +218,21 @@ func (d *DB) restoreTaskArchive(
 	if streamedLLMRecords != "" && llmRecords == nil {
 		return nil, fmt.Errorf("%w: streamed LLM records are missing", ErrTaskArchiveFormatMismatch)
 	}
-	tx, err := d.Begin()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return nil, err
+	}
+	if installEvidence != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, findingEvidenceLockKey); err != nil {
+			return nil, err
+		}
+		if err := installEvidence(); err != nil {
+			return nil, err
+		}
 	}
 	var taskID, expID int64
 	var state string
@@ -452,17 +484,38 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	return err
 }
 
+const (
+	archiveStreamChunkRows  = 256
+	archiveStreamChunkBytes = 4 << 20
+)
+
 func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (int64, error) {
 	if table != "llm_records" {
 		return 0, fmt.Errorf("archive streamed restore table %q is not allowed", table)
 	}
-	statement, err := tx.Prepare(`INSERT INTO llm_records SELECT * FROM json_populate_record(NULL::llm_records,$1::json)`)
+	statement, err := tx.Prepare(`INSERT INTO llm_records SELECT * FROM json_populate_recordset(NULL::llm_records,$1::json)`)
 	if err != nil {
 		return 0, err
 	}
 	defer statement.Close()
 	decoder := json.NewDecoder(reader)
-	var count int64
+	var (
+		count     int64
+		chunkRows int
+		buf       bytes.Buffer
+	)
+	flush := func() error {
+		if chunkRows == 0 {
+			return nil
+		}
+		buf.WriteByte(']')
+		if _, err := statement.Exec(buf.String()); err != nil {
+			return err
+		}
+		buf.Reset()
+		chunkRows = 0
+		return nil
+	}
 	for {
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); errors.Is(err, io.EOF) {
@@ -474,12 +527,212 @@ func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return 0, errors.New("streamed archive row must be a JSON object")
 		}
-		if _, err := statement.Exec(string(trimmed)); err != nil {
-			return 0, err
+		if chunkRows == 0 {
+			buf.WriteByte('[')
+		} else {
+			buf.WriteByte(',')
 		}
+		buf.Write(trimmed)
+		chunkRows++
 		count++
+		if chunkRows >= archiveStreamChunkRows || buf.Len() >= archiveStreamChunkBytes {
+			if err := flush(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return 0, err
 	}
 	return count, nil
+}
+
+func queryExistingIDs(tx *sql.Tx, table string, ids []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(`SELECT id FROM `+table+` WHERE id = ANY($1::bigint[])`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+func allocateSequenceIDs(tx *sql.Tx, table string, n int) ([]int64, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(`SELECT nextval(pg_get_serial_sequence($1,'id')) FROM generate_series(1,$2)`, table, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]int64, 0, n)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+func advanceTableSequence(tx *sql.Tx, table string, minVal int64) error {
+	if minVal < 1 {
+		minVal = 1
+	}
+	_, err := tx.Exec(
+		`SELECT setval(pg_get_serial_sequence('`+table+`','id'), GREATEST((SELECT COALESCE(max(id),1) FROM `+table+`), (SELECT last_value FROM `+table+`_id_seq), $1::bigint))`,
+		minVal,
+	)
+	return err
+}
+
+func batchLookupArchiveAssetNaturalIDs(tx *sql.Tx, rows []map[string]any) ([]int64, error) {
+	found := make([]int64, len(rows))
+	strVal := func(row map[string]any, key string) string {
+		value, _ := row[key].(string)
+		return value
+	}
+	var (
+		rdIdx, ipIdx, subIdx, appBundleIdx, appNameIdx, svcHTTPIdx, svcOtherIdx, epIdx []int
+	)
+	for i, row := range rows {
+		typeName, _ := row["type"].(string)
+		switch typeName {
+		case "root_domain":
+			rdIdx = append(rdIdx, i)
+		case "ip":
+			ipIdx = append(ipIdx, i)
+		case "subdomain":
+			subIdx = append(subIdx, i)
+		case "app":
+			if strVal(row, "bundle_id") != "" {
+				appBundleIdx = append(appBundleIdx, i)
+			} else {
+				appNameIdx = append(appNameIdx, i)
+			}
+		case "service":
+			if strVal(row, "service_type") == "http" {
+				svcHTTPIdx = append(svcHTTPIdx, i)
+			} else {
+				svcOtherIdx = append(svcOtherIdx, i)
+			}
+		case "endpoint":
+			epIdx = append(epIdx, i)
+		default:
+			return nil, fmt.Errorf("unsupported archived asset type %q", typeName)
+		}
+	}
+	scanMatches := func(query string, args ...any) error {
+		rs, err := tx.Query(query, args...)
+		if err != nil {
+			return err
+		}
+		defer rs.Close()
+		for rs.Next() {
+			var idx int
+			var id int64
+			if err := rs.Scan(&idx, &id); err != nil {
+				return err
+			}
+			found[idx] = id
+		}
+		return rs.Err()
+	}
+	if len(rdIdx) > 0 {
+		keys := make([]string, len(rdIdx))
+		for k, i := range rdIdx {
+			keys[k] = strVal(rows[i], "domain")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[]) AS q(idx, domain) JOIN assets a ON a.type='root_domain' AND a.domain=q.domain`, rdIdx, keys); err != nil {
+			return nil, err
+		}
+	}
+	if len(ipIdx) > 0 {
+		keys := make([]string, len(ipIdx))
+		for k, i := range ipIdx {
+			keys[k] = strVal(rows[i], "ip")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[]) AS q(idx, ip) JOIN assets a ON a.type='ip' AND a.ip=q.ip`, ipIdx, keys); err != nil {
+			return nil, err
+		}
+	}
+	if len(subIdx) > 0 {
+		domains := make([]string, len(subIdx))
+		recs := make([]string, len(subIdx))
+		for k, i := range subIdx {
+			domains[k] = strVal(rows[i], "domain")
+			recs[k] = strVal(rows[i], "record_type")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[], $3::text[]) AS q(idx, domain, rec) JOIN assets a ON a.type='subdomain' AND a.domain=q.domain AND COALESCE(a.record_type,'')=q.rec`, subIdx, domains, recs); err != nil {
+			return nil, err
+		}
+	}
+	if len(appBundleIdx) > 0 {
+		keys := make([]string, len(appBundleIdx))
+		for k, i := range appBundleIdx {
+			keys[k] = strVal(rows[i], "bundle_id")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[]) AS q(idx, bundle_id) JOIN assets a ON a.type='app' AND a.bundle_id=q.bundle_id`, appBundleIdx, keys); err != nil {
+			return nil, err
+		}
+	}
+	if len(appNameIdx) > 0 {
+		keys := make([]string, len(appNameIdx))
+		for k, i := range appNameIdx {
+			keys[k] = strVal(rows[i], "app_name")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[]) AS q(idx, app_name) JOIN assets a ON a.type='app' AND a.bundle_id IS NULL AND a.app_name=q.app_name`, appNameIdx, keys); err != nil {
+			return nil, err
+		}
+	}
+	if len(svcHTTPIdx) > 0 {
+		keys := make([]string, len(svcHTTPIdx))
+		for k, i := range svcHTTPIdx {
+			keys[k] = strVal(rows[i], "url")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[]) AS q(idx, url) JOIN assets a ON a.type='service' AND a.service_type='http' AND a.url=q.url`, svcHTTPIdx, keys); err != nil {
+			return nil, err
+		}
+	}
+	if len(svcOtherIdx) > 0 {
+		domains := make([]string, len(svcOtherIdx))
+		ips := make([]string, len(svcOtherIdx))
+		ports := make([]int64, len(svcOtherIdx))
+		names := make([]string, len(svcOtherIdx))
+		for k, i := range svcOtherIdx {
+			domains[k] = strVal(rows[i], "domain")
+			ips[k] = strVal(rows[i], "ip")
+			ports[k], _ = jsonInt64(rows[i]["port"])
+			names[k] = strVal(rows[i], "service_name")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[], $3::text[], $4::bigint[], $5::text[]) AS q(idx, domain, ip, port, sname) JOIN assets a ON a.type='service' AND a.service_type='other' AND COALESCE(a.domain,'')=q.domain AND COALESCE(a.ip,'')=q.ip AND a.port=q.port AND a.service_name=q.sname`, svcOtherIdx, domains, ips, ports, names); err != nil {
+			return nil, err
+		}
+	}
+	if len(epIdx) > 0 {
+		urls := make([]string, len(epIdx))
+		methods := make([]string, len(epIdx))
+		for k, i := range epIdx {
+			urls[k] = strVal(rows[i], "url")
+			methods[k] = strVal(rows[i], "method")
+		}
+		if err := scanMatches(`SELECT q.idx, a.id FROM unnest($1::int[], $2::text[], $3::text[]) AS q(idx, url, method) JOIN assets a ON a.type='endpoint' AND a.url=q.url AND a.method=q.method`, epIdx, urls, methods); err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
 }
 
 func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[int64]int64, []string, error) {
@@ -489,51 +742,139 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 	}
 	mapping := make(map[int64]int64, len(rows))
 	warnings := []string{}
-	for _, row := range rows {
+	if len(rows) == 0 {
+		return mapping, warnings, nil
+	}
+	oldIDs := make([]int64, len(rows))
+	companySet := map[int64]bool{}
+	companyIDs := make([]int64, 0)
+	for i, row := range rows {
 		oldID, ok := jsonInt64(row["id"])
 		if !ok || oldID <= 0 {
 			return nil, nil, errors.New("archived asset has invalid id")
 		}
-		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
+		oldIDs[i] = oldID
+		if cid, ok := jsonInt64(row["company_id"]); ok && cid > 0 && !companySet[cid] {
+			companySet[cid] = true
+			companyIDs = append(companyIDs, cid)
+		}
+	}
+	validCompanies, err := queryExistingIDs(tx, "companies", companyIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i, row := range rows {
+		if cid, ok := jsonInt64(row["company_id"]); ok && cid > 0 && !validCompanies[cid] {
 			row["company_id"] = nil
 			row["company_source"] = "explicit"
-			warnings = append(warnings, fmt.Sprintf("资产 %d 的企业 %d 已删除，已恢复为未归属", oldID, companyID))
+			warnings = append(warnings, fmt.Sprintf("资产 %d 的企业 %d 已删除，已恢复为未归属", oldIDs[i], cid))
 		}
-		if existing, found, err := findArchiveAssetNaturalID(tx, row); err != nil {
-			return nil, nil, err
-		} else if found {
+	}
+	existingByNatural, err := batchLookupArchiveAssetNaturalIDs(tx, rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	occupiedIDs, err := queryExistingIDs(tx, "assets", oldIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var updateIDs []int64
+	updateSet := map[int64]bool{}
+	markUpdate := func(id int64) {
+		if !updateSet[id] {
+			updateSet[id] = true
+			updateIDs = append(updateIDs, id)
+		}
+	}
+	type pendingAsset struct {
+		oldID     int64
+		candidate int64
+		row       map[string]any
+	}
+	var freeBatch, collideBatch []pendingAsset
+	for i, row := range rows {
+		oldID := oldIDs[i]
+		if existing := existingByNatural[i]; existing > 0 {
 			mapping[oldID] = existing
-			if _, err := tx.Exec(`UPDATE assets SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END WHERE id=$2`, taskID, existing); err != nil {
-				return nil, nil, err
-			}
+			markUpdate(existing)
 			continue
 		}
-		candidate := oldID
-		if rowExists(tx, "assets", oldID) {
-			if err := tx.QueryRow(`SELECT nextval(pg_get_serial_sequence('assets','id'))`).Scan(&candidate); err != nil {
-				return nil, nil, err
-			}
-			row["id"] = candidate
-			warnings = append(warnings, fmt.Sprintf("资产 ID %d 已被占用，恢复为 %d", oldID, candidate))
-		}
 		row["task_ids"] = mergeJSONTaskID(row["task_ids"], taskID)
-		assetRaw, _ := json.Marshal(row)
-		res, err := tx.Exec(`INSERT INTO assets SELECT * FROM json_populate_record(NULL::assets,$1::json) ON CONFLICT DO NOTHING`, string(assetRaw))
+		if occupiedIDs[oldID] {
+			collideBatch = append(collideBatch, pendingAsset{oldID: oldID, row: row})
+		} else {
+			freeBatch = append(freeBatch, pendingAsset{oldID: oldID, candidate: oldID, row: row})
+		}
+	}
+	insertBatch := func(batch []pendingAsset) error {
+		if len(batch) == 0 {
+			return nil
+		}
+		payload := make([]map[string]any, len(batch))
+		for i, item := range batch {
+			payload[i] = item.row
+		}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		rs, err := tx.Query(`INSERT INTO assets SELECT * FROM json_populate_recordset(NULL::assets,$1::json) ON CONFLICT DO NOTHING RETURNING id`, string(encoded))
+		if err != nil {
+			return err
+		}
+		inserted := make(map[int64]bool, len(batch))
+		for rs.Next() {
+			var id int64
+			if err := rs.Scan(&id); err != nil {
+				rs.Close()
+				return err
+			}
+			inserted[id] = true
+		}
+		err = rs.Err()
+		rs.Close()
+		if err != nil {
+			return err
+		}
+		for _, item := range batch {
+			if inserted[item.candidate] {
+				mapping[item.oldID] = item.candidate
+				continue
+			}
+			existing, found, findErr := findArchiveAssetNaturalID(tx, item.row)
+			if findErr != nil || !found {
+				return errors.Join(findErr, fmt.Errorf("could not restore asset %d", item.oldID))
+			}
+			mapping[item.oldID] = existing
+			markUpdate(existing)
+		}
+		return nil
+	}
+	if err := insertBatch(freeBatch); err != nil {
+		return nil, nil, err
+	}
+	if len(collideBatch) > 0 {
+		if err := advanceTableSequence(tx, "assets", 1); err != nil {
+			return nil, nil, err
+		}
+		newIDs, err := allocateSequenceIDs(tx, "assets", len(collideBatch))
 		if err != nil {
 			return nil, nil, err
 		}
-		inserted, _ := res.RowsAffected()
-		if inserted == 0 {
-			existing, found, findErr := findArchiveAssetNaturalID(tx, row)
-			if findErr != nil || !found {
-				return nil, nil, errors.Join(findErr, fmt.Errorf("could not restore asset %d", oldID))
-			}
-			candidate = existing
-			if _, err := tx.Exec(`UPDATE assets SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END WHERE id=$2`, taskID, existing); err != nil {
-				return nil, nil, err
-			}
+		for i := range collideBatch {
+			collideBatch[i].candidate = newIDs[i]
+			collideBatch[i].row["id"] = newIDs[i]
+			warnings = append(warnings, fmt.Sprintf("资产 ID %d 已被占用，恢复为 %d", collideBatch[i].oldID, newIDs[i]))
 		}
-		mapping[oldID] = candidate
+		if err := insertBatch(collideBatch); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(updateIDs) > 0 {
+		if _, err := tx.Exec(`UPDATE assets SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END WHERE id = ANY($2::bigint[])`, taskID, updateIDs); err != nil {
+			return nil, nil, err
+		}
 	}
 	return mapping, warnings, nil
 }
@@ -791,7 +1132,7 @@ func (d *DB) DeleteTaskArchiveStub(archiveID int64) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
@@ -848,16 +1189,31 @@ WHERE task.archived_at IS NOT NULL`)
 // versions. Historical event finding IDs may name findings deleted before archive.
 func restoreFindingCasesTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 	caseIDs := map[int64]int64{}
+	ownedFindings := map[int64]bool{}
+	frows, err := tx.Query(`SELECT id FROM findings WHERE task_id=$1`, snapshot.TaskID)
+	if err != nil {
+		return err
+	}
+	for frows.Next() {
+		var fid int64
+		if err := frows.Scan(&fid); err != nil {
+			frows.Close()
+			return err
+		}
+		ownedFindings[fid] = true
+	}
+	if err := frows.Err(); err != nil {
+		frows.Close()
+		return err
+	}
+	frows.Close()
+
 	ownedFinding := func(value any) error {
 		id, ok := jsonInt64(value)
 		if !ok || id <= 0 {
 			return errors.New("invalid archived case finding ID")
 		}
-		var owned bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1 AND task_id=$2)`, id, snapshot.TaskID).Scan(&owned); err != nil {
-			return err
-		}
-		if !owned {
+		if !ownedFindings[id] {
 			return fmt.Errorf("case references finding outside archived task: %d", id)
 		}
 		return nil
@@ -867,23 +1223,75 @@ func restoreFindingCasesTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 		if err != nil {
 			return err
 		}
-		// History is displayed in ID order. If one ID is occupied, remap the
-		// entire ordered event stream so its relative chronology stays intact.
-		remapEvents := false
-		if table == "finding_case_events" {
-			for _, row := range rows {
-				id, ok := jsonInt64(row["id"])
-				if !ok {
-					return errors.New("invalid archived case event ID")
+		if len(rows) == 0 {
+			continue
+		}
+		hasID := table == "finding_cases" || table == "finding_case_events" || table == "finding_case_suggestions"
+		var (
+			rowIDs        []int64
+			existingIDs   map[int64]bool
+			remapEvents   bool
+			maxSnapshotID int64
+		)
+		if hasID {
+			rowIDs = make([]int64, len(rows))
+			seenIDs := make(map[int64]bool, len(rows))
+			for i, row := range rows {
+				if row == nil {
+					return errors.New("archived case row must be an object")
 				}
-				var exists bool
-				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_case_events WHERE id=$1)`, id).Scan(&exists); err != nil {
+				old, ok := jsonInt64(row["id"])
+				if !ok || old <= 0 || seenIDs[old] {
+					if table == "finding_case_events" && !ok {
+						return errors.New("invalid archived case event ID")
+					}
+					return errors.New("invalid or duplicate archived case row ID")
+				}
+				seenIDs[old] = true
+				rowIDs[i] = old
+				if old > maxSnapshotID {
+					maxSnapshotID = old
+				}
+			}
+			existingIDs, err = queryExistingIDs(tx, table, rowIDs)
+			if err != nil {
+				return err
+			}
+			if table == "finding_case_events" {
+				// History is displayed in ID order. If one ID is occupied, remap the
+				// entire ordered event stream so its relative chronology stays intact.
+				remapEvents = len(existingIDs) > 0
+			}
+			needAlloc := 0
+			for _, old := range rowIDs {
+				if existingIDs[old] || remapEvents {
+					needAlloc++
+				}
+			}
+			var alloc []int64
+			if needAlloc > 0 {
+				if err := advanceTableSequence(tx, table, maxSnapshotID); err != nil {
 					return err
 				}
-				remapEvents = remapEvents || exists
+				alloc, err = allocateSequenceIDs(tx, table, needAlloc)
+				if err != nil {
+					return err
+				}
+			}
+			allocIdx := 0
+			for i, row := range rows {
+				old := rowIDs[i]
+				candidate := old
+				if existingIDs[old] || remapEvents {
+					candidate = alloc[allocIdx]
+					allocIdx++
+				}
+				row["id"] = candidate
+				if table == "finding_cases" {
+					caseIDs[old] = candidate
+				}
 			}
 		}
-		seenIDs := map[int64]bool{}
 		for _, row := range rows {
 			if row == nil {
 				return errors.New("archived case row must be an object")
@@ -913,49 +1321,25 @@ func restoreFindingCasesTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 					}
 				}
 			}
-			if table == "finding_cases" || table == "finding_case_events" || table == "finding_case_suggestions" {
-				old, ok := jsonInt64(row["id"])
-				if !ok || old <= 0 || seenIDs[old] {
-					return errors.New("invalid or duplicate archived case row ID")
-				}
-				seenIDs[old] = true
-				candidate := old
-				var exists bool
-				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM `+table+` WHERE id=$1)`, candidate).Scan(&exists); err != nil {
-					return err
-				}
-				if exists || remapEvents {
-					// Advance beyond occupied/imported IDs before allocating a replacement.
-					if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('` + table + `','id'), GREATEST((SELECT COALESCE(max(id),1) FROM ` + table + `), (SELECT last_value FROM ` + table + `_id_seq)))`); err != nil {
-						return err
-					}
-					if err := tx.QueryRow(`SELECT nextval(pg_get_serial_sequence('` + table + `','id'))`).Scan(&candidate); err != nil {
-						return err
-					}
-				}
-				row["id"] = candidate
-				if table == "finding_cases" {
-					caseIDs[old] = candidate
-				}
-			}
 			if table == "finding_case_review_runs" {
 				// Archives from before completion tracking have no acceptance fields.
-				for key, fallback := range map[string]any{"reviewed_ids": []int64{}, "conclusion": map[string]any{}} {
-					if row[key] == nil {
-						row[key] = fallback
-					}
+				if row["reviewed_ids"] == nil {
+					row["reviewed_ids"] = []int64{}
+				}
+				if row["conclusion"] == nil {
+					row["conclusion"] = map[string]any{}
 				}
 			}
-			encoded, err := json.Marshal(row)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_record(NULL::`+table+`,$1::json)`, string(encoded)); err != nil {
-				return err
-			}
 		}
-		if len(rows) > 0 && (table == "finding_cases" || table == "finding_case_events" || table == "finding_case_suggestions") {
-			if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('` + table + `','id'), GREATEST((SELECT COALESCE(max(id),1) FROM ` + table + `), (SELECT last_value FROM ` + table + `_id_seq)))`); err != nil {
+		encoded, err := json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(encoded)); err != nil {
+			return err
+		}
+		if hasID {
+			if err := advanceTableSequence(tx, table, 1); err != nil {
 				return err
 			}
 		}

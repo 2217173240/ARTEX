@@ -149,11 +149,17 @@ type ReassembleOptions struct {
 // history — message identity is a content hash, and writing a tagged or
 // truncated body back would change every id derived from it.
 func Reassemble(cores []noa.CoreMessage, originals []llm.Message, sc *Sidecar, opts ReassembleOptions) []llm.Message {
+	return reassemble(cores, originals, sc, opts, false)
+}
+
+func reassemble(cores []noa.CoreMessage, originals []llm.Message, sc *Sidecar, opts ReassembleOptions, ordered bool) []llm.Message {
 	// Boundary inheritance must match Project's, or origins would be offset.
 	if i := llm.LastBoundaryIndex(originals); i >= 0 {
 		originals = originals[i+1:]
 	}
-	cores = deferSynthetic(cores, sc)
+	if !ordered {
+		cores = deferSynthetic(cores, sc)
+	}
 
 	var out []llm.Message
 	i := 0
@@ -354,15 +360,15 @@ func dropEmpty(msgs []llm.Message) []llm.Message {
 		if len(m.Content) == 0 {
 			continue
 		}
-		if m.Role == llm.RoleAssistant && m.Text() == "" && len(m.ToolUses()) == 0 {
-			hasThinking := false
+		if m.Role == llm.RoleAssistant {
+			keep := false
 			for _, b := range m.Content {
-				if b.Type == llm.BlockThinking {
-					hasThinking = true
+				if b.Type == llm.BlockToolUse || b.Type == llm.BlockThinking || (b.Type == llm.BlockText && b.Text != "") {
+					keep = true
 					break
 				}
 			}
-			if !hasThinking {
+			if !keep {
 				continue
 			}
 		}

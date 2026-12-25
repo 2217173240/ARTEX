@@ -102,7 +102,7 @@ export function companyScopeRuleError(rule: CompanyScopeRule): string {
   const value = rule.value.trim();
   if (!value) return "请填写范围值";
   if (Array.from(value).length > MAX_COMPANY_SCOPE_VALUE_LENGTH) {
-    return "最多 255 个字符";
+    return "最多 1024 个字符";
   }
   if (rule.kind === "domain") {
     if (/\s/.test(value)) return "请输入不含空格的有效域名或 URL";
@@ -142,7 +142,7 @@ export function classifyCompanyScopeLine(
 ): CompanyScopeTextIssue {
   const value = raw.trim();
   if (Array.from(value).length > MAX_COMPANY_SCOPE_VALUE_LENGTH) {
-    return { line, error: "最多 255 个字符" };
+    return { line, error: "最多 1024 个字符" };
   }
   if (preservedRule) {
     const rule = { kind: preservedRule.kind, value };
@@ -185,7 +185,9 @@ export function parseCompanyScopeText(
   const preserved = new Map<string, CompanyScopeRule[]>();
   for (const rule of options.preservedRules ?? []) {
     const key = rule.value.trim();
-    preserved.set(key, [...(preserved.get(key) ?? []), rule]);
+    const list = preserved.get(key);
+    if (list) list.push(rule);
+    else preserved.set(key, [rule]);
   }
   const issues = nonEmpty.map(({ raw, line }) => {
     const key = raw.trim();

@@ -131,9 +131,13 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 		defer resp.Body.Close()
 		scan := newSSEScanner(resp.Body)
 		var usage anthropicUsage
+		sawStop := false
 		for {
 			_, data, serr := scan.next()
 			if serr == io.EOF {
+				if !sawStop {
+					yield(StreamEvent{}, io.ErrUnexpectedEOF)
+				}
 				return
 			}
 			if serr != nil {
@@ -150,6 +154,9 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			}
 			if !ok {
 				continue
+			}
+			if ev.Type == SEMessageStop {
+				sawStop = true
 			}
 			if !yield(ev, nil) {
 				return
@@ -236,9 +243,12 @@ func parseAnthropicResponse(raw []byte) (Message, string, Usage, error) {
 	return Message{Role: RoleAssistant, Content: blocks}, r.StopReason, usage, nil
 }
 
+func intPtr(v int) *int { return &v }
+
 func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool, error) {
 	var f struct {
 		Type         string `json:"type"`
+		Index        int    `json:"index"`
 		ContentBlock struct {
 			Type string `json:"type"`
 			ID   string `json:"id"`
@@ -271,8 +281,10 @@ func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool,
 		}
 	case "content_block_start":
 		if f.ContentBlock.Type == "tool_use" {
-			return StreamEvent{Type: SEToolUseStart, ToolID: f.ContentBlock.ID, ToolName: f.ContentBlock.Name}, true, nil
+			return StreamEvent{Type: SEToolUseStart, ToolID: f.ContentBlock.ID, ToolName: f.ContentBlock.Name, ToolIndex: intPtr(f.Index)}, true, nil
 		}
+	case "content_block_stop":
+		return StreamEvent{Type: SEToolUseStop, ToolIndex: intPtr(f.Index)}, true, nil
 	case "content_block_delta":
 		switch f.Delta.Type {
 		case "text_delta":
@@ -282,7 +294,7 @@ func parseAnthropicFrame(data string, usage *anthropicUsage) (StreamEvent, bool,
 		case "signature_delta":
 			return StreamEvent{Type: SEThinkingSignature, Text: f.Delta.Signature}, true, nil
 		case "input_json_delta":
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta.PartialJSON}, true, nil
+			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta.PartialJSON, ToolIndex: intPtr(f.Index)}, true, nil
 		}
 	case "message_delta":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: f.Delta.StopReason}
@@ -365,29 +377,68 @@ func (u anthropicUsage) norm() Usage {
 // enabled keeps its thinking block — that is valid content and must be
 // replayed.)
 func filterThinkingBlocks(msgs []Message, thinkingEnabled bool) []Message {
-	out := make([]Message, 0, len(msgs))
-	for _, m := range msgs {
+	var out []Message
+	for i, m := range msgs {
 		content := m.Content
 		if !thinkingEnabled {
-			filtered := make([]ContentBlock, 0, len(content))
-			for _, b := range content {
-				if b.Type != BlockThinking {
+			var filtered []ContentBlock
+			for j, b := range content {
+				if b.Type == BlockThinking {
+					if filtered == nil {
+						filtered = make([]ContentBlock, j, len(content)-1)
+						copy(filtered, content[:j])
+					}
+					continue
+				}
+				if filtered != nil {
 					filtered = append(filtered, b)
 				}
 			}
-			content = filtered
+			if filtered != nil {
+				content = filtered
+			}
 		}
 		if len(content) == 0 {
+			if out == nil {
+				out = make([]Message, i, len(msgs)-1)
+				copy(out, msgs[:i])
+			}
 			continue // empty content array is rejected by Anthropic — drop it
 		}
-		m.Content = stripThoughtSignatures(content)
-		out = append(out, m)
+		stripped := stripThoughtSignatures(content)
+		changed := len(stripped) != len(m.Content) || (len(stripped) > 0 && &stripped[0] != &m.Content[0])
+		if changed && out == nil {
+			out = make([]Message, i, len(msgs))
+			copy(out, msgs[:i])
+		}
+		if out != nil {
+			m.Content = stripped
+			out = append(out, m)
+		}
+	}
+	if out == nil {
+		return msgs
 	}
 	return out
 }
 
-// Gemini 的工具签名不属于 Anthropic 协议；复制内容后清除，保留历史记录。
+func hasThoughtSignature(content []ContentBlock) bool {
+	for i := range content {
+		if content[i].ThoughtSignature != "" {
+			return true
+		}
+		if len(content[i].Content) > 0 && hasThoughtSignature(content[i].Content) {
+			return true
+		}
+	}
+	return false
+}
+
+// Gemini 的工具签名不属于 Anthropic 协议；仅在存在签名时写时复制并清除，保留历史记录。
 func stripThoughtSignatures(content []ContentBlock) []ContentBlock {
+	if !hasThoughtSignature(content) {
+		return content
+	}
 	out := make([]ContentBlock, len(content))
 	copy(out, content)
 	for i := range out {

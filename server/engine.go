@@ -152,7 +152,7 @@ type Engine struct {
 	wakeMu sync.Mutex
 	wakeCh map[string]chan struct{}
 
-	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	plannerRound sync.Map // taskID -> *atomic.Int64, planner round counter (for UI round separators)
 
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling     sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
@@ -170,6 +170,17 @@ type Engine struct {
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
+
+	// Layer 1/2/3 surface budget ledger, policy, isolated stall auditor, and
+	// per-task zero-gain planner round tracking.
+	surfaceMu           sync.RWMutex
+	surfaceLedger       agent.SurfaceLedger
+	surfacePolicy       agent.SurfaceBudgetPolicy
+	defaultStallAuditor agent.StallAuditorRunner
+	taskStallAuditors   map[string]agent.StallAuditorRunner
+	zeroGainRounds      sync.Map // taskID -> int
+	tarpitMu            sync.Mutex
+	tarpitByTask        map[int64]map[string][]agent.TarpitSummary
 }
 
 type taskRuntime struct {
@@ -187,10 +198,11 @@ type workExecution struct {
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
 func (e *Engine) nextPlannerRound(taskID string) int {
-	v, _ := e.plannerRound.LoadOrStore(taskID, 0)
-	n := v.(int) + 1
-	e.plannerRound.Store(taskID, n)
-	return n
+	v, ok := e.plannerRound.Load(taskID)
+	if !ok {
+		v, _ = e.plannerRound.LoadOrStore(taskID, &atomic.Int64{})
+	}
+	return int(v.(*atomic.Int64).Add(1))
 }
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
@@ -314,6 +326,18 @@ func (e *Engine) StopTask(taskID string) {
 	e.inflight.Delete(taskID)
 	e.compacting.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	e.zeroGainRounds.Delete(taskID)
+	e.surfaceMu.Lock()
+	delete(e.taskStallAuditors, taskID)
+	e.surfaceMu.Unlock()
+	if numID, err := strconv.ParseInt(taskID, 10, 64); err == nil && numID > 0 {
+		e.tarpitMu.Lock()
+		delete(e.tarpitByTask, numID)
+		e.tarpitMu.Unlock()
+		if e.m != nil && e.m.traffic != nil {
+			e.m.traffic.ClearTask(numID)
+		}
+	}
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -359,6 +383,7 @@ func (e *Engine) Resume(t *Task) {
 		delete(e.execCancel, t.ID)
 	}
 	e.paused.Delete(t.ID)
+	e.zeroGainRounds.Store(t.ID, 0)
 	e.execMu.Unlock()
 	t.Notify()
 	e.wakeWorkers(t.ID)
@@ -404,6 +429,37 @@ func (e *Engine) execContextFor(parent context.Context, taskID string) context.C
 	e.execCtx[taskID] = c
 	e.execCancel[taskID] = cancel
 	return c
+}
+
+// finishGoalMet persists "done" and, only if the durable write succeeds,
+// cancels the task's running workers with AbortGoalMet. A failed status write
+// must not kill active workers or mark the task terminal.
+func (e *Engine) finishGoalMet(t *Task, setStatus func(id, status string) error) bool {
+	if err := setStatus(t.ID, "done"); err != nil {
+		log.Printf("[planner] task %s 标记完成落库失败，保留运行态不取消 worker: %v", t.ID, err)
+		return false
+	}
+	// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
+	// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
+	// 归为 stopped(而非 blocked)。
+	e.cancelExec(t.ID, agent.AbortGoalMet)
+	return true
+}
+
+// finishGoalMetGuarded atomically transitions a running task to "done" only when
+// it is not already terminal (for example, committed as "timeout"). Running
+// workers are cancelled only if this caller won the transition.
+func (e *Engine) finishGoalMetGuarded(t *Task, setStatus func(id, status string) (bool, error)) bool {
+	won, err := setStatus(t.ID, "done")
+	if err != nil {
+		log.Printf("[planner] task %s 标记完成落库失败，保留运行态不取消 worker: %v", t.ID, err)
+		return false
+	}
+	if !won {
+		return false
+	}
+	e.cancelExec(t.ID, agent.AbortGoalMet)
+	return true
 }
 
 // IsPaused reports whether a task is user-paused.
@@ -454,11 +510,22 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
 
 func NewEngine(m *Manager) *Engine {
-	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
+	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
-		wakeCh:   map[string]chan struct{}{},
-		runtimes: map[string]*taskRuntime{}}
+		wakeCh:            map[string]chan struct{}{},
+		runtimes:          map[string]*taskRuntime{},
+		surfacePolicy:     agent.DefaultSurfaceBudgetPolicy(),
+		taskStallAuditors: map[string]agent.StallAuditorRunner{},
+		tarpitByTask:      map[int64]map[string][]agent.TarpitSummary{},
+	}
+	if m != nil {
+		if m.pg != nil {
+			e.surfaceLedger = m.pg
+		}
+		m.SetTarpitListener(e.OnTarpitSignal)
+	}
+	return e
 }
 
 func (e *Engine) workerWakeChan(taskID string) <-chan struct{} {
@@ -1007,13 +1074,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			return
 		}
 		defer e.decInflight(t.ID)
-		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
-		e.touch(t.ID)
 		emit := func(r db.Activity) { e.emitActivity(t, r) }
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
+		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
+		e.touch(t.ID)
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').
@@ -1023,24 +1090,50 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// coalesces a burst; empty for time/heartbeat wakes).
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		for _, trig := range triggers {
+			switch trig.Kind {
+			case "hint":
+				e.HalfOpenTaskSurfaces(ectx, t, taskIDInt, "human_hint")
+				e.zeroGainRounds.Store(t.ID, 0)
+			case "finding":
+				e.HalfOpenTaskSurfaces(ectx, t, taskIDInt, "verified_finding")
+				e.zeroGainRounds.Store(t.ID, 0)
+			}
+		}
+		if ectx.Err() != nil || e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+			return
+		}
+		if dec := agent.EvaluateUnproductiveStop(e.buildStopEvaluationInput(ectx, t, taskIDInt, false)); dec.ShouldStop {
+			e.executeHonestStop(ectx, t, taskIDInt, dec)
+			return
+		}
+		planCtx := agent.WithSurfaceLedger(ectx, e.SurfaceLedger(), e.SurfacePolicy())
+		planCtx = agent.WithHostTelemetry(planCtx, func(tctx context.Context, _ int64) agent.HostTelemetrySnapshot {
+			return e.HostTelemetrySnapshot(tctx, t)
+		})
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		met, reason, err := planner.Plan(planCtx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
 		case met:
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
-			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
-				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
-			}
-			// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
-			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
-			// 归为 stopped(而非 blocked)。
-			e.cancelExec(t.ID, agent.AbortGoalMet)
+			// 所有目标达成 → 原子持久化任务状态为 done，避免覆盖并发提交的 timeout。
+			e.finishGoalMetGuarded(t, e.m.SetTaskStatusGuarded)
+		case ectx.Err() != nil || e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID):
+			return
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
+			hasActive, activeErr := t.Store.HasActiveIntent()
+			if activeErr == nil && !hasActive {
+				prev := e.getZeroGainRounds(t.ID)
+				e.zeroGainRounds.Store(t.ID, prev+1)
+				if dec := agent.EvaluateUnproductiveStop(e.buildStopEvaluationInput(ectx, t, taskIDInt, true)); dec.ShouldStop {
+					e.executeHonestStop(ectx, t, taskIDInt, dec)
+					return
+				}
+			}
 		}
 		e.touch(t.ID)
 	}
@@ -1151,8 +1244,6 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	hasChatMessage := message != ""
-	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
-	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
@@ -1161,6 +1252,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		return true
 	}
+	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
+	e.touch(t.ID)
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
@@ -1184,14 +1277,42 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		label:  label,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	preSurfaceSnap := e.snapshotIntentTelemetry(t, wTaskID, intent)
+	var (
+		intentUsageMu sync.Mutex
+		intentTokens  int64
+		recentActions []agent.ActionSummary
+	)
+	runEmit := func(r db.Activity) {
+		intentUsageMu.Lock()
+		if r.Kind == "result" {
+			if r.InputTokens != nil {
+				intentTokens += int64(*r.InputTokens)
+			}
+			if r.OutputTokens != nil {
+				intentTokens += int64(*r.OutputTokens)
+			}
+		} else if r.Kind == "tool_use" {
+			recentActions = append(recentActions, agent.ActionSummary{
+				Tool:    r.Tool,
+				Summary: preview(r.Summary, 160),
+				IsError: r.IsError,
+			})
+			if len(recentActions) > 16 {
+				recentActions = recentActions[len(recentActions)-16:]
+			}
+		}
+		intentUsageMu.Unlock()
+		emit(r)
+	}
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
 	var err error
 	if hasChatMessage {
-		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, runEmit, e.m.enrich, t.NotifyFinding, requestID, message)
 	} else {
-		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, runEmit, e.m.enrich, t.NotifyFinding)
 	}
 	e.EndLLMCall(t.ID)
 	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
@@ -1208,9 +1329,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		e.BeginLLMCall(t.ID)
 		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, runEmit, e.m.enrich, t.NotifyFinding, requestID, message)
 		} else {
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, runEmit, e.m.enrich, t.NotifyFinding)
 		}
 		e.EndLLMCall(t.ID)
 	}
@@ -1336,6 +1457,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		controlErr = stateErr
 		return true
 	}
+	intentUsageMu.Lock()
+	usedTokens := intentTokens
+	actionsCopy := append([]agent.ActionSummary(nil), recentActions...)
+	intentUsageMu.Unlock()
+	e.recordIntentSurfaceOutcome(ectx, t, wTaskID, intent, state, wrote, usedTokens, preSurfaceSnap, actionsCopy)
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
@@ -1428,15 +1554,12 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 }
 
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
-	fr, _ := t.Store.Frontier(20)
-	for _, in := range fr {
-		claimCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		generation, ok, err := t.Store.BeginIntentRun(claimCtx, in.ID, "open", name)
-		cancel()
-		if err == nil && ok {
-			in.RunGeneration = generation
-			return in
-		}
+	claimCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	intent, err := t.Store.ClaimNextIntent(claimCtx, name)
+	if err != nil {
+		log.Printf("[worker %s] task %s 领取意图失败: %v", name, t.ID, err)
+		return nil
 	}
-	return nil
+	return intent
 }

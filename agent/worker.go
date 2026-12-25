@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/processenv"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -189,6 +190,7 @@ func proxyEnv(proxyAddr, caCert string) []string {
 		"HTTP_PROXY=" + proxyAddr, "HTTPS_PROXY=" + proxyAddr,
 		"http_proxy=" + proxyAddr, "https_proxy=" + proxyAddr,
 		"ALL_PROXY=" + proxyAddr, "all_proxy=" + proxyAddr, // socks5 egress: curl reads only this
+		"NO_PROXY=", "no_proxy=", // clear host bypass lists so local/in-scope targets still route through the guard proxy
 		"NODE_USE_ENV_PROXY=1", // Node 24+: honor HTTP(S)_PROXY in built-in fetch/http
 	}
 	if caCert != "" {
@@ -408,7 +410,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	overview := renderWorkerGraphOverview(tsx.workerGraphOverviewData())
 	staticSys := workerStaticSystem(w.proxyAddr, w.proxyCACert, w.workDir)
 	var constraints string
 	if w.wantConstraints() {
@@ -428,11 +430,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
 				// 唯一索引保证不会重复添加；重跑/重试同样是幂等 no-op。
 				// 资产覆盖度功能关闭时不再累积测试范围(分母)。
-				if coverageEnabled {
-					for _, a := range assets {
-						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
-					}
-				}
+				writeIntentAutoScope(as, taskID, intent.ID, assets, coverageEnabled)
 			}
 		}
 	}
@@ -470,6 +468,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// WebFetch/web_search/Bash 走记录代理并信任其 CA（经 MITM 重签的 HTTPS 正常校验）、
 	// 流式模式、输出上限与基线 guard 统一装配；引擎传入的任务级 hooks 优先。
 	w.applyRuntime(&opts, w.webSearch)
+	if w.proxyAddr != "" && len(w.proxyAuthSecret) > 0 && taskID > 0 {
+		authProxy := traffic.FormatProxyAuthURL(w.proxyAddr, taskID, intent.ID, w.proxyAuthSecret)
+		opts.WebFetchProxy = authProxy
+		opts.BashEnv = proxyEnv(authProxy, w.proxyCACert)
+	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
 	}
@@ -600,4 +603,17 @@ func isUnproductiveNoop(reason harness.TerminalReason, err error, toolCalls int,
 		return reason == harness.ReasonModelError
 	}
 	return err == nil && reason == harness.ReasonCompleted
+}
+
+func writeIntentAutoScope(as *db.AssetStore, taskID, intentID int64, assets []*db.Asset, coverageEnabled bool) {
+	if as == nil || !coverageEnabled {
+		return
+	}
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		_ = as.AddAutoScopeWithReason(taskID, a.Type, a.Domain, a.URL, a.IP,
+			intentTargetScopeReason(a.Type, a.ID, intentID))
+	}
 }

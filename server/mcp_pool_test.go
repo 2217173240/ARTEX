@@ -20,6 +20,11 @@ type fakePoolMCPClient struct {
 	id     int64
 	rev    int64
 	closed atomic.Bool
+	dead   atomic.Bool
+}
+
+func (f *fakePoolMCPClient) Alive() bool {
+	return !f.closed.Load() && !f.dead.Load()
 }
 
 func (f *fakePoolMCPClient) Tools(context.Context) ([]actool.CoreTool, error) {
@@ -278,6 +283,55 @@ func TestMCPClientPoolCallerCancelPreservesHealthyClient(t *testing.T) {
 	ts, err := pool.acquire(context.Background(), pg, 11, 1, time.Second)
 	if err != nil || len(ts) != 1 {
 		t.Fatalf("subsequent healthy acquire failed: ts=%v err=%v", ts, err)
+	}
+	pool.closeForDB(pg)
+}
+
+func TestMCPClientPoolEvictsDeadClientAndRecoversOnNextAcquire(t *testing.T) {
+	t.Parallel()
+	pool := newMCPClientPool()
+	var dials atomic.Int32
+	var withdrawn atomic.Bool
+	var clients []*fakePoolMCPClient
+	var mu sync.Mutex
+
+	pool.setupFn = func(ctx context.Context, pg *db.DB, id, revision int64, budget time.Duration) (mcpClient, []actool.CoreTool, error) {
+		n := dials.Add(1)
+		if withdrawn.Load() {
+			return nil, nil, errors.New("mcp temporarily unavailable")
+		}
+		cl := &fakePoolMCPClient{id: id, rev: revision}
+		mu.Lock()
+		clients = append(clients, cl)
+		mu.Unlock()
+		return cl, []actool.CoreTool{fakePoolTool(fmt.Sprintf("mcp__srv__gen%d", n))}, nil
+	}
+	pool.authFn = func(context.Context, *db.DB, int64, int64) error { return nil }
+
+	pg := &db.DB{}
+	ts1, err := pool.acquire(context.Background(), pg, 21, 1, time.Second)
+	if err != nil || len(ts1) != 1 || ts1[0].Name() != "mcp__srv__gen1" {
+		t.Fatalf("initial acquire: ts=%v err=%v", ts1, err)
+	}
+
+	// Simulate capability withdrawal (transport closed while server is down).
+	clients[0].dead.Store(true)
+	withdrawn.Store(true)
+	if _, err := pool.acquire(context.Background(), pg, 21, 1, time.Second); err == nil {
+		t.Fatal("expected acquire to fail while dead capability is still withdrawn")
+	}
+	if !clients[0].closed.Load() {
+		t.Fatal("dead pooled client was not closed on eviction")
+	}
+
+	// Simulate capability recovery: subsequent acquire must redial cleanly.
+	withdrawn.Store(false)
+	ts2, err := pool.acquire(context.Background(), pg, 21, 1, time.Second)
+	if err != nil || len(ts2) != 1 || ts2[0].Name() != "mcp__srv__gen3" {
+		t.Fatalf("recovery acquire: ts=%v err=%v", ts2, err)
+	}
+	if dials.Load() != 3 {
+		t.Fatalf("dials = %d, want 3 (initial + failed probe + recovery)", dials.Load())
 	}
 	pool.closeForDB(pg)
 }

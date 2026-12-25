@@ -58,34 +58,20 @@ import { mergeActivities } from "@/lib/activity-merge";
 import { api, conversationTailRetryDelay } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { isImeComposing, shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { formatConversationTime } from "@/lib/date-format";
+import { fmtBytes, fmtDurationMs as fmtDuration } from "@/lib/format";
 import { getActiveLocale, useI18n } from "@/lib/i18n";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-// fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
   if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
   return String(n);
-}
-
-// fmtDuration renders an elapsed milliseconds span compactly (90s → 1m30s).
-function fmtDuration(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h${String(m % 60).padStart(2, "0")}m`;
 }
 
 // HISTORY_PAGE is how many steps one history page loads: the latest page on open,
@@ -610,7 +596,17 @@ function ChatView({
     if ((!running && !tailPending) || tailError) return;
     let live = true;
     let failures = 0;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let shouldPoll = true;
+    const schedule = (delay: number) => {
+      if (!live || !shouldPoll) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (typeof document !== "undefined" && document.hidden) return;
+        void tick();
+      }, delay);
+    };
     const tick = async () => {
       let keepPolling = true;
       let delay = 1000;
@@ -638,14 +634,26 @@ function ChatView({
         delay = retryDelay ?? 1000;
         if (!keepPolling) setTailError(error instanceof Error ? error.message : String(error));
       } finally {
+        shouldPoll = keepPolling;
         // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), delay);
+        schedule(delay);
       }
     };
-    void tick();
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden && live && shouldPoll && !timer) {
+        void tick();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof document === "undefined" || !document.hidden) void tick();
     return () => {
       live = false;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [running, tailPending, tailError, conv.id, onTitleMaybeChanged, uiText]);
 
@@ -655,7 +663,10 @@ function ChatView({
   );
   const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
     setMessages((prev) => mergeActivities(page.items, prev));
-    earliestRef.current = page.items[0]?.seq ?? earliestRef.current;
+    const firstSeq = page.items[0]?.seq;
+    if (firstSeq !== undefined) {
+      earliestRef.current = earliestRef.current > 0 ? Math.min(earliestRef.current, firstSeq) : firstSeq;
+    }
     hasMoreRef.current = page.hasMore;
     setHasMore(page.hasMore);
   }, []);
@@ -687,7 +698,8 @@ function ChatView({
       const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
       if (r.items.length) {
         setMessages((prev) => mergeActivities(r.items, prev));
-        earliestRef.current = r.items[0].seq;
+        const firstSeq = r.items[0].seq;
+        earliestRef.current = earliestRef.current > 0 ? Math.min(earliestRef.current, firstSeq) : firstSeq;
       }
       hasMoreRef.current = r.hasMore;
       setHasMore(r.hasMore);
@@ -1005,14 +1017,7 @@ const ConversationItem = React.memo(function ConversationItem({
                 <span className="shrink-0">·</span>
               </>
             )}
-            <span className="shrink-0">
-              {new Date(conv.created_at).toLocaleDateString(getActiveLocale(), {
-                month: "numeric",
-                day: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
-            </span>
+            <span className="shrink-0">{formatConversationTime(conv.created_at, getActiveLocale())}</span>
             <span className="shrink-0">#{conv.id}</span>
           </div>
         </button>
@@ -1036,7 +1041,7 @@ const ConversationItem = React.memo(function ConversationItem({
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => onTogglePinned(conv)}>
               {pinned ? <PinOffIcon /> : <PinIcon />}
-              {pinned ? uiText(uiText("取消置顶")) : uiText(uiText("置顶"))}
+              {pinned ? uiText("取消置顶") : uiText("置顶")}
             </DropdownMenuItem>
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
@@ -1201,19 +1206,12 @@ export default function ChatPage() {
   }, []);
 
   // One list poll supplies runtime state for all sidebar rows, including the
-  // unselected ones. Await completion so slow requests do not overlap.
+  // unselected ones. startVisibilityPoll guards overlap and pauses in hidden tabs.
   React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      await reloadConvs();
-      if (!disposed) timer = setTimeout(() => void poll(), 2000);
-    }
-    void poll();
+    const stop = startVisibilityPoll(() => reloadConvs(), 2000);
     return () => {
-      disposed = true;
       conversationListSeq.current++;
-      clearTimeout(timer);
+      stop();
     };
   }, [reloadConvs]);
 

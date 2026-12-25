@@ -33,12 +33,18 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// --- skills: load visible skills into reg (used for the Skill meta-tool
 		// and to know which MCP servers are skill-gated). ---
 		var reg *skill.Registry
-		if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
+		names, skillNameErr := pg.AgentSkillNames(a.ID)
+		if skillNameErr != nil {
+			log.Printf("[skills] agent %s visibility query failed: %v", agentKey, skillNameErr)
+		} else if len(names) > 0 {
 			nameSet := make(map[string]bool, len(names))
 			for _, n := range names {
 				nameSet[n] = true
 			}
-			if allReg, err := skill.LoadDir(skillDir); err == nil && allReg != nil {
+			allReg, loadErr := skill.LoadDir(skillDir)
+			if loadErr != nil {
+				log.Printf("[skills] agent %s load %s failed: %v", agentKey, skillDir, loadErr)
+			} else if allReg != nil {
 				reg = skill.NewRegistry()
 				for _, s := range allReg.List() {
 					// match by directory name (Base of Dir), not by skill display Name
@@ -71,9 +77,15 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		globalSet := map[string]bool{}
 		toolDescs := map[string]string{} // tool name → description for the deferred block
 		{
-			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
+			mcpIDs, visErr := pg.AgentVisible(a.ID, "mcp")
+			if visErr != nil {
+				log.Printf("[mcp] agent %s visibility query failed: %v", agentKey, visErr)
+			}
 			want := idSet(mcpIDs)
-			all, _ := pg.ListMCPContext(ctx)
+			all, listErr := pg.ListMCPContext(ctx)
+			if listErr != nil {
+				log.Printf("[mcp] agent %s list failed: %v", agentKey, listErr)
+			}
 			type mcpCandidate struct {
 				srv           *db.MCPServer
 				directVisible bool
