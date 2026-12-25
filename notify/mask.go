@@ -21,12 +21,16 @@ const MaskedPrefix = "__masked__"
 // 只暴露末 6 位是刻意选择的：Webhook 地址的辨识信息在末段（如企业微信的 key、
 // 飞书的机器人 id），而前缀部分各机器人相同、没有辨识价值。末 6 位不足以
 // 还原凭据，但足以让配置者认出「是我那个群」。
+// 末 6 位仅在至少同样多字符保持隐藏时给出（长度 >= 12）：8 字符凭据若回显末 6 位
+// 等于几乎明文公开。
+const maskedHintMinRunes = 12
+
 func MaskedValue(secret string) string {
 	if IsMasked(secret) {
 		return secret
 	}
 	runes := []rune(secret)
-	if len(runes) <= 6 {
+	if len(runes) < maskedHintMinRunes {
 		return MaskedPrefix
 	}
 	return MaskedPrefix + ":…" + string(runes[len(runes)-6:])

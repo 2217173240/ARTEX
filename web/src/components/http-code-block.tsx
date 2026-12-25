@@ -121,8 +121,11 @@ const MAX_HIGHLIGHT_BODY_CHARS = 128 * 1024;
 export function HttpCodeBlock({ raw }: { raw: string }) {
   const { t: uiText } = useI18n();
   const [wrapLines, setWrapLines] = React.useState(true);
-  const [copied, setCopied] = React.useState(false);
+  const [copiedValue, setCopiedValue] = React.useState<string | null>(null);
+  const attempt = React.useRef(0);
+  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const value = raw || uiText("（空）");
+  const copied = copiedValue !== null && copiedValue === value;
 
   const renderedRows = React.useMemo(() => {
     const sourceLines = packetLines(value);
@@ -159,15 +162,22 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
   }, [value]);
 
   React.useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+    return () => {
+      attempt.current++;
+      if (timer.current) clearTimeout(timer.current);
+    };
+  }, []);
 
   const copyPacket = async () => {
-    const ok = await copyText(value);
+    const id = ++attempt.current;
+    const text = value;
+    const ok = await copyText(text);
+    // A slower clipboard write must not replace feedback from a newer click.
+    if (id !== attempt.current) return;
+    if (timer.current) clearTimeout(timer.current);
+    setCopiedValue(ok ? text : null);
     if (ok) {
-      setCopied(true);
+      timer.current = setTimeout(() => setCopiedValue(null), 1500);
       return;
     }
     toast.error(uiText("复制失败，请使用 Ctrl/Cmd+A 后复制"));

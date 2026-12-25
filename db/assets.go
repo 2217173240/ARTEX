@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // =====================================================================
@@ -157,7 +159,10 @@ func calcCSegment(ipStr string) string {
 	return ipnet.String()
 }
 
-// normalizeURL lowercases scheme and host, strips trailing slash from bare roots.
+// normalizeURL lowercases scheme and host, drops userinfo (credentials must
+// never reach assets.url), strips an explicit default port (:80 for http,
+// :443 for https) and trailing empty ports, and strips trailing slash from
+// bare roots.
 func normalizeURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -165,11 +170,82 @@ func normalizeURL(raw string) string {
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	u.Host = strings.ToLower(u.Host)
+	if u.Hostname() != "" {
+		if port := u.Port(); (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+			u.Host = strings.TrimSuffix(u.Host, ":"+port)
+		} else if port == "" && strings.HasSuffix(u.Host, ":") {
+			u.Host = strings.TrimSuffix(u.Host, ":")
+		}
+	}
+	u.User = nil
 	s := u.String()
-	if strings.HasSuffix(s, "/") && u.Path == "/" && u.RawQuery == "" {
+	if strings.HasSuffix(s, "/") && u.Path == "/" && u.RawQuery == "" && u.Fragment == "" {
 		s = strings.TrimSuffix(s, "/")
 	}
 	return s
+}
+
+// explicitDefaultPortURL returns the legacy explicit-default-port spelling
+// (:80 for http, :443 for https) for a canonical portless URL, or "" if the
+// URL is not http/https, has no host, or already carries a port.
+func explicitDefaultPortURL(normURL string) string {
+	u, err := url.Parse(normURL)
+	if err != nil || u.Hostname() == "" || u.Port() != "" {
+		return ""
+	}
+	var defPort string
+	switch u.Scheme {
+	case "http":
+		defPort = "80"
+	case "https":
+		defPort = "443"
+	default:
+		return ""
+	}
+	u.Host = strings.TrimSuffix(u.Host, ":") + ":" + defPort
+	return u.String()
+}
+
+// rekeyLegacyDefaultPortAsset updates a legacy explicit-default-port row in
+// place to normURL when no canonical row exists yet, preserving its asset ID
+// and dependent references across upgrade. A concurrent insert racing on the
+// same canonical key rolls back only the savepoint and lets ON CONFLICT run.
+func rekeyLegacyDefaultPortAsset(tx *sql.Tx, assetType, normURL, method string) error {
+	legacyURL := explicitDefaultPortURL(normURL)
+	if legacyURL == "" || legacyURL == normURL {
+		return nil
+	}
+	if _, err := tx.Exec(`SAVEPOINT rekey_legacy_default_port`); err != nil {
+		return err
+	}
+	var err error
+	switch assetType {
+	case "service":
+		_, err = tx.Exec(`
+UPDATE assets
+SET url = $1
+WHERE type = 'service' AND service_type = 'http' AND url = $2
+  AND NOT EXISTS (SELECT 1 FROM assets WHERE type = 'service' AND service_type = 'http' AND url = $1)`,
+			normURL, legacyURL)
+	case "endpoint":
+		_, err = tx.Exec(`
+UPDATE assets
+SET url = $1
+WHERE type = 'endpoint' AND url = $2 AND method = $3
+  AND NOT EXISTS (SELECT 1 FROM assets WHERE type = 'endpoint' AND url = $1 AND method = $3)`,
+			normURL, legacyURL, method)
+	}
+	if err != nil {
+		_, _ = tx.Exec(`ROLLBACK TO SAVEPOINT rekey_legacy_default_port`)
+		_, _ = tx.Exec(`RELEASE SAVEPOINT rekey_legacy_default_port`)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil
+		}
+		return err
+	}
+	_, err = tx.Exec(`RELEASE SAVEPOINT rekey_legacy_default_port`)
+	return err
 }
 
 // parseURL extracts domain, port, service_name from a URL.
@@ -305,7 +381,7 @@ INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, t
 VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4::bigint[])
 ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
     icp        = COALESCE(EXCLUDED.icp, assets.icp),
-    ` + upsertCompanyKeepExplicit + `
+    `+upsertCompanyKeepExplicit+`
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     extra      = assets.extra || EXCLUDED.extra,
     last_seen  = now()
@@ -411,7 +487,7 @@ ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
         )
     ),
     c_segment  = COALESCE(assets.c_segment, EXCLUDED.c_segment),
-    ` + upsertCompanyKeepExplicit + `
+    `+upsertCompanyKeepExplicit+`
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen  = now()
 RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs).Scan(&id)
@@ -564,7 +640,7 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
     ip           = COALESCE(EXCLUDED.ip, assets.ip),
     c_segment    = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     icp          = COALESCE(EXCLUDED.icp, assets.icp),
-    ` + upsertCompanyKeepExplicit + `
+    `+upsertCompanyKeepExplicit+`
     task_ids     = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     record_value = (SELECT ARRAY(SELECT DISTINCT unnest(assets.record_value || EXCLUDED.record_value))),
     extra        = assets.extra || EXCLUDED.extra,
@@ -645,7 +721,7 @@ ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE S
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
     app_icp         = COALESCE(EXCLUDED.app_icp, assets.app_icp),
-    ` + upsertCompanyIncomingExplicitWins + `
+    `+upsertCompanyIncomingExplicitWins+`
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
 RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
@@ -657,7 +733,7 @@ ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
     app_icp         = COALESCE(EXCLUDED.app_icp, assets.app_icp),
-    ` + upsertCompanyIncomingExplicitWins + `
+    `+upsertCompanyIncomingExplicitWins+`
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
 RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
@@ -698,6 +774,9 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 		})
 	}
 	normURL := normalizeURL(req.URL)
+	if err := rekeyLegacyDefaultPortAsset(s.tx, "service", normURL, ""); err != nil {
+		return 0, err
+	}
 	domain, port, serviceName := parseURL(normURL)
 	rootDomain, _ := RootDomain(domain)
 	if rootDomain == "" {
@@ -788,7 +867,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
         )
     ),
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    ` + upsertCompanyKeepExplicit + `
+    `+upsertCompanyKeepExplicit+`
     last_seen      = now()
 RETURNING id`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
@@ -915,7 +994,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
         )
     ),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    ` + upsertCompanyKeepExplicit + `
+    `+upsertCompanyKeepExplicit+`
     last_seen  = now()
 RETURNING id`,
 		serviceName, domainVal, ipVal, req.Port, rootDomainVal,
@@ -930,8 +1009,10 @@ RETURNING id`,
 // ensureHostAndIPAssets acquires parent asset row locks in one global canonical
 // order (Tier 1 root_domain -> Tier 2 ip -> Tier 3 subdomain) before any leaf
 // service/endpoint upsert, eliminating AB-BA deadlocks under concurrent writes.
+// An IP address is neither a root_domain nor a subdomain: it belongs to ip assets.
 func (s *AssetStore) ensureHostAndIPAssets(domain, rootDomain string, ipReq *UpsertIPReq, taskID int64) error {
-	if rootDomain != "" {
+	// RootDomain returns an IP literal unchanged, so rootDomain can be an address.
+	if rootDomain != "" && net.ParseIP(rootDomain) == nil {
 		if _, err := s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID}); err != nil {
 			return err
 		}
@@ -982,6 +1063,9 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	}
 	method := strings.ToUpper(req.Method)
 	normURL := normalizeURL(req.URL)
+	if err := rekeyLegacyDefaultPortAsset(s.tx, "endpoint", normURL, method); err != nil {
+		return 0, err
+	}
 	domain, port, _ := parseURL(normURL)
 	rootDomain, _ := RootDomain(domain)
 	if rootDomain == "" {
@@ -1046,7 +1130,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     ip         = COALESCE(EXCLUDED.ip,        assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    ` + upsertCompanyKeepExplicit + `
+    `+upsertCompanyKeepExplicit+`
     last_seen  = now()
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,

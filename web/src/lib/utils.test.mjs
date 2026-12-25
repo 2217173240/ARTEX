@@ -1,6 +1,6 @@
 import "../../test/dom.mjs";
 
-import { preventDismissUnlessOverlayClick } from "./utils.ts";
+import { copyText, preventDismissUnlessOverlayClick } from "./utils.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -61,4 +61,42 @@ test("trigger of open sheet/dialog does not block its own overlay close", () => 
 
 test("expanded Collapsible does not block overlay close", () => {
   assert.equal(blocked([{ "aria-expanded": "true", "data-state": "open", "data-slot": "collapsible-trigger" }]), false);
+});
+
+test("copyText fallback preserves CRLF and CR line endings and restores focus", async (t) => {
+  const text = "GET / HTTP/1.1\r\nHost: example.test\r\rbody\n";
+  const button = document.createElement("button");
+  document.body.replaceChildren(button);
+  button.focus();
+
+  const clipboard = {};
+  let textarea = null;
+  document.execCommand = (command) => {
+    assert.equal(command, "copy");
+    textarea = document.activeElement;
+    assert.equal(textarea?.tagName, "TEXTAREA");
+    const event = new window.Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", {
+      value: {
+        setData: (type, data) => {
+          clipboard[type] = data;
+        },
+      },
+    });
+    textarea.dispatchEvent(event);
+    // Without a copy handler the browser copies textarea.value, which normalizes CRLF/CR to LF.
+    if (!event.defaultPrevented) {
+      clipboard["text/plain"] = textarea.value.replace(/\r\n?/g, "\n");
+    }
+    return true;
+  };
+  t.after(() => {
+    delete document.execCommand;
+    button.remove();
+  });
+
+  assert.equal(await copyText(text), true);
+  assert.equal(clipboard["text/plain"], text);
+  assert.equal(textarea?.isConnected, false);
+  assert.equal(document.activeElement, button);
 });

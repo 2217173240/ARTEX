@@ -129,6 +129,10 @@ type Server struct {
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
+
+	// reportStats overrides asset-count reads for getReport and fallbackChat in
+	// tests; nil uses s.m.Assets().
+	reportStats reportStats
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -2693,6 +2697,15 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad severity: "+*body.Severity)
 		return
 	}
+	for _, f := range []struct {
+		key string
+		val *string
+	}{{"name", body.Name}, {"vulnclass", body.VulnClass}} {
+		if f.val != nil && strings.ContainsRune(*f.val, 0) {
+			writeErr(w, 400, "bad "+f.key+": NUL byte not allowed")
+			return
+		}
+	}
 	if err := s.m.pg.PatchFindingManual(r.Context(), id, contextTask, findingManualActor, body); err != nil {
 		findingManualError(w, err)
 		return
@@ -2738,6 +2751,9 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	limit := min(atoiDefault(q.Get("limit"), 300), 500)
+	if limit <= 0 {
+		limit = 300
+	}
 	// No paging params → preserve the legacy bare-array response so existing callers
 	// (and the poll) keep working unchanged.
 	if q.Get("before") == "" && q.Get("page") == "" {
@@ -3827,36 +3843,42 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
 	}
-	if err := decode(w, r, &req); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, defaultMaxJSONBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		writeJSONDecodeErrMsg(w, err, err.Error())
 		return
 	}
-	if req.ConstraintsInjectPlanner != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
-			writeErr(w, 500, err.Error())
+	// json.Decoder replaces invalid UTF-8 bytes instead of rejecting them; fail
+	// closed with 400 before PostgreSQL rejects the text column with 500.
+	if !utf8.Valid(raw) {
+		writeErr(w, 400, "请求正文不是合法 UTF-8")
+		return
+	}
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&req); err != nil {
+		writeJSONDecodeErrMsg(w, err, err.Error())
+		return
+	}
+	// Validate every client-supplied field before writing any setting to the DB
+	// or mutating in-memory state. PostgreSQL rejects NUL bytes in text columns.
+	for _, f := range []struct {
+		name  string
+		value *string
+	}{
+		{"web_search_backend", req.WebSearchBackend},
+		{"brave_search_api_key", req.BraveKey},
+		{"tavily_search_api_key", req.TavilyKey},
+		{"web_search_proxy", req.WebSearchProxy},
+		{"global_proxy", req.GlobalProxy},
+		{"python_interpreter", req.PythonInterp},
+		{"notify_public_base_url", req.NotifyBaseURL},
+	} {
+		if f.value != nil && strings.ContainsRune(*f.value, 0) {
+			writeErr(w, 400, f.name+" 不能包含 NUL 字符")
 			return
 		}
 	}
-	if req.ConstraintsInjectWorker != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectWorker, *req.ConstraintsInjectWorker); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.NoaCompaction != nil {
-		// 每 run 读的解析器,切换即时对之后启动的 run 生效,无需 applyLLM 重建。
-		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
-	if req.NotifyEnabled != nil {
-		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
+	values := map[string]string{}
 	if req.NotifyBaseURL != nil {
 		// 统一裁掉尾部斜杠:回链拼接用的是 fmt.Sprintf("%s/function/..."),
 		// 留着尾部斜杠会产出 "//function/..." 这种双斜杠路径。
@@ -3865,10 +3887,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "回链地址需以 http:// 或 https:// 开头")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyPublicBaseURL, base); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		values[settingNotifyPublicBaseURL] = base
 	}
 	if req.NotifyDigestMins != nil {
 		// 下限 1 分钟:更短的周期等于实时推送,那样应该直接把渠道改成 realtime 模式。
@@ -3876,116 +3895,89 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "汇总周期需在 1 到 1440 分钟之间")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		values[settingNotifyDigestMinutes] = strconv.Itoa(*req.NotifyDigestMins)
 	}
 	if req.Workers != nil {
-		if err := s.m.SetWorkers(*req.Workers); err != nil {
-			writeErr(w, 400, err.Error())
+		if *req.Workers <= 0 {
+			writeErr(w, 400, "workers 必须 >0")
 			return
 		}
-		if s.engine != nil {
-			if err := s.engine.ReconcileWorkers(); err != nil {
-				writePublicErr(w, 500, "Worker count was saved, but running task pools could not be synchronized. Retry the settings update.")
+		values[settingWorkers] = strconv.Itoa(*req.Workers)
+	}
+	var globalProxy *string
+	if req.GlobalProxy != nil {
+		v := strings.TrimSpace(*req.GlobalProxy)
+		if v != "" {
+			if _, err := traffic.ValidateProxyURL(v); err != nil {
+				writeErr(w, 400, err.Error())
 				return
 			}
 		}
+		globalProxy = &v
 	}
-	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
-		// 部分 PUT:未给的字段用当前值兜底,避免只改一个把另一个重置。
-		curOn, curLimit := s.m.ConcurrencyLimit()
-		if curLimit == 0 {
-			curLimit = defaultConcurrencyLimit
+	var webSearchProxy *string
+	if req.WebSearchProxy != nil {
+		v := strings.TrimSpace(*req.WebSearchProxy)
+		if v != "" {
+			if _, err := traffic.ValidateProxyURL(v); err != nil {
+				writeErr(w, 400, errInvalidWebSearchProxy.Error())
+				return
+			}
 		}
-		on, limit := curOn, curLimit
-		if req.ConcurrencyEnabled != nil {
-			on = *req.ConcurrencyEnabled
+		webSearchProxy = &v
+	}
+	if req.PythonInterp != nil {
+		values[settingPythonInterp] = strings.TrimSpace(*req.PythonInterp)
+	}
+	for key, v := range map[string]*bool{
+		settingConstraintsInjectPlanner: req.ConstraintsInjectPlanner,
+		settingConstraintsInjectWorker:  req.ConstraintsInjectWorker,
+		settingNoaCompaction:            req.NoaCompaction,
+		settingNotifyEnabled:            req.NotifyEnabled,
+		settingLLMPoolOn:                req.LLMPoolEnabled,
+		settingLLMPoolBindFallback:      req.LLMPoolBindFallback,
+		settingAgentTrafficBinding:      req.AgentTrafficBinding,
+	} {
+		if v != nil {
+			values[key] = strconv.FormatBool(*v)
 		}
-		if req.ConcurrencyLimit != nil {
-			limit = *req.ConcurrencyLimit
-		}
-		if err := s.m.SetConcurrency(on, limit); err != nil {
-			writeErr(w, 400, err.Error())
+	}
+	update := settingsUpdate{
+		values:           values,
+		concurrencyOn:    req.ConcurrencyEnabled,
+		concurrencyLimit: req.ConcurrencyLimit,
+		llmRecord:        req.LLMRecord,
+		trafficCapture:   req.TrafficCapture,
+		globalProxy:      globalProxy,
+		webSearchOn:      req.WebSearchEnabled,
+		webSearchBackend: req.WebSearchBackend,
+		braveKey:         req.BraveKey,
+		tavilyKey:        req.TavilyKey,
+		webSearchProxy:   webSearchProxy,
+	}
+	if err := s.m.saveSettings(r.Context(), update); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if req.Workers != nil && s.engine != nil {
+		if err := s.engine.ReconcileWorkers(); err != nil {
+			writePublicErr(w, 500, "Worker count was saved, but running task pools could not be synchronized. Retry the settings update.")
 			return
 		}
+	}
+	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
 		// 立即协调一次:关闭时放行全部排队,调高上限时补位启动,不必等下一个 tick。
 		go s.reconcileConcurrency()
 	}
-	if req.PythonInterp != nil {
-		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.LLMRecord != nil {
-		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。
-		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	changed := false
-	if req.LLMPoolEnabled != nil {
-		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true // the provider chain itself changes shape → rebuild
-	}
-	if req.LLMPoolBindFallback != nil {
-		if err := s.m.SetLLMPoolBindFallback(*req.LLMPoolBindFallback); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
-	}
-	if req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil {
+	poolChanged := req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil
+	if poolChanged {
 		// Pinned tasks' planner/worker and per-profile chat agents hold providers
 		// built under the OLD switch state — drop them so they pick up the new one.
 		s.invalidateProfileAgents()
 	}
-	if req.AgentTrafficBinding != nil {
-		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.TrafficCapture != nil {
-		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
-	}
-	if req.GlobalProxy != nil {
-		// Validation failure (bad scheme/host) is a client error, not a 500.
-		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		changed = true // capture-off egress is baked into agents at build time → rebuild
-	}
-	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
-		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _ := s.m.WebSearch()
-		if req.WebSearchEnabled != nil {
-			on = *req.WebSearchEnabled
-		}
-		if req.WebSearchBackend != nil {
-			backend = *req.WebSearchBackend
-		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
-			if errors.Is(err, errInvalidWebSearchProxy) {
-				writeErr(w, 400, err.Error())
-				return
-			}
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
-	}
+	changed := poolChanged || req.TrafficCapture != nil || req.GlobalProxy != nil ||
+		req.WebSearchEnabled != nil || req.WebSearchBackend != nil ||
+		req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil
 	if changed {
 		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
 		s.cfgMu.Lock()
@@ -4279,7 +4271,7 @@ func (s *Server) fallbackChat(ctx context.Context, t *Task, msg string) string {
 		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": text}, 0, "active", "human", nil)
 		return "已记录提示，规划者下次会读到：" + text
 	default:
-		assetCounts, err := s.m.Assets().CountsByType()
+		assetCounts, err := s.reportStatsStore().CountsByType()
 		if err != nil {
 			log.Printf("[chat] task %s asset counts: %v", t.ID, err)
 			return "当前态势暂时无法读取，请稍后重试。"
@@ -4295,6 +4287,18 @@ func (s *Server) fallbackChat(ctx context.Context, t *Task, msg string) string {
 		}
 		return fmt.Sprintf("（规则模式，未配置 LLM）当前态势：资产 %d，待领意图 %d，确认发现 %d。\n可用指令：以\"意图 ...\"注入意图，\"提示 ...\"给规划者提示。", assets, counts.OpenIntents, counts.ByKind[db.KindFinding])
 	}
+}
+
+type reportStats interface {
+	CountsByType() (map[string]int, error)
+	CountsByTypeForTask(int64) (map[string]int, error)
+}
+
+func (s *Server) reportStatsStore() reportStats {
+	if s.reportStats != nil {
+		return s.reportStats
+	}
+	return s.m.Assets()
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
@@ -4318,7 +4322,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	for nodeID, m := range meta {
 		statuses[nodeID] = m.Status
 	}
-	assetCounts, err := s.m.Assets().CountsByTypeForTask(taskID)
+	assetCounts, err := s.reportStatsStore().CountsByTypeForTask(taskID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

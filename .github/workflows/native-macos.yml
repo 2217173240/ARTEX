@@ -1,0 +1,84 @@
+name: native-macos
+
+"on":
+  pull_request:
+    paths:
+      - '**'
+      - '!README.md'
+      - '!CONTRIBUTING.md'
+      - '!docs/**/*.md'
+      - docs/code-standards.md
+      - docs/contracts/**
+  push:
+    branches: [main]
+    paths:
+      - '**'
+      - '!README.md'
+      - '!CONTRIBUTING.md'
+      - '!docs/**/*.md'
+      - docs/code-standards.md
+      - docs/contracts/**
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-macos-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  frontend-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Restore frontend compiler cache (read-only)
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            web/.next/cache
+            web/tsconfig.tsbuildinfo
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-next-${{ hashFiles('web/package-lock.json', 'web/next.config.*', 'web/tsconfig.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-node22-next-
+      - name: Build static mock UI
+        env:
+          NEXT_EXPORT: "1"
+          NEXT_PUBLIC_MOCK: "1"
+        run: npm run build
+      - name: Audit static export invariants
+        env:
+          NEXT_PUBLIC_MOCK: "1"
+        run: node scripts/audit-static-export.mjs
+      - name: Upload CI-only static mock UI for macOS native checks
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-only-mock-ui
+          path: web/out
+          retention-days: 1
+          if-no-files-found: error
+
+  native-macos:
+    needs: frontend-ui
+    uses: ./.github/workflows/native-packages.yml
+    with:
+      frontend-artifact: ci-only-mock-ui
+      version: 0.0.1
+      artifact-prefix: ci-native-macos
+      macos-arm64-runner: macos-15
+      include-linux-windows: false
+      include-macos: true

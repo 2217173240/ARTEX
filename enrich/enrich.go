@@ -20,12 +20,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/httpsecurity"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
+	"golang.org/x/net/html/charset"
 )
 
 type jobKind int
@@ -72,6 +74,7 @@ const (
 	httpTimeout        = 12 * time.Second
 	queueSize          = 1024
 	maxCooldownEntries = 4096
+	maxProbeBody       = 1 << 20 // bytes of a response body the HTTP probe reads
 )
 
 // New builds the engine without starting workers or initializing dnsx until
@@ -421,19 +424,57 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 		return
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	statusCode, contentLength, title := probeHTTPResponse(resp)
 	if e.as == nil {
 		return
 	}
-	statusCode := resp.StatusCode
-	bodyLen := int64(len(body))
-	title := extractTitle(body)
 	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL:           rawURL,
 		StatusCode:    &statusCode,
-		ContentLength: &bodyLen,
+		ContentLength: contentLength,
 		PageTitle:     title,
 	})
+}
+
+func probeHTTPResponse(resp *http.Response) (int, *int64, string) {
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody))
+	statusCode := resp.StatusCode
+	contentLength := probedLength(resp.ContentLength, len(body), readErr)
+	title := extractTitle(declaredToUTF8(body, resp.Header.Get("Content-Type")))
+	return statusCode, contentLength, title
+}
+
+// probedLength returns the size of a probed body: the declared length when there
+// is one, else the bytes read when they are the whole body. A body cut by the
+// read cap or by an error has no known size, so it returns nil.
+func probedLength(declared int64, read int, readErr error) *int64 {
+	if declared >= 0 {
+		return &declared
+	}
+	if readErr != nil || read >= maxProbeBody {
+		return nil
+	}
+	n := int64(read)
+	return &n
+}
+
+// declaredToUTF8 decodes a page the way a browser does: from its byte order
+// mark, its Content-Type header or its <meta> tag, else as Windows-1252 when the
+// title is not UTF-8.
+func declaredToUTF8(body []byte, contentType string) []byte {
+	enc, name, certain := charset.DetermineEncoding(body, contentType)
+	if name == "utf-8" || name == "replacement" {
+		return body
+	}
+	// windows-1252 is also the default for a page that declares nothing.
+	if name == "windows-1252" && !certain && utf8.Valid(reTitle.Find(body)) {
+		return body
+	}
+	out, err := enc.NewDecoder().Bytes(body)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 func extractTitle(body []byte) string {

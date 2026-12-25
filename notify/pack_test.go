@@ -3,6 +3,7 @@ package notify
 import (
 	"strings"
 	"testing"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -236,4 +237,58 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func telegramUTF16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
+
+func TestTelegramDigestFitsUTF16Limit(t *testing.T) {
+	m := batchMsg(200)
+	text, kept := telegramHTML(m)
+	if kept == 0 {
+		t.Fatal("digest should keep at least one item")
+	}
+	if n := telegramUTF16Len(text); n > telegramTextLimit {
+		t.Fatalf("digest of %d items is %d UTF-16 units, over the limit of %d", kept, n, telegramTextLimit)
+	}
+}
+
+func TestTelegramEmojiMessageFitsUTF16Limit(t *testing.T) {
+	m := Message{
+		Items: []Item{{Severity: "high", Name: "title", Summary: strings.Repeat("😀", 3000)}},
+	}
+	text, kept := telegramHTML(m)
+	if kept != 1 {
+		t.Fatalf("kept = %d, want 1", kept)
+	}
+	if n := telegramUTF16Len(text); n > telegramTextLimit {
+		t.Fatalf("emoji message is %d UTF-16 units, over the limit of %d", n, telegramTextLimit)
+	}
+	if !strings.Contains(text, ellipsis) {
+		t.Fatal("oversized emoji message should be truncated")
+	}
+}
+
+func TestTruncateHTMLUTF16RespectsSurrogatePairsAndHTML(t *testing.T) {
+	s := "😀😀<b>&amp;</b>😀😀"
+	for max := 1; max <= telegramUTF16Len(s)+2; max++ {
+		got := TruncateHTMLUTF16(s, max)
+		if !utf8.ValidString(got) {
+			t.Fatalf("max=%d: invalid UTF-8 %q", max, got)
+		}
+		if n := telegramUTF16Len(got); n > max {
+			t.Fatalf("max=%d: UTF-16 len %d exceeds limit (%q)", max, n, got)
+		}
+		if lt := strings.LastIndex(got, "<"); lt >= 0 && !strings.Contains(got[lt:], ">") {
+			t.Fatalf("max=%d: unclosed tag in %q", max, got)
+		}
+		if amp := strings.LastIndex(got, "&"); amp >= 0 && !strings.Contains(got[amp:], ";") {
+			t.Fatalf("max=%d: unclosed entity in %q", max, got)
+		}
+	}
 }

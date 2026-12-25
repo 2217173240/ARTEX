@@ -20,6 +20,38 @@ type CommandRecord struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// ToolResultJoin pairs a tool_use row (u) with its own result (r). Tool call ids
+// come from the model provider and can repeat (some restart at call_0 in every
+// conversation), so the id alone is not enough: match within the same
+// exploration, worker, intent node, and main segment, taking the latest result
+// after u.id and before any subsequent tool_use reusing that id in the same
+// scope. Empty/NULL tool_use_ids never pair.
+const ToolResultJoin = `JOIN LATERAL (
+    SELECT result.id, result.detail, result.summary, result.is_error
+    FROM activity result
+    WHERE result.exploration_id = u.exploration_id
+      AND result.tool_use_id = u.tool_use_id
+      AND u.tool_use_id <> ''
+      AND COALESCE(result.worker, '') = COALESCE(u.worker, '')
+      AND result.node_id IS NOT DISTINCT FROM u.node_id
+      AND COALESCE(result.main_seg, 0) = COALESCE(u.main_seg, 0)
+      AND result.kind = 'tool_result'
+      AND result.id > u.id
+      AND result.id < COALESCE((
+          SELECT next_u.id
+          FROM activity next_u
+          WHERE next_u.exploration_id = u.exploration_id
+            AND next_u.tool_use_id = u.tool_use_id
+            AND COALESCE(next_u.worker, '') = COALESCE(u.worker, '')
+            AND next_u.node_id IS NOT DISTINCT FROM u.node_id
+            AND COALESCE(next_u.main_seg, 0) = COALESCE(u.main_seg, 0)
+            AND next_u.kind = 'tool_use'
+            AND next_u.id > u.id
+          ORDER BY next_u.id ASC LIMIT 1
+      ), 9223372036854775807)
+    ORDER BY result.id DESC LIMIT 1
+) r ON true`
+
 // commandFilter builds the WHERE clause shared by the tool-execution list and
 // its per-tool tally, so the summary always describes exactly the rows the table
 // pages through. Returns the clause, its args, and the next placeholder index.
@@ -35,7 +67,7 @@ func commandFilter(expID *int64, q string) (string, []any, int) {
 	}
 	if q != "" {
 		where += fmt.Sprintf(` AND (u.tool ILIKE $%d OR u.detail ILIKE $%d)`, argN, argN)
-		args = append(args, "%"+q+"%")
+		args = append(args, likeContains(q))
 		argN++
 	}
 	return where, args, argN
@@ -53,49 +85,14 @@ type ToolStat struct {
 // filtered set, not the page currently on screen.
 func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
 	where, args, _ := commandFilter(expID, q)
-	var query string
-	if q == "" {
-		// Unfiltered tally touches every tool_use row: resolve the latest
-		// tool_result per (exploration_id, tool_use_id) in a single pass
-		// instead of one lateral index probe per row.
-		resExpFilter := ""
-		if expID != nil {
-			resExpFilter = ` AND exploration_id = $1`
-		}
-		query = `
-WITH latest_result AS (
-    SELECT DISTINCT ON (exploration_id, tool_use_id)
-           exploration_id, tool_use_id, is_error
-    FROM activity
-    WHERE kind = 'tool_result' AND tool_use_id IS NOT NULL` + resExpFilter + `
-    ORDER BY exploration_id, tool_use_id, id DESC
-)
+	query := `
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
-LEFT JOIN latest_result r
-  ON r.exploration_id = u.exploration_id AND r.tool_use_id = u.tool_use_id
+LEFT ` + ToolResultJoin + `
 ` + where + `
 GROUP BY 1
 ORDER BY total DESC, tool ASC`
-	} else {
-		// Selective text search narrows tool_use rows first; lateral index
-		// probes avoid materializing unrelated tool_result rows.
-		query = `
-SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
-       COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
-FROM activity u
-LEFT JOIN LATERAL (
-    SELECT result.is_error
-    FROM activity result
-    WHERE result.exploration_id = u.exploration_id AND result.tool_use_id = u.tool_use_id
-      AND result.kind = 'tool_result'
-    ORDER BY result.id DESC LIMIT 1
-) r ON true
-` + where + `
-GROUP BY 1
-ORDER BY total DESC, tool ASC`
-	}
 
 	rows, err := d.Query(query, args...)
 	if err != nil {
@@ -146,13 +143,7 @@ SELECT u.id, u.exploration_id, COALESCE(u.worker,''), COALESCE(u.tool,''), COALE
        COALESCE(r.detail,''), COALESCE(r.is_error, false), u.created_at
 FROM page
 JOIN activity u ON u.id=page.id
-LEFT JOIN LATERAL (
-    SELECT result.detail, result.is_error
-    FROM activity result
-    WHERE result.exploration_id = u.exploration_id AND result.tool_use_id = u.tool_use_id
-      AND result.kind = 'tool_result'
-    ORDER BY result.id DESC LIMIT 1
-) r ON true
+LEFT ` + ToolResultJoin + `
 ORDER BY u.id DESC`
 
 	args = append(args, size, offset)
@@ -286,6 +277,10 @@ func (d *DB) InsertTaskLLMRecord(r *LLMRecord, taskID int64) error {
 	return tx.Commit()
 }
 
+// insertLLMRecord stores one LLM call record. The raw bodies are the bytes of
+// the wire, which may not be valid text (a capture cut inside a character, a
+// gateway page in another charset, a NUL), and a provider error can quote them,
+// so these are cleaned first: PostgreSQL would otherwise reject the whole row.
 func insertLLMRecord(execer interface {
 	Exec(string, ...any) (sql.Result, error)
 }, r *LLMRecord) error {
@@ -294,8 +289,8 @@ INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latenc
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
 		r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
-		r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
-		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse))
+		r.Status, nullIfEmpty(utf8Clean(r.Error)), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
+		nullIfEmpty(utf8Clean(r.RawRequest)), nullIfEmpty(utf8Clean(r.RawResponse)))
 	return err
 }
 
@@ -319,7 +314,7 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 	}
 	if session != "" {
 		where += fmt.Sprintf(` AND session_id ILIKE $%d`, argN)
-		args = append(args, "%"+session+"%")
+		args = append(args, likeContains(session))
 		argN++
 	}
 	if task != "" {

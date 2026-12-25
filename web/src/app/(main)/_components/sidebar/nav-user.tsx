@@ -13,7 +13,13 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
+import {
+  focusSidebarTrigger,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  useSidebar,
+} from "@/components/ui/sidebar";
 import { auth } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
 import { getInitials } from "@/lib/utils";
@@ -32,6 +38,7 @@ export function NavUser({
   const { t: uiText } = useI18n();
   const { isMobile } = useSidebar();
   const [pwOpen, setPwOpen] = React.useState(false);
+  const profileButton = React.useRef<HTMLButtonElement>(null);
 
   async function handleLogout() {
     await auth.logout();
@@ -44,7 +51,7 @@ export function NavUser({
     <SidebarMenu>
       <SidebarMenuItem>
         <DropdownMenu>
-          <DropdownMenuTrigger asChild>
+          <DropdownMenuTrigger ref={profileButton} asChild>
             <SidebarMenuButton
               size="lg"
               className="data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground"
@@ -65,6 +72,12 @@ export function NavUser({
             side={isMobile ? "bottom" : "right"}
             align="end"
             sideOffset={4}
+            onCloseAutoFocus={(e) => {
+              if (profileButton.current?.closest("[inert]")) {
+                e.preventDefault();
+                focusSidebarTrigger(profileButton.current);
+              }
+            }}
           >
             <DropdownMenuLabel className="p-0 font-normal">
               <div className="flex items-center gap-2 px-1 py-1.5 text-left text-sm">

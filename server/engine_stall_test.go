@@ -724,15 +724,20 @@ func TestAntiHoneypot_LegitBlindSQLiNotBlocked(t *testing.T) {
 		},
 	}
 
+	var goalProved atomic.Bool
 	plannerProv := &scriptedProvider{
-		fn: func(call int, _ llm.CompletionRequest) scriptedResponse {
+		fn: func(_ int, _ llm.CompletionRequest) scriptedResponse {
 			fid := findingNodeID.Load()
 			if fid == 0 {
 				if findings, err := task.Store.ListByKind(db.KindFinding, 10); err == nil && len(findings) > 0 {
 					fid = findings[0].ID
 				}
 			}
-			if fid > 0 && call == 1 {
+			// Wait until the worker's intent settles and records its surface
+			// budget before proving the goal; otherwise an early edge-triggered
+			// planner wake can mark the task done and cancel ectx mid-settle.
+			budgets, _ := m.PG().ListSurfaceBudgets(context.Background(), taskIDInt)
+			if fid > 0 && len(budgets) > 0 && goalProved.CompareAndSwap(false, true) {
 				in, _ := json.Marshal(map[string]any{
 					"goal_id":     goalID,
 					"evidence_id": fid,
@@ -740,7 +745,7 @@ func TestAntiHoneypot_LegitBlindSQLiNotBlocked(t *testing.T) {
 				})
 				return scriptedResponse{toolCalls: []scriptedToolCall{{ID: "pl-prove", Name: "prove_goal", Input: in}}}
 			}
-			return scriptedResponse{text: "goal proved"}
+			return scriptedResponse{text: "waiting for settled surface budget"}
 		},
 	}
 

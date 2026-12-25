@@ -322,7 +322,7 @@ func (s *AssetStore) CoverageEnabled(taskID int64) bool {
 
 // task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.
 const covTargetCTE = `
-scope_rows AS (
+scope_rows AS MATERIALIZED (
   SELECT ts.*
   FROM task_scope ts
   WHERE ts.task_id = $1
@@ -345,18 +345,11 @@ target AS (
   UNION
   SELECT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
-  FROM scope_rows ts JOIN assets a ON (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
-  WHERE ts.kind IN ('ip','cidr')
+  ` + contextIPMatch + `
   UNION
   SELECT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
-  FROM scope_rows ts JOIN assets a ON lower(regexp_replace(a.icp, '[[:space:]]+', '', 'g')) = ts.value
-  WHERE ts.kind='icp' AND COALESCE(a.icp,'') <> ''
-  UNION
-  SELECT a.id, a.type,
-         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
-  FROM scope_rows ts JOIN assets a ON lower(regexp_replace(a.app_icp, '[[:space:]]+', '', 'g')) = ts.value
-  WHERE ts.kind='icp' AND COALESCE(a.app_icp,'') <> ''
+  ` + contextICPMatch + `
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id

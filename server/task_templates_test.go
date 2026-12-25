@@ -16,7 +16,11 @@ import (
 
 func TestTaskTemplateHTTPCRUD(t *testing.T) {
 	m := newServerTestManager(t, t.TempDir())
-	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
 	token, err := signAdminJWTForTest(t, s)
@@ -46,7 +50,11 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 		t.Fatalf("create status=%d body=%v", code, created)
 	}
 	id := int64(created["id"].(float64))
-	t.Cleanup(func() { _, _ = m.pg.DeleteTaskTemplate(id) })
+	t.Cleanup(func() {
+		if _, err := m.pg.DeleteTaskTemplate(id); err != nil {
+			t.Errorf("cleanup: DeleteTaskTemplate: %v", err)
+		}
+	})
 
 	code, duplicate := do(http.MethodPost, "/api/task-templates", map[string]any{
 		"name": "  " + name + "  ", "description": "other", "goal": "other",
@@ -83,13 +91,21 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 
 func TestConversationPatchReturnsPinState(t *testing.T) {
 	m := newServerTestManager(t, t.TempDir())
-	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
 	conversation, err := m.pg.CreateConversation("mainagent", "pin through http", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.pg.DeleteConversation(conversation.ID) })
+	t.Cleanup(func() {
+		if err := m.pg.DeleteConversation(conversation.ID); err != nil {
+			t.Errorf("cleanup: DeleteConversation: %v", err)
+		}
+	})
 	token, err := signAdminJWTForTest(t, s)
 	if err != nil {
 		t.Fatal(err)

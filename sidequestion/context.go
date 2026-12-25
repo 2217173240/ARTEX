@@ -113,16 +113,27 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 			return "", ErrContextBudget
 		}
 		n := min(len(text), chunkBytes)
-		for n < len(text) && !utf8.RuneStart(text[n]) {
-			n--
-		}
-		part := text[:n]
-		req := llm.CompletionRequest{
-			System: []string{summaryInstruction}, MaxTokens: 2048,
-			Messages: []llm.Message{llm.UserText("[此前摘要]\n" + prior + "\n[新材料片段]\n" + part)},
-		}
-		if EstimateInputTokens(req)+req.MaxTokens+512 > b.window {
-			return "", ErrContextBudget
+		var req llm.CompletionRequest
+		for {
+			for n > 0 && n < len(text) && !utf8.RuneStart(text[n]) {
+				n--
+			}
+			if n <= 0 {
+				return "", ErrContextBudget
+			}
+			req = llm.CompletionRequest{
+				System: []string{summaryInstruction}, MaxTokens: 2048,
+				Messages: []llm.Message{llm.UserText("[此前摘要]\n" + prior + "\n[新材料片段]\n" + text[:n])},
+			}
+			over := EstimateInputTokens(req) + req.MaxTokens + 512 - b.window
+			if over <= 0 {
+				break
+			}
+			// The estimate rounds the overhead and the full request separately,
+			// so the chunk can be a few tokens too long: cut only those.
+			if n -= over * 3; n <= 0 {
+				return "", ErrContextBudget
+			}
 		}
 		b.calls++
 		msg, stop, usage, err := b.service.Provider.Complete(ctx, req)

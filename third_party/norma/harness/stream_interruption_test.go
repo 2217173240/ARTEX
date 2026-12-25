@@ -360,7 +360,7 @@ func TestStreamFailureCancelsWaitingApproval(t *testing.T) {
 	}
 	model := func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 		return func(y func(llm.StreamEvent, error) bool) {
-			for _, e := range []llm.StreamEvent{{Type: llm.SEToolUseStart, ToolID: "approval", ToolName: "probe"}, {Type: llm.SEToolInputJSON, Text: `{}`}, {Type: llm.SETextDelta, Text: "waiting"}} {
+			for _, e := range []llm.StreamEvent{{Type: llm.SEToolUseStart, ToolID: "approval", ToolName: "probe"}, {Type: llm.SEToolInputJSON, Text: `{}`}, {Type: llm.SEToolUseStop}} {
 				if !y(e, nil) {
 					return
 				}

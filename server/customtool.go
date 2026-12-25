@@ -171,7 +171,10 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req testToolReq
-	if err := decode(w, r, &req); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, defaultMaxJSONBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
 		writeJSONDecodeErrMsg(w, err, "无效的请求体")
 		return
 	}
@@ -280,8 +283,10 @@ func detectPython() string {
 // pythonInterpreter resolves the interpreter: user-set > stored auto-detect > live
 // detect. "" only when truly none found.
 func (s *Server) pythonInterpreter() string {
-	if v, ok, _ := s.m.pg.GetSetting(settingPythonInterp); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if v, ok, _ := s.m.pg.GetSetting(settingPythonInterp); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
 	}
 	return detectPython()
 }
@@ -353,7 +358,9 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 		var params map[string]any
 		if len(in) > 0 {
-			_ = json.Unmarshal(in, &params)
+			dec := json.NewDecoder(bytes.NewReader(in))
+			dec.UseNumber()
+			_ = dec.Decode(&params)
 		}
 		if params == nil {
 			params = map[string]any{}
@@ -422,7 +429,7 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 	cmd := renderCommandTemplate(spec.Command, params, shellQuoteArgv, shellQuote)
 	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
 	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
-	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
+	bashIn := commandToolBashInput(cmd, spec.TimeoutMs)
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
@@ -434,6 +441,18 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 	}
 	childContext.Env = processenv.ToolOverrides(childContext.Env)
 	return actool.NewBash().Call(ctx, bashIn, &childContext)
+}
+
+// commandToolBashInput is the Bash input a command tool runs on the host. Bash
+// applies its own 120s default when timeout_ms is absent, which would cut a
+// longer tool timeout short.
+func commandToolBashInput(cmd string, timeoutMs int) json.RawMessage {
+	args := map[string]any{"command": cmd}
+	if timeoutMs > 0 {
+		args["timeout_ms"] = timeoutMs
+	}
+	in, _ := json.Marshal(args)
+	return in
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------
@@ -448,7 +467,10 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if interp == "" {
 		return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
 	}
-	workDir := s.m.dir
+	workDir := ""
+	if s != nil && s.m != nil {
+		workDir = s.m.dir
+	}
 	var sessionEnv []string
 	if tc != nil {
 		if tc.WorkingDir != "" {
@@ -458,7 +480,11 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	}
 	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		msg := err.Error()
+		if strings.TrimSpace(body) != "" {
+			msg = actool.Capture(tc, body) + "\n" + msg
+		}
+		return actool.Errorf(msg), nil
 	}
 	return actool.Text(actool.Capture(tc, body)), nil
 }
@@ -515,13 +541,17 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // 参数 JSON 走 stdin
 	out, err := pythonCombinedOutput(runCtx, c)
-	body := string(out)
-	if runCtx.Err() == context.DeadlineExceeded {
-		body += "\n... [超时终止] ..."
-	} else if err != nil {
-		body += "\n[exit: " + err.Error() + "]"
+	if err != nil {
+		if runCtx.Err() == context.DeadlineExceeded {
+			return string(out), errors.New("... [超时终止] ...")
+		}
+		if errors.Is(err, exec.ErrWaitDelay) {
+			// Parent exited 0; a background descendant kept inherited pipes open past WaitDelay.
+			return string(out), nil
+		}
+		return string(out), fmt.Errorf("[exit: %w]", err)
 	}
-	return body, nil
+	return string(out), nil
 }
 
 // ---------- http:原生请求 + 代理 ----------
@@ -586,23 +616,83 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
-// httpToolHasSecrets reports whether an HTTP tool carries stored header values or
-// body content that must remain bound to a fixed origin.
+// httpToolHasSecrets reports whether an HTTP tool carries stored header values,
+// body content, or URL userinfo credentials that must remain bound to a fixed origin.
 func httpToolHasSecrets(spec httpExec) bool {
 	for _, v := range spec.Headers {
 		if strings.TrimSpace(v) != "" {
 			return true
 		}
 	}
-	return strings.TrimSpace(spec.Body) != ""
+	if strings.TrimSpace(spec.Body) != "" {
+		return true
+	}
+	return urlCarriesUserinfo(spec.URL)
+}
+
+// urlCarriesUserinfo reports whether the authority of a tool url names a user,
+// which is where a credential would sit: https://user:pass@host/. The authority
+// is read as text because a url template may carry a {param} in the host, which
+// url.Parse refuses, and such a template is allowed for a tool without stored
+// secrets.
+func urlCarriesUserinfo(raw string) bool {
+	_, rest, ok := urlAuthoritySplit(strings.TrimSpace(raw))
+	if !ok {
+		return false
+	}
+	authority := rest
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority = rest[:end]
+	}
+	return strings.Contains(authority, "@")
+}
+
+// isURLScheme reports whether s is a url scheme: a letter followed by letters,
+// digits, '+', '-' or '.'. A "://" that sits inside a path, query or fragment
+// ("{base}/v1?next=https://...") belongs to that text, not to a scheme.
+func isURLScheme(s string) bool {
+	// A template may stand in for the scheme itself: "{scheme}://svc:pw@host" is a
+	// url with an authority, and the credential in it has to be seen.
+	if len(s) > 1 && s[0] == '{' && s[len(s)-1] == '}' {
+		return true
+	}
+	if s == "" || !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '-' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// urlAuthoritySplit splits a url into the text before its authority and the
+// authority with everything after it. A network-path reference ("//host/path")
+// has no scheme and still carries an authority, which url.Parse also recognized.
+func urlAuthoritySplit(s string) (head, rest string, ok bool) {
+	// The leading "//" is checked first: a network-path url can carry a "://" of
+	// its own inside its query ("//svc:pw@host/v1?next=https://other"), and
+	// finding that one first would put the authority in the wrong place.
+	if strings.HasPrefix(s, "//") {
+		return "//", s[2:], true
+	}
+	if i := strings.Index(s, "://"); i >= 0 && isURLScheme(s[:i]) {
+		return s[:i+3], s[i+3:], true
+	}
+	return "", "", false
 }
 
 const errCustomToolInvalidProxy = "http 工具的代理 URL 无效，请使用 http://、https:// 或 socks5:// 并包含主机名"
 
-// validateHTTPToolExec refuses a secret-bearing HTTP tool whose url authority is
-// parameterized, as well as any HTTP tool carrying an invalid proxy URL. Stored
-// headers and body would otherwise follow the rendered host to any third party,
-// and an invalid proxy URL would fail or misroute at execution time.
+// validateHTTPToolExec refuses credentials embedded in URL userinfo, a
+// secret-bearing HTTP tool whose url authority is parameterized, as well as any
+// HTTP tool carrying an invalid proxy URL. Stored headers and body would
+// otherwise follow the rendered host to any third party, and an invalid proxy
+// URL would fail or misroute at execution time.
 func validateHTTPToolExec(raw json.RawMessage) error {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
@@ -610,6 +700,12 @@ func validateHTTPToolExec(raw json.RawMessage) error {
 	var spec httpExec
 	if json.Unmarshal(raw, &spec) != nil {
 		return errors.New("无效的 HTTP 工具配置")
+	}
+	// A credential in the url is shown in clear, follows a parameterized host
+	// to any third party, and makes https://api.example.com@evil.example look
+	// like the host it is not. Put credentials in a header instead.
+	if urlCarriesUserinfo(spec.URL) {
+		return errors.New("HTTP 工具 URL 不能包含 user:pass@ 凭据，请改用请求头（header）配置并固定到同一 Origin")
 	}
 	if p := strings.TrimSpace(spec.Proxy); p != "" {
 		if _, err := traffic.ValidateProxyURL(p); err != nil {
@@ -831,6 +927,14 @@ func scalarStr(v any) (string, bool) {
 		return x, true
 	case bool:
 		return fmt.Sprintf("%t", x), true
+	case json.Number:
+		// Integers keep every digit; 80.0 and 1e3 still render as 80 and 1000.
+		if strings.ContainsAny(x.String(), ".eE") {
+			if f, err := x.Float64(); err == nil {
+				return scalarStr(f)
+			}
+		}
+		return x.String(), true
 	case float64:
 		if x == float64(int64(x)) {
 			return fmt.Sprintf("%d", int64(x)), true

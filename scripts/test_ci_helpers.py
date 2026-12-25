@@ -264,11 +264,12 @@ class TestStructuralLessonsParity(unittest.TestCase):
         self.assertIn("PARTIAL_FALLBACK", sast_audit)
         self.assertIn("--strict-timeouts", sast_audit)
 
-        q_runner = re.search(r"macos-arm64-runner:\s*(\S+)", quality_yml)
+        native_macos_yml = (root / ".github/workflows/native-macos.yml").read_text(encoding="utf-8")
+        nm_runner = re.search(r"macos-arm64-runner:\s*(\S+)", native_macos_yml)
         r_runner = re.search(r"macos-arm64-runner:\s*(\S+)", release_yml)
-        self.assertIsNotNone(q_runner, "quality.yml must pin macos-arm64-runner")
+        self.assertIsNotNone(nm_runner, "native-macos.yml must pin macos-arm64-runner")
         self.assertIsNotNone(r_runner, "release.yml must pin macos-arm64-runner")
-        self.assertEqual(q_runner.group(1), r_runner.group(1), "release.yml and quality.yml macos-arm64-runner drifted")
+        self.assertEqual(nm_runner.group(1), r_runner.group(1), "release.yml and native-macos.yml macos-arm64-runner drifted")
 
         native_yml = (root / ".github/workflows/native-packages.yml").read_text(encoding="utf-8")
         msi_diag = re.search(r"Upload Windows MSI diagnostics[\s\S]*?name:\s*(\S+)", native_yml)
@@ -403,6 +404,108 @@ class TestStructuralLessonsParity(unittest.TestCase):
         self.assertIn("needs: frontend-ui", quality_yml)
         self.assertIn("--shards 5", quality_yml)
         self.assertIn("--split-package github.com/Autumn-27/artex/server=3", quality_yml)
+
+    def test_macos_ci_decoupling_and_release_contract(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        quality_yml = (root / ".github/workflows/quality.yml").read_text(encoding="utf-8")
+        native_yml = (root / ".github/workflows/native-packages.yml").read_text(encoding="utf-8")
+        release_yml = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        macos_path = root / ".github/workflows/native-macos.yml"
+        self.assertTrue(macos_path.is_file(), "standalone .github/workflows/native-macos.yml must exist")
+        macos_yml = macos_path.read_text(encoding="utf-8")
+
+        def job_block(text: str, name: str) -> str:
+            match = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:|\Z)", text)
+            self.assertIsNotNone(match, f"missing job '{name}'")
+            return match.group(1)
+
+        def assert_external_actions_pinned(text: str, label: str) -> None:
+            for ref in re.findall(r"(?m)^\s*(?:-\s+)?uses:\s*([^\s#]+)", text):
+                if ref.startswith("./"):
+                    continue
+                self.assertRegex(
+                    ref,
+                    r"^[^@]+@[0-9a-f]{40}$",
+                    f"{label}: external action {ref!r} must be pinned to a 40-char commit SHA",
+                )
+
+        # 1. Reusable native-packages.yml inputs and split jobs
+        self.assertRegex(native_yml, r"(?ms)include-linux-windows:.*?type:\s*boolean.*?default:\s*true")
+        self.assertRegex(native_yml, r"(?ms)include-macos:.*?type:\s*boolean.*?default:\s*true")
+
+        native_job = job_block(native_yml, "native")
+        self.assertIn("inputs.include-linux-windows", native_job)
+        for leg in (
+            "{ os: linux, arch: amd64, runner: ubuntu-24.04, channel: deb }",
+            "{ os: linux, arch: arm64, runner: ubuntu-24.04-arm, channel: deb }",
+            "{ os: windows, arch: amd64, runner: windows-2022, channel: msi }",
+            "{ os: windows, arch: arm64, runner: windows-11-arm, channel: msi }",
+        ):
+            self.assertIn(leg, native_job)
+        self.assertNotIn("os: darwin", native_job)
+
+        cross_job = job_block(native_yml, "darwin-cross-compile")
+        self.assertIn("!inputs.include-macos", cross_job)
+        self.assertIn("runs-on: ubuntu-24.04", cross_job)
+        self.assertIn('CGO_ENABLED: "0"', cross_job)
+        self.assertIn("for arch in amd64 arm64", cross_job)
+        self.assertIn("GOOS=darwin", cross_job)
+        self.assertIn("go build -tags embedui", cross_job)
+        self.assertIn("go build -trimpath", cross_job)
+        self.assertIn("go test -c -o /dev/null", cross_job)
+        for pkg in ("./server", "./evidence", "./agent", "./selfupdate", "./internal/processenv"):
+            self.assertIn(pkg, cross_job)
+        self.assertIn("go test -tags embedui -c -o /dev/null ./server", cross_job)
+
+        macos_job = job_block(native_yml, "native-macos")
+        self.assertIn("inputs.include-macos", macos_job)
+        self.assertIn("{ os: darwin, arch: amd64, runner: macos-15-intel, channel: pkg }", macos_job)
+        self.assertIn('{ os: darwin, arch: arm64, runner: "${{ inputs.macos-arm64-runner }}", channel: pkg }', macos_job)
+        for token in (
+            "scripts/package-macos.sh",
+            "pkgutil --expand-full",
+            "sudo installer -pkg",
+            "lipo -archs",
+            "scripts/native-smoke.py",
+            "name: ${{ inputs.artifact-prefix }}-darwin-${{ matrix.arch }}",
+        ):
+            self.assertIn(token, macos_job)
+        assert_external_actions_pinned(native_yml, "native-packages.yml")
+
+        # 2. PR quality.yml runs Linux/Windows + Darwin dual-arch cross-compile and keeps strict aggregator
+        quality_native = job_block(quality_yml, "native")
+        self.assertIn("uses: ./.github/workflows/native-packages.yml", quality_native)
+        self.assertIn("include-macos: false", quality_native)
+        quality_agg = job_block(quality_yml, "quality")
+        self.assertIn('NATIVE_RESULT: ${{ needs.native.result }}', quality_agg)
+        self.assertIn('"$NATIVE_RESULT"', quality_agg)
+        self.assertNotIn("|| true", quality_agg)
+
+        # 3. release.yml mandates real dual-arch macOS .pkg validation
+        release_native = job_block(release_yml, "native")
+        self.assertIn("uses: ./.github/workflows/native-packages.yml", release_native)
+        self.assertIn("include-macos: true", release_native)
+        self.assertIn("macos-arm64-runner: macos-15", release_native)
+        release_draft = job_block(release_yml, "release-draft")
+        self.assertIn("needs: [prepare, binaries, native]", release_draft)
+
+        # 4. Standalone non-blocking native-macos.yml invariants
+        self.assertRegex(macos_yml, r"(?m)^name:\s*native-macos\s*$")
+        for trigger in ("pull_request:", "push:", "branches: [main]", "schedule:", "cron:", "workflow_dispatch:"):
+            self.assertIn(trigger, macos_yml)
+        self.assertNotIn("paths-ignore:", macos_yml)
+        self.assertNotIn("AGENTS.md", macos_yml)
+        for path_entry in ("- '**'", "- '!README.md'", "- '!CONTRIBUTING.md'", "- '!docs/**/*.md'", "- docs/code-standards.md", "- docs/contracts/**"):
+            self.assertIn(path_entry, macos_yml)
+        self.assertIn("concurrency:", macos_yml)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", macos_yml)
+        macos_call = job_block(macos_yml, "native-macos")
+        self.assertIn("uses: ./.github/workflows/native-packages.yml", macos_call)
+        self.assertIn("include-linux-windows: false", macos_call)
+        self.assertIn("include-macos: true", macos_call)
+        self.assertIn("macos-arm64-runner: macos-15", macos_call)
+        assert_external_actions_pinned(macos_yml, "native-macos.yml")
+        self.assertEqual(gate_integrity._check_workflow_ignore_negations(macos_path, root), [])
 
     def test_makefile_strict_test_go_and_magpie_targets(self):
         root = pathlib.Path(__file__).resolve().parents[1]

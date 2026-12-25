@@ -15,10 +15,21 @@ on:
         description: Runner for native macOS ARM64 validation
         type: string
         default: macos-15
+      include-linux-windows:
+        description: Run native Linux and Windows package builds and lifecycle validation
+        required: false
+        type: boolean
+        default: true
+      include-macos:
+        description: Run native macOS PKG builds and installation validation on GitHub-hosted macOS runners
+        required: false
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
   native:
+    if: ${{ inputs.include-linux-windows }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -26,8 +37,6 @@ jobs:
         include:
           - { os: linux, arch: amd64, runner: ubuntu-24.04, channel: deb }
           - { os: linux, arch: arm64, runner: ubuntu-24.04-arm, channel: deb }
-          - { os: darwin, arch: amd64, runner: macos-15-intel, channel: pkg }
-          - { os: darwin, arch: arm64, runner: "${{ inputs.macos-arm64-runner }}", channel: pkg }
           - { os: windows, arch: amd64, runner: windows-2022, channel: msi }
           - { os: windows, arch: arm64, runner: windows-11-arm, channel: msi }
     runs-on: ${{ matrix.runner }}
@@ -225,39 +234,6 @@ jobs:
             failed=1
           fi
           exit "$failed"
-      - name: Package and validate unsigned PKG installation
-        if: matrix.os == 'darwin'
-        env:
-          VERSION: ${{ inputs.version }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          bash scripts/package-macos.sh --binary dist/artex --version "$VERSION" --arch "$ARCH" --outdir dist &
-          cur_pkg_pid=$!
-          bash scripts/package-macos.sh --binary dist/artex --version 0.0.0 --arch "$ARCH" --outdir previous &
-          prev_pkg_pid=$!
-          failed=0
-          wait "$cur_pkg_pid" || failed=1
-          wait "$prev_pkg_pid" || failed=1
-          test "$failed" -eq 0
-          package="dist/artex-$VERSION-darwin-$ARCH.pkg"
-          pkgutil --expand-full "$package" "$RUNNER_TEMP/pkg-expanded"
-          grep -q 'io.github.2217173240.artex' "$RUNNER_TEMP/pkg-expanded/Distribution"
-          test ! -e /Applications/ARTEX.app
-          sentinel="$HOME/Library/Application Support/ARTEX/native-ci-preserve"
-          mkdir -p "$(dirname "$sentinel")"
-          echo preserve > "$sentinel"
-          sudo installer -pkg "previous/artex-0.0.0-darwin-$ARCH.pkg" -target /
-          sudo installer -pkg "$package" -target /
-          expected=x86_64; if [ "$ARCH" = arm64 ]; then expected=arm64; fi
-          test "$(lipo -archs /Applications/ARTEX.app/Contents/MacOS/artex)" = "$expected"
-          test -f /Applications/ARTEX.app/Contents/Resources/skills/api-recon/SKILL.md
-          test -s /Applications/ARTEX.app/Contents/Resources/THIRD-PARTY-NOTICES.txt
-          python3 scripts/native-smoke.py /Applications/ARTEX.app/Contents/MacOS/artex
-          sudo rm -rf /Applications/ARTEX.app
-          sudo pkgutil --forget io.github.2217173240.artex
-          grep -Fx preserve "$sentinel"
-          rm "$sentinel"
       - name: Restore pinned WiX 4.0.6 cache
         if: matrix.os == 'windows'
         id: wix-cache
@@ -372,6 +348,178 @@ jobs:
           path: |
             dist/*.deb
             dist/*.rpm
-            dist/*.pkg
             dist/*.msi
+          if-no-files-found: error
+
+  darwin-cross-compile:
+    if: ${{ !inputs.include-macos }}
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    env:
+      GOFLAGS: -trimpath
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            third_party/go-mitmproxy/go.mod
+            third_party/go-mitmproxy/go.sum
+            third_party/norma/go.mod
+            third_party/norma/go.sum
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.frontend-artifact }}
+          path: server/webui/dist
+      - name: Cross-compile Darwin amd64 and arm64 binaries and native test suites
+        env:
+          CGO_ENABLED: "0"
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            echo "=== Cross-compiling darwin/$arch ==="
+            GOOS=darwin GOARCH="$arch" go build -tags embedui -trimpath \
+              -ldflags "-s -w -X main.version=$VERSION -X github.com/Autumn-27/artex/distribution.BuildChannel=pkg" \
+              -o "$RUNNER_TEMP/artex-darwin-$arch-embed" ./cmd/artex
+            GOOS=darwin GOARCH="$arch" go build -trimpath \
+              -o "$RUNNER_TEMP/artex-darwin-$arch" ./cmd/artex
+            for pkg in ./server ./evidence ./agent ./selfupdate ./internal/processenv; do
+              GOOS=darwin GOARCH="$arch" go test -c -o /dev/null "$pkg"
+            done
+            GOOS=darwin GOARCH="$arch" go test -tags embedui -c -o /dev/null ./server
+          done
+
+  native-macos:
+    if: ${{ inputs.include-macos }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: darwin, arch: amd64, runner: macos-15-intel, channel: pkg }
+          - { os: darwin, arch: arm64, runner: "${{ inputs.macos-arm64-runner }}", channel: pkg }
+    runs-on: ${{ matrix.runner }}
+    env:
+      GOFLAGS: -trimpath
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            third_party/go-mitmproxy/go.mod
+            third_party/go-mitmproxy/go.sum
+            third_party/norma/go.mod
+            third_party/norma/go.sum
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.frontend-artifact }}
+          path: server/webui/dist
+      - name: Build native executables and smoke test
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -tags embedui -trimpath -ldflags "-s -w -X main.version=$VERSION -X github.com/Autumn-27/artex/distribution.BuildChannel=$CHANNEL" -o dist/artex ./cmd/artex
+          python3 scripts/native-smoke.py dist/artex &
+          smoke_pid=$!
+          go build -trimpath -o "$RUNNER_TEMP/artex-native-$GOOS-$GOARCH" ./cmd/artex &
+          nonembed_pid=$!
+          failed=0
+          wait "$smoke_pid" || failed=1
+          wait "$nonembed_pid" || failed=1
+          exit "$failed"
+      - name: Native credential, updater, process, and tool-environment regressions
+        env:
+          CGO_ENABLED: "0"
+          ARTEX_CONFIG: ""
+          ARTEX_PG_DSN: ""
+          ARTEX_REVIEW_LIVE_CONFIG: ""
+          OPENAI_API_KEY: ""
+          ANTHROPIC_API_KEY: ""
+          ARTEX_LLM_PROVIDER: ""
+          ARTEX_LLM_BASE_URL: ""
+          ARTEX_LLM_MODEL: ""
+          ARTEX_LLM_PROXY: ""
+        run: |
+          set -euo pipefail
+          ARTEX_TEST_PYTHON=$(python3 -c 'import sys; assert sys.version_info.major == 3; print(sys.executable)')
+          export ARTEX_TEST_PYTHON
+          tmp="$(mktemp -d "${RUNNER_TEMP}/native-tests.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          go test -timeout 180s -count=1 ./selfupdate ./internal/processenv >"$tmp/selfupdate.log" 2>&1 &
+          selfupdate_pid=$!
+          failed=0
+          go test -timeout 120s -count=1 ./server -run '^Test(AuthState|SetupTokenFile|JWTKeyConcurrentCreation|PrepareAuthSetup|AuthInitRequiresOwnership|AdminSessionsRequire|WorkspaceRejectsEscapingSymlinks|WorkspaceNormalFlowsAndRelativeSymlinks|WorkspaceReadSizeAndBinaryLimits|ChatUploadConcurrentNamesDoNotClobber|SkillPath|ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)' || failed=1
+          go test -timeout 60s -v -count=1 ./evidence -run '^TestEvidenceNative' || failed=1
+          go test -timeout 60s -count=1 ./agent -run '^Test(ProxyEnv|ExecutableToolEnvironment|CustomToolEnvironment|StdioMCPEnvironment|RemoteMCPHeaders|PythonLifecycle)' || failed=1
+          go test -tags embedui -timeout 60s -v -count=1 ./server -run '^TestWebUI' || failed=1
+          if wait "$selfupdate_pid"; then
+            echo "=== PASS: selfupdate-processenv ==="
+            cat "$tmp/selfupdate.log"
+          else
+            echo "=== FAIL: selfupdate-processenv ===" >&2
+            cat "$tmp/selfupdate.log" >&2
+            failed=1
+          fi
+          exit "$failed"
+      - name: Package and validate unsigned PKG installation
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-macos.sh --binary dist/artex --version "$VERSION" --arch "$ARCH" --outdir dist &
+          cur_pkg_pid=$!
+          bash scripts/package-macos.sh --binary dist/artex --version 0.0.0 --arch "$ARCH" --outdir previous &
+          prev_pkg_pid=$!
+          failed=0
+          wait "$cur_pkg_pid" || failed=1
+          wait "$prev_pkg_pid" || failed=1
+          test "$failed" -eq 0
+          package="dist/artex-$VERSION-darwin-$ARCH.pkg"
+          pkgutil --expand-full "$package" "$RUNNER_TEMP/pkg-expanded"
+          grep -q 'io.github.2217173240.artex' "$RUNNER_TEMP/pkg-expanded/Distribution"
+          test ! -e /Applications/ARTEX.app
+          sentinel="$HOME/Library/Application Support/ARTEX/native-ci-preserve"
+          mkdir -p "$(dirname "$sentinel")"
+          echo preserve > "$sentinel"
+          sudo installer -pkg "previous/artex-0.0.0-darwin-$ARCH.pkg" -target /
+          sudo installer -pkg "$package" -target /
+          expected=x86_64; if [ "$ARCH" = arm64 ]; then expected=arm64; fi
+          test "$(lipo -archs /Applications/ARTEX.app/Contents/MacOS/artex)" = "$expected"
+          test -f /Applications/ARTEX.app/Contents/Resources/skills/api-recon/SKILL.md
+          test -s /Applications/ARTEX.app/Contents/Resources/THIRD-PARTY-NOTICES.txt
+          python3 scripts/native-smoke.py /Applications/ARTEX.app/Contents/MacOS/artex
+          sudo rm -rf /Applications/ARTEX.app
+          sudo pkgutil --forget io.github.2217173240.artex
+          grep -Fx preserve "$sentinel"
+          rm "$sentinel"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-darwin-${{ matrix.arch }}
+          path: |
+            dist/*.pkg
           if-no-files-found: error

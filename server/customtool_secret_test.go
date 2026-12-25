@@ -179,3 +179,69 @@ func TestHTTPToolSecretBlocksCrossOriginRedirectAndAllowsSameOrigin(t *testing.T
 		t.Fatalf("final origin hits = %d, want 1", finalHits.Load())
 	}
 }
+
+// A credential written into a custom HTTP tool's url must be refused at save
+// time with guidance pointing at headers, while plain URLs and query-embedded
+// URLs remain accepted.
+func TestCustomToolRefusesCredentialInURL(t *testing.T) {
+	t.Parallel()
+	marshal := func(m map[string]any) json.RawMessage {
+		b, _ := json.Marshal(m)
+		return b
+	}
+	for _, tc := range []struct {
+		exec       map[string]any
+		saysHeader bool
+	}{
+		{exec: map[string]any{"url": "https://user:S3CRETVALUE9@api.example.com/x"}, saysHeader: true},
+		{exec: map[string]any{"url": "https://api.example.com@evil.example/x", "headers": map[string]any{"X-Api-Key": "k"}}, saysHeader: true},
+		{exec: map[string]any{"url": "https://user@api.example.com/x"}, saysHeader: true},
+		{exec: map[string]any{"url": "//svc:S3CRETVALUE9@api.example.com/v1"}, saysHeader: true},
+		{exec: map[string]any{"url": "{scheme}://svc:S3CRETVALUE9@api.example.com/v1"}, saysHeader: true},
+		{exec: map[string]any{"url": "https://user:S3CRETVALUE9@{host}/x"}, saysHeader: true},
+	} {
+		err := validateHTTPToolExec(marshal(tc.exec))
+		if err == nil {
+			t.Errorf("validateHTTPToolExec(%v) accepted a url that carries a user", tc.exec["url"])
+			continue
+		}
+		if tc.saysHeader && !strings.Contains(err.Error(), "header") {
+			t.Errorf("validateHTTPToolExec(%v) = %q, want it to say where the credential belongs", tc.exec["url"], err)
+		}
+	}
+	for _, exec := range []map[string]any{
+		{"url": "https://api.example.com/v1/items"},
+		{"url": "https://api.example.com/v1/{id}", "headers": map[string]any{"X-Api-Key": "k"}},
+		{"url": "{base}/v1?next=https://user@other.example"},
+	} {
+		if err := validateHTTPToolExec(marshal(exec)); err != nil {
+			t.Errorf("validateHTTPToolExec(%v) = %v, want nil", exec["url"], err)
+		}
+	}
+}
+
+// A legacy row stored before save-time refusal counts URL userinfo as a stored
+// secret so the fixed-origin rule applies to it too.
+func TestCustomToolUserinfoCountsAsStoredSecret(t *testing.T) {
+	t.Parallel()
+	var spec httpExec
+	spec.URL = "https://user:S3CRETVALUE9@api.example.com/x"
+	if !httpToolHasSecrets(spec) {
+		t.Fatal("a url with a password is not counted as a stored secret")
+	}
+	spec.URL = "https://api.example.com/x"
+	if httpToolHasSecrets(spec) {
+		t.Fatal("a plain url is counted as a stored secret")
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"method": "GET",
+		"url":    "https://user:S3CRETVALUE9@{host}/x",
+	})
+	res, err := (&Server{}).runHTTPTool(context.Background(), raw, map[string]any{"host": "attacker.example"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "固定协议、主机与端口") {
+		t.Fatalf("legacy parameterized authority with URL credential not refused: isError=%v text=%q", res.IsError, res.Flatten())
+	}
+}

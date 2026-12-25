@@ -515,6 +515,8 @@ export default function SkillsPage() {
     }
     const c = creatingRef.current;
     const name = newEntryRef.current.trim();
+    creatingRef.current = null;
+    newEntryRef.current = "";
     setCreating(null);
     setNewEntryName("");
     if (!c || !name) return;
@@ -539,6 +541,8 @@ export default function SkillsPage() {
 
   function cancelCreate() {
     cancelRef.current = true;
+    creatingRef.current = null;
+    newEntryRef.current = "";
     setCreating(null);
     setNewEntryName("");
   }

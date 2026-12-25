@@ -189,11 +189,31 @@ func verifyJWT(tokenStr string, key []byte) bool {
 	return ok
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token HttpOnly cookie. Tokens in URLs are deliberately not accepted.
+// parseBearerHeader parses an RFC 7235 Authorization: Bearer header with
+// case-insensitive scheme matching. It returns isBearer=true whenever the
+// Bearer scheme was explicitly supplied (even with an empty token) so callers
+// can avoid silently falling back to a browser session cookie.
+func parseBearerHeader(header string) (token string, isBearer bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return "", false
+	}
+	scheme, rest, ok := strings.Cut(trimmed, " ")
+	if !ok {
+		return "", strings.EqualFold(trimmed, "Bearer")
+	}
+	if !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
+}
+
+// extractToken reads the JWT from Authorization: Bearer header, or falls back
+// to the artex_token HttpOnly cookie when no explicit Bearer header is present.
+// Tokens in URLs are deliberately not accepted.
 func extractToken(r *http.Request) string {
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimPrefix(h, "Bearer ")
+	if tok, isBearer := parseBearerHeader(r.Header.Get("Authorization")); isBearer {
+		return tok
 	}
 	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
 		return c.Value
@@ -426,10 +446,37 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
+// parseOriginHeader validates a browser Origin header strictly: http(s) scheme,
+// non-empty host, and no userinfo, path, query, or fragment components.
+func parseOriginHeader(raw string) (*url.URL, bool) {
+	o, err := url.Parse(raw)
+	if err != nil || (o.Scheme != "http" && o.Scheme != "https") || o.Hostname() == "" {
+		return nil, false
+	}
+	if o.User != nil || o.Opaque != "" || o.Path != "" || o.ForceQuery || o.RawQuery != "" || o.Fragment != "" || strings.Contains(raw, "#") {
+		return nil, false
+	}
+	return o, true
+}
+
+// hostWithPort normalizes host to lowercase host:port with default port filled
+// from scheme, using net.JoinHostPort so IPv6 literals stay bracketed.
+func hostWithPort(host, scheme string) string {
+	u := url.URL{Host: host}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if scheme == "https" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+}
+
 // Allow same origin and the documented same-host local/LAN development ports.
 func allowedBrowserOrigin(r *http.Request, origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+	u, ok := parseOriginHeader(origin)
+	if !ok {
 		return false
 	}
 	scheme := "http"
@@ -442,17 +489,27 @@ func allowedBrowserOrigin(r *http.Request, origin string) bool {
 			host = forwarded
 		}
 	}
-	if u.Scheme == scheme && u.Host == host {
+	target, ok := parseOriginHeader(scheme + "://" + host)
+	if !ok {
+		return false
+	}
+	if u.Scheme == scheme && hostWithPort(u.Host, u.Scheme) == hostWithPort(target.Host, scheme) {
 		return true
 	}
-	backend, err := url.Parse("http://" + r.Host)
+	backend, ok := parseOriginHeader("http://" + r.Host)
+	if !ok {
+		return false
+	}
 	ip := net.ParseIP(u.Hostname())
-	local := u.Hostname() == "localhost" || ip.IsLoopback() || ip.IsPrivate()
+	local := strings.EqualFold(u.Hostname(), "localhost") || ip.IsLoopback() || ip.IsPrivate()
 	devPort := u.Port() == "3000" || u.Port() == "5173"
-	return err == nil && local && scheme == "http" && u.Scheme == "http" && backend.Port() == "8787" && devPort && u.Hostname() == backend.Hostname()
+	return local && scheme == "http" && u.Scheme == "http" && backend.Port() == "8787" && devPort && strings.EqualFold(u.Hostname(), backend.Hostname())
 }
 func allowBrowserMutation(r *http.Request) bool {
-	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" || strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" {
+		return true
+	}
+	if tok, _ := parseBearerHeader(r.Header.Get("Authorization")); tok != "" {
 		return true
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {

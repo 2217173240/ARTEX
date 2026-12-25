@@ -95,6 +95,11 @@ func (c dingTalkChannel) Send(ctx context.Context, cfg map[string]any, m Message
 		return 0, errors.New("无法解析钉钉响应")
 	}
 	if res.ErrCode != 0 {
+		// 410100、130101 是限流，-1 是系统繁忙：同一条消息稍后可成功，保持可重试。
+		switch res.ErrCode {
+		case 410100, 130101, -1:
+			return 0, fmt.Errorf("钉钉临时错误 %d", res.ErrCode)
+		}
 		// 301000 是签名校验失败、310000 是关键词不匹配——都是配置错误，
 		// 重试不会自愈。
 		return 0, Permanent(fmt.Errorf("钉钉返回错误 %d", res.ErrCode))
