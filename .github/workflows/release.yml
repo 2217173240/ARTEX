@@ -164,6 +164,7 @@ jobs:
       version: ${{ needs.prepare.outputs.version }}
       artifact-prefix: pkg-native
       macos-arm64-runner: macos-15
+      include-macos: true
 
   # ③ 汇总全部便携包和原生安装包 → 创建 GitHub Release
   release-draft:

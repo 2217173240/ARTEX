@@ -701,7 +701,7 @@ func ensureBlobBucketDir(root, hash string) (string, error) {
 	dir := root
 	for _, component := range []string{"_blobs", "sha256", hash[:2]} {
 		dir = filepath.Join(dir, component)
-		if err := os.Mkdir(dir, 0o755); err != nil && !os.IsExist(err) {
+		if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
 			return "", err
 		}
 		info, err := os.Lstat(dir)

@@ -83,7 +83,16 @@ func TestToolStreamBufferLegacySignatureBoundary(t *testing.T) {
 			t.Fatalf("signature/input closed call: %+v", ready)
 		}
 	}
-	ready := b.add(llm.StreamEvent{Type: llm.SETextDelta, Text: "after"})
+	// Interleaved text/thinking deltas must not finalize the legacy call.
+	for _, event := range []llm.StreamEvent{
+		{Type: llm.SETextDelta, Text: "\n\n"},
+		{Type: llm.SEThinkingDelta, Text: "aside"},
+	} {
+		if ready := b.add(event); ready != nil {
+			t.Fatalf("interleaved %s closed legacy call: %+v", event.Type, ready)
+		}
+	}
+	ready := b.add(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"})
 	if ready == nil || string(ready.Input) != `{"value":1}` || ready.ThoughtSignature != "signature" {
 		t.Fatalf("legacy boundary block=%+v", ready)
 	}
@@ -143,7 +152,7 @@ func TestToolStreamBufferPreservesMalformedDispatchInput(t *testing.T) {
 			}
 			var dispatched []llm.ContentBlock
 			if index == nil {
-				block := b.add(llm.StreamEvent{Type: llm.SETextDelta, Text: "boundary"})
+				block := b.add(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"})
 				if block == nil {
 					t.Fatal("legacy boundary did not release input")
 				}

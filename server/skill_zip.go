@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/text/cases"
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
@@ -110,9 +112,60 @@ func zipEntryName(f *zip.File) string {
 	return f.Name
 }
 
+// zipNameKey computes the filesystem identity of an archive entry path:
+// case-folded (using a local Caser since cases.Caser is not safe to share
+// across goroutines) and stripped of trailing dots and spaces that Windows
+// silently drops, so "a" and "a. " collide here before extraction.
+func zipNameKey(name string) string {
+	segs := strings.Split(path.Clean(name), "/")
+	for i, seg := range segs {
+		segs[i] = strings.TrimRight(seg, ". ")
+	}
+	return cases.Fold().String(strings.Join(segs, "/"))
+}
+
+// checkSkillZipBounds validates archive entry count, per-entry and cumulative
+// declared uncompressed sizes, path safety, and case-folded / Windows-equivalent
+// duplicate paths before extraction begins.
+func checkSkillZipBounds(entries []skillZipEntry) error {
+	if len(entries) > maxSkillEntries {
+		return fmt.Errorf("压缩包包含 %d 个文件，超过上限 %d", len(entries), maxSkillEntries)
+	}
+	var total uint64
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if e.f.UncompressedSize64 > maxSkillFileBytes {
+			return fmt.Errorf("压缩包条目 %q 声明解压大小为 %d 字节，超过单文件上限 %d",
+				e.name, e.f.UncompressedSize64, maxSkillFileBytes)
+		}
+		total += e.f.UncompressedSize64
+		if total > maxSkillTotalBytes {
+			return fmt.Errorf("压缩包声明解压总大小超过上限 %d 字节", maxSkillTotalBytes)
+		}
+		slashed := strings.ReplaceAll(e.name, "\\", "/")
+		if slashed == "" || strings.HasPrefix(slashed, "/") || filepath.IsAbs(slashed) {
+			return fmt.Errorf("压缩包条目 %q 包含非法路径", e.name)
+		}
+		for _, seg := range strings.Split(slashed, "/") {
+			if seg == ".." {
+				return fmt.Errorf("压缩包条目 %q 包含非法路径", e.name)
+			}
+		}
+		key := zipNameKey(slashed)
+		if seen[key] {
+			return fmt.Errorf("压缩包包含重复路径 %q", e.name)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
 // checkSkillZipMethods rejects archives we cannot extract, naming the offending
 // entry and method instead of letting f.Open() fail with an opaque English error.
 func checkSkillZipMethods(entries []skillZipEntry) error {
+	if err := checkSkillZipBounds(entries); err != nil {
+		return err
+	}
 	for _, e := range entries {
 		if e.f.Flags&0x1 != 0 || e.f.Method == zipMethodAES {
 			return fmt.Errorf("压缩包已加密(%s)，请上传未加密的 zip", e.name)

@@ -932,7 +932,7 @@ func (s *ExplorationStore) listByKindPageFiltered(kind string, before int64, lim
 	where := `exploration_id=$1 AND kind=$2 AND ($3 <= 0 OR id < $3)`
 	args := []any{s.expID, kind, before}
 	if q != "" {
-		args = append(args, "%"+q+"%")
+		args = append(args, likeContains(q))
 		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
 	}
 	args = append(args, limit+1)
@@ -951,7 +951,7 @@ func (s *ExplorationStore) countByKindFiltered(kind, q string) (int, error) {
 	where := `exploration_id=$1 AND kind=$2`
 	args := []any{s.expID, kind}
 	if q != "" {
-		args = append(args, "%"+q+"%")
+		args = append(args, likeContains(q))
 		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
 	}
 	var n int
@@ -1044,9 +1044,11 @@ func (s *ExplorationStore) NodesPage(f NodeFilter, page, size int) ([]*Node, int
 	addIn("kind", f.Kinds)
 	addIn("state", f.States)
 	if q := strings.TrimSpace(f.Query); q != "" {
-		args = append(args, "%"+q+"%")
-		mark := "$" + fmt.Sprint(len(args))
-		ors := []string{"payload::text ILIKE " + mark, "COALESCE(origin,'') ILIKE " + mark}
+		args = append(args, likeContainsJSON(q), likeContains(q))
+		ors := []string{
+			"payload::text ILIKE ANY($" + fmt.Sprint(len(args)-1) + "::text[])",
+			"COALESCE(origin,'') ILIKE $" + fmt.Sprint(len(args)),
+		}
 		// 纯数字(或 UI 里带 # 前缀的形式,如「#41」)当作节点 id 精确匹配,方便直接定位某个节点。
 		if idStr := strings.TrimPrefix(q, "#"); idStr != "" {
 			if id, err := strconv.ParseInt(idStr, 10, 64); err == nil {
@@ -1538,7 +1540,17 @@ func (s *ExplorationStore) TokenTotal() (TokenUsage, error) {
 // Persisted (unlike Engine.LastActivity's in-memory map), so it survives restarts
 // and gives终态任务 a stable "ran until" time for computing run duration.
 func (d *DB) LastActivityAll() (map[int64]int64, error) {
-	rows, err := d.Query(`SELECT exploration_id, EXTRACT(EPOCH FROM MAX(created_at))::bigint FROM activity GROUP BY exploration_id`)
+	// Probe each exploration through idx_act_latest(exploration_id, created_at DESC)
+	// instead of scanning and grouping the entire activity table.
+	rows, err := d.Query(`SELECT e.id, EXTRACT(EPOCH FROM a.created_at)::bigint
+FROM explorations e
+JOIN LATERAL (
+    SELECT created_at
+    FROM activity
+    WHERE exploration_id = e.id
+    ORDER BY created_at DESC
+    LIMIT 1
+) a ON true`)
 	if err != nil {
 		return nil, err
 	}
@@ -2037,15 +2049,11 @@ func (s *ExplorationStore) ActivityTraceForTerminalIntent(nodeID int64, limit in
 // (case-insensitive), returning summaries only. nodeID != nil scopes to one work;
 // nil searches across ALL works (node_id IS NOT NULL — planner/main steps have no
 // node_id, so this cleanly means "worker traces"). thinking/usage rows dropped.
-func escapeLikePattern(q string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
-}
-
 func (s *ExplorationStore) ActivityTraceSearch(nodeID *int64, q string, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + escapeLikePattern(q) + "%"
+	like := likeContains(q)
 	var rows *sql.Rows
 	var err error
 	if nodeID != nil {
@@ -2070,7 +2078,7 @@ func (s *ExplorationStore) ActivityTraceSearchForTerminalIntent(nodeID int64, q 
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + escapeLikePattern(q) + "%"
+	like := likeContains(q)
 	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
 	FROM activity a
 	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
@@ -2092,7 +2100,7 @@ func (s *ExplorationStore) ActivityTraceSearchTerminalIntents(q string, limit in
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + escapeLikePattern(q) + "%"
+	like := likeContains(q)
 	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
 	FROM activity a
 	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
@@ -2166,7 +2174,7 @@ func (s *ExplorationStore) ActivityTraceSearchExcluding(excludeNodeID int64, q s
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + escapeLikePattern(q) + "%"
+	like := likeContains(q)
 	rows, err := s.db.Query(`SELECT `+traceCols+`
 FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND node_id <> $2
 AND kind NOT IN ('thinking','usage')

@@ -11,9 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -75,7 +79,11 @@ func TestScalarStr(t *testing.T) {
 		{true, "true", true},
 		{float64(80), "80", true},   // integer-valued float → no decimal
 		{float64(1.5), "1.5", true}, // real float
-		{[]any{1, 2}, "", false},    // array → not scalar
+		{json.Number("9007199254740993"), "9007199254740993", true},
+		{json.Number("80.0"), "80", true},
+		{json.Number("1e3"), "1000", true},
+		{json.Number("1.50"), "1.5", true},
+		{[]any{1, 2}, "", false}, // array → not scalar
 		{map[string]any{}, "", false},
 	}
 	for _, c := range cases {
@@ -442,5 +450,137 @@ func TestExecPythonIgnoresPlantedWorkspaceModule(t *testing.T) {
 	}
 	if !strings.Contains(out, "ok=clean") {
 		t.Fatalf("expected stdlib json output ok=clean, got:\n%s", out)
+	}
+}
+
+// A numeric tool parameter must reach the rendered request as the number the
+// model sent: integers above 2^53 must not be rounded and large integers must
+// not be printed in exponent notation.
+func TestCustomToolRendersNumericParamsVerbatim(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL + "/item?id={id}"})
+	tool := (&Server{}).buildCustomTool(&db.Tool{
+		Key:    "get_item",
+		Kind:   "http",
+		Exec:   execRaw,
+		Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer"}}}`),
+	})
+
+	for _, id := range []string{"9007199254740993", "1234567890123456789", "100000000000000000000000"} {
+		res, err := tool.Call(context.Background(), json.RawMessage(`{"id":`+id+`}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("id %s: call failed: %v %s", id, err, res.Flatten())
+		}
+		mu.Lock()
+		q := gotQuery
+		mu.Unlock()
+		if q != "id="+id {
+			t.Errorf("id %s rendered as %q, want %q", id, q, "id="+id)
+		}
+	}
+}
+
+func TestCustomToolRendersScalarParams(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL + "/item?id={id}"})
+	tool := (&Server{}).buildCustomTool(&db.Tool{
+		Key:    "get_item",
+		Kind:   "http",
+		Exec:   execRaw,
+		Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`),
+	})
+
+	cases := []struct{ input, want string }{
+		{`{"id":42}`, "id=42"},
+		{`{"id":1.5}`, "id=1.5"},
+		{`{"id":80.0}`, "id=80"},
+		{`{"id":true}`, "id=true"},
+		{`{"id":"hello"}`, "id=hello"},
+	}
+	for _, c := range cases {
+		res, err := tool.Call(context.Background(), json.RawMessage(c.input), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("%s: call failed: %v %s", c.input, err, res.Flatten())
+		}
+		mu.Lock()
+		q := gotQuery
+		mu.Unlock()
+		if q != c.want {
+			t.Errorf("%s rendered as %q, want %q", c.input, q, c.want)
+		}
+	}
+}
+
+// Bash stops a command after 120s unless its input names a timeout_ms, so a
+// command tool's own timeout has to be passed on to it.
+func TestCustomToolCommandBashInputTimeout(t *testing.T) {
+	var in struct {
+		Command   string `json:"command"`
+		TimeoutMS int    `json:"timeout_ms"`
+	}
+	if err := json.Unmarshal(commandToolBashInput("nmap -p- 10.0.0.1", 300000), &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.Command != "nmap -p- 10.0.0.1" || in.TimeoutMS != 300000 {
+		t.Fatalf("Bash input = %+v, want the command with timeout_ms 300000", in)
+	}
+	for _, ms := range []int{0, -1} {
+		if got := string(commandToolBashInput("id", ms)); got != `{"command":"id"}` {
+			t.Fatalf("timeout %d: Bash input = %s", ms, got)
+		}
+	}
+}
+
+// A script that exits non-zero or times out is a failed tool call, and the agent
+// still gets what the script printed.
+func TestCustomToolScriptFailureIsError(t *testing.T) {
+	_ = pythonFixture(t)
+	s := &Server{}
+	for _, tc := range []struct {
+		name, code string
+		timeoutMs  int
+		want       []string
+		isError    bool
+	}{
+		{"success", "print('partial')", 0, []string{"partial"}, false},
+		{"exit", "print('partial'); raise SystemExit(3)", 0, []string{"partial", "[exit: exit status 3]"}, true},
+		{"whitespace", "print('  detail'); raise SystemExit(3)", 0, []string{"  detail", "[exit: exit status 3]"}, true},
+		{"silent exit", "raise SystemExit(3)", 0, []string{"[exit: exit status 3]"}, true},
+		{"timeout", "import time\nprint('partial', flush=True)\ntime.sleep(30)", 1500, []string{"partial", "[超时终止]"}, true},
+		{"long output", "print('x' * 200000); raise SystemExit(3)", 0, []string{"xxx", "[exit: exit status 3]"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(scriptExec{Code: tc.code, TimeoutMs: tc.timeoutMs})
+			res, err := s.runScriptTool(context.Background(), "test", raw, nil, &actool.ToolContext{WorkingDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.IsError != tc.isError {
+				t.Errorf("IsError = %v, want %v (output=%q)", res.IsError, tc.isError, res.Flatten())
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(res.Flatten(), want) {
+					t.Errorf("result %q misses %q", res.Flatten(), want)
+				}
+			}
+		})
 	}
 }

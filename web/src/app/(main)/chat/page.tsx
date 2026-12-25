@@ -226,6 +226,7 @@ function Composer({
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || uploading}
+              aria-label={uiText("上传文件")}
               title={uiText("上传文件")}
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
@@ -233,6 +234,7 @@ function Composer({
           </>
         )}
         <MentionTextarea
+          aria-label={uiText("输入消息，@ 引用记录，Enter 发送")}
           className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
           rows={1}
           placeholder={placeholder}

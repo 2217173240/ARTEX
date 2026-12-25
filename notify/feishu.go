@@ -69,9 +69,16 @@ func (c feishuChannel) Send(ctx context.Context, cfg map[string]any, m Message) 
 		return 0, errors.New("无法解析飞书响应")
 	}
 	if res.Code != 0 {
+		// 11232 是限流：同一条消息稍后可成功，保持可重试。
+		if res.Code == 11232 {
+			return 0, fmt.Errorf("飞书限流 %d", res.Code)
+		}
 		return 0, Permanent(fmt.Errorf("飞书返回错误 %d", res.Code))
 	}
 	if res.StatusCode != 0 {
+		if res.StatusCode == 11232 {
+			return 0, fmt.Errorf("飞书限流 %d", res.StatusCode)
+		}
 		return 0, Permanent(fmt.Errorf("飞书返回错误 %d", res.StatusCode))
 	}
 	return kept, nil

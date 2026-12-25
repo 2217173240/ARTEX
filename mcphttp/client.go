@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -135,6 +136,9 @@ type Client struct {
 	mu        sync.Mutex
 	nextID    int
 	sessionID string
+	// renewing makes concurrent calls that find the session expired share one
+	// renewal. It is a one-slot lock that a cancelled call can stop waiting for.
+	renewing chan struct{}
 
 	// legacySSE is the pre-2025 MCP SSE transport used by servers such as GSL5.
 	legacySSE      bool
@@ -226,6 +230,7 @@ func NewWithOptions(ctx context.Context, server, url string, headers map[string]
 		headers:  cleanHeaders,
 		http:     hc,
 		protocol: protocolVersion,
+		renewing: make(chan struct{}, 1),
 	}
 	if err := c.initialize(ctx); err != nil {
 		_ = c.Close()
@@ -760,6 +765,9 @@ func (e httpStatusError) Error() string {
 // roundTrip POSTs one JSON-RPC frame. When expectResp is false (a notification) the
 // server replies 202 Accepted with no body. Otherwise the reply is parsed from JSON
 // or from an SSE stream, whichever the server chose.
+// A Streamable HTTP server that restarted or dropped the session answers 404; per
+// the Streamable HTTP spec, the client opens one new session and retries the
+// unprocessed frame once.
 func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -773,7 +781,28 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	stop := context.AfterFunc(g.ctx, cancel)
 	defer func() { stop(); cancel() }()
-	response, err := c.transportRoundTrip(callCtx, body.ID, data, expectResp)
+	response, expired, err := c.transportRoundTrip(callCtx, body.ID, data, expectResp)
+	var renewalErr error
+	if expired != "" && body.Method != "initialize" && body.Method != "notifications/initialized" {
+		renewCtx := callCtx
+		if c.http != nil && c.http.Timeout > 0 {
+			var renewCancel context.CancelFunc
+			renewCtx, renewCancel = context.WithTimeout(callCtx, c.http.Timeout)
+			defer renewCancel()
+		}
+		if rerr := c.renewSession(renewCtx, expired); rerr != nil {
+			c.sessionExpired.Store(true)
+			renewalErr = rerr
+			err = rerr
+		} else {
+			response, expired, err = c.transportRoundTrip(callCtx, body.ID, data, expectResp)
+			if expired != "" {
+				c.sessionExpired.Store(true)
+			}
+		}
+	} else if expired != "" {
+		c.sessionExpired.Store(true)
+	}
 	if err == nil && expectResp && (response == nil || response.JSONRPC != "2.0" || response.ID != body.ID || (response.Error == nil && len(response.Result) == 0)) {
 		err = errInvalidRPCResponse
 	}
@@ -784,6 +813,9 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	}
 	if g.ctx.Err() != nil {
 		return nil, ErrClosed
+	}
+	if renewalErr != nil {
+		return nil, fmt.Errorf("mcp: session expired, renewal failed: %w", renewalErr)
 	}
 	if err != nil {
 		var statusErr httpStatusError
@@ -801,13 +833,94 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	return response, nil
 }
 
-func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte, expectResp bool) (*rpcResponse, error) {
+func (c *Client) renewSlot() chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.renewing == nil {
+		c.renewing = make(chan struct{}, 1)
+	}
+	return c.renewing
+}
+
+// renewSession replaces the expired session, unless another call already did.
+// The handshake runs on a separate Client, so calls in flight never see a
+// half-open session and a failed renewal is tried again by the next call.
+func (c *Client) renewSession(ctx context.Context, expired string) error {
+	slot := c.renewSlot()
+	select {
+	case slot <- struct{}{}:
+		defer func() { <-slot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	c.mu.Lock()
+	renewed := c.sessionID != expired
+	c.mu.Unlock()
+	if renewed {
+		return nil
+	}
+	fresh := &Client{
+		server:   c.server,
+		url:      c.url,
+		headers:  c.headers,
+		http:     c.http,
+		protocol: protocolVersion,
+	}
+	defer fresh.circuit().close()
+	if err := fresh.initialize(ctx); err != nil {
+		if fresh.sessionID != "" {
+			cleanupTimeout := 5 * time.Second
+			if c.http != nil && c.http.Timeout > 0 && c.http.Timeout < cleanupTimeout {
+				cleanupTimeout = c.http.Timeout
+			}
+			if ctx.Err() != nil {
+				go func() {
+					cctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+					defer cancel()
+					fresh.closeSession(cctx)
+				}()
+			} else {
+				cctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+				defer cancel()
+				fresh.closeSession(cctx)
+			}
+		}
+		return err
+	}
+	c.mu.Lock()
+	c.sessionID, c.protocol, c.initialized = fresh.sessionID, fresh.protocol, true
+	c.mu.Unlock()
+	c.sessionExpired.Store(false)
+	return nil
+}
+
+func (c *Client) closeSession(ctx context.Context) {
+	c.mu.Lock()
+	sid := c.sessionID
+	c.mu.Unlock()
+	if sid == "" {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.url, nil)
+	if err != nil {
+		return
+	}
+	applyHeaders(req, c.headers)
+	req.Header.Set("Mcp-Session-Id", sid)
+	c.applyProtocolHeader(req)
+	if resp, err := c.http.Do(req); err == nil {
+		resp.Body.Close()
+	}
+}
+
+func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte, expectResp bool) (_ *rpcResponse, expired string, _ error) {
 	if c.legacySSE {
-		return c.legacyRoundTrip(ctx, reqID, data, expectResp)
+		out, err := c.legacyRoundTrip(ctx, reqID, data, expectResp)
+		return out, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	applyHeaders(req, c.headers)
 	req.Header.Set("Content-Type", "application/json")
@@ -823,7 +936,7 @@ func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte,
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 
@@ -838,28 +951,29 @@ func (c *Client) transportRoundTrip(ctx context.Context, reqID int, data []byte,
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if sid != "" && resp.StatusCode == http.StatusNotFound {
-			c.sessionExpired.Store(true)
+			expired = sid
 		}
-		return nil, httpStatusError{code: resp.StatusCode}
+		return nil, expired, httpStatusError{code: resp.StatusCode}
 	}
 	if !expectResp {
-		return nil, nil // notification — no JSON-RPC body to parse
+		return nil, "", nil // notification — no JSON-RPC body to parse
 	}
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return parseSSE(resp.Body, reqID)
+	if mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && mediaType == "text/event-stream" {
+		out, err := parseSSE(resp.Body, reqID)
+		return out, "", err
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, int64(mcpMaxRPCBytes)+1))
 	if err != nil {
-		return nil, fmt.Errorf("mcp: read json response: %w", err)
+		return nil, "", fmt.Errorf("mcp: read json response: %w", err)
 	}
 	if len(rawBody) > mcpMaxRPCBytes {
-		return nil, errInvalidRPCResponse
+		return nil, "", errInvalidRPCResponse
 	}
 	out, skip, err := decodeRPCResponse(rawBody, reqID)
 	if err != nil || skip {
-		return nil, errInvalidRPCResponse
+		return nil, "", errInvalidRPCResponse
 	}
-	return out, nil
+	return out, "", nil
 }
 
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST

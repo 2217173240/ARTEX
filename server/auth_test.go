@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -74,5 +76,91 @@ func TestValidatePassword(t *testing.T) {
 				t.Fatalf("validatePassword(%q)=%q, wantErr=%v", tc.pw, got, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestOriginValidationHardening(t *testing.T) {
+	cases := []struct {
+		name   string
+		origin string
+		host   string
+		tls    bool
+		want   bool
+	}{
+		{"same origin default http port", "http://example.com", "example.com:80", false, true},
+		{"same origin default https port", "https://EXAMPLE.COM:443", "example.com", true, true},
+		{"ipv6 default port", "http://[::1]", "[::1]:80", false, true},
+		{"ipv6 explicit port", "http://[::1]:8787", "[::1]:8787", false, true},
+		{"ipv6 dev port", "http://[::1]:3000", "[::1]:8787", false, true},
+		{"port-only origin with empty host", "http://:80", "", false, false},
+		{"port-only origin with port-only host", "http://:80", ":80", false, false},
+		{"origin with path rejected", "http://example.com/evil", "example.com", false, false},
+		{"origin with query rejected", "http://example.com?x=1", "example.com", false, false},
+		{"origin with bare query rejected", "http://example.com?", "example.com", false, false},
+		{"origin with fragment rejected", "http://example.com#frag", "example.com", false, false},
+		{"origin with bare fragment rejected", "http://example.com#", "example.com", false, false},
+		{"origin with userinfo rejected", "http://user@example.com", "example.com", false, false},
+		{"dev origin with path rejected", "http://127.0.0.1:3000/path", "127.0.0.1:8787", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", nil)
+			r.Host = tc.host
+			if tc.tls {
+				r.TLS = &tls.ConnectionState{}
+			}
+			r.Header.Set("Origin", tc.origin)
+			if got := allowedBrowserOrigin(r, tc.origin); got != tc.want {
+				t.Errorf("allowedBrowserOrigin(%q, host=%q, tls=%v) = %v, want %v", tc.origin, tc.host, tc.tls, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractTokenCaseInsensitiveBearer(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+		cookie string
+		want   string
+	}{
+		{"canonical Bearer", "Bearer tok123", "", "tok123"},
+		{"lowercase bearer", "bearer tok123", "", "tok123"},
+		{"uppercase BEARER", "BEARER tok123", "", "tok123"},
+		{"mixed case with extra spaces", "  BeArEr   tok123  ", "", "tok123"},
+		{"empty bearer does not fall back to cookie", "Bearer   ", "cookie-tok", ""},
+		{"bare bearer does not fall back to cookie", "bearer", "cookie-tok", ""},
+		{"invalid bearer overrides cookie", "bearer wrong", "cookie-tok", "wrong"},
+		{"basic header falls back to cookie", "Basic dXNlcjpwYXNz", "cookie-tok", "cookie-tok"},
+		{"basic header without cookie", "Basic tok123", "", ""},
+		{"missing header falls back to cookie", "", "cookie-tok", "cookie-tok"},
+		{"missing header and cookie", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/mcp", nil)
+			if tc.header != "" {
+				r.Header.Set("Authorization", tc.header)
+			}
+			if tc.cookie != "" {
+				r.AddCookie(&http.Cookie{Name: "artex_token", Value: tc.cookie})
+			}
+			if got := extractToken(r); got != tc.want {
+				t.Errorf("extractToken(%q) = %q, want %q", tc.header, got, tc.want)
+			}
+		})
+	}
+
+	// RFC 7235 case-insensitive Bearer with token also exempts non-cookie API mutations from CSRF origin checks,
+	// while an empty Bearer header must not bypass CSRF.
+	r := httptest.NewRequest(http.MethodPost, "http://localhost:8787/api/settings", nil)
+	r.Header.Set("Origin", "https://attacker.test")
+	r.Header.Set("Authorization", "bearer tok123")
+	if !allowBrowserMutation(r) {
+		t.Error("expected lowercase bearer token to be allowed for cross-origin API mutation")
+	}
+	r.Header.Set("Authorization", "bearer   ")
+	if allowBrowserMutation(r) {
+		t.Error("expected empty bearer header not to bypass CSRF origin check")
 	}
 }

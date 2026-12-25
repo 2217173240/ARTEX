@@ -27,11 +27,21 @@ CodeQL 的 Go 任务也显式选择同一工具链；其他语言不安装 Go，
 | backend-soak | 与 `backend-race`、`backend-tools` 并行运行 `make test-race-soak`（`mcphttp`、`selfupdate` 全包与 `server` 选定测试的三轮竞态检查） |
 | frontend-ui | 轻量前置任务：仅安装 npm 依赖并构建、审计与上传 `ci-only-mock-ui` 产物，让 `native` 与 `image` 无需等待全量前端检查即可提前启动 |
 | frontend | 并行运行 Biome 静态检查、Node 测试、TypeScript、Go↔TS DTO 契约校验（`check-dto-contract.mjs`）、严格翻译覆盖审计与 npm 依赖审计，再执行非 mock 生产静态导出构建与审计 |
-| native | Windows、macOS、Linux 的 AMD64/ARM64 普通构建和内嵌界面构建、并行原生回归与打包、安装与升级生命周期验证 |
+| native | Linux 与 Windows 的 AMD64/ARM64 普通构建、内嵌界面构建、并行原生回归与 DEB/RPM/MSI 生命周期验证，以及 Ubuntu 宿主上的 `darwin/amd64`、`darwin/arm64` 双架构交叉编译（含 `-tags embedui`、非内嵌构建及核心原生测试集 `go test -c` 编译检查） |
 | image | 内嵌二进制、容器启动、离线浏览器工具、镜像各层私有文件排除 |
 | security | 采集依赖与运行回归、发行辅助程序、发布输入、当前文件和完整提交历史密钥扫描 |
 
 `frontend-ui` 负责构建、审计并上传 `native` 与 `image` 消费的 `ci-only-mock-ui` 产物；`frontend` 与其并行运行静态检查、单测、依赖审计及生产非 mock 静态导出审计。普通构建在对应原生平台完成，发布流程独立构建生产前端。
+
+### PR、`native-macos` 与 Release 的 macOS 校验边界
+
+为避免 GitHub 免费层 macOS runner 容量排队拖死 PR 合并，macOS 校验按三个层次解耦并复用同一份 `.github/workflows/native-packages.yml`：
+
+| 流水线 | `include-linux-windows` | `include-macos` | 实际执行的 macOS 校验 | 是否阻断合并 / 发布 |
+| --- | --- | --- | --- | --- |
+| `quality.yml`（PR / `main`） | `true`（默认） | `false` | `darwin-cross-compile`（`ubuntu-24.04` 交叉编译 `darwin/amd64` + `darwin/arm64` 的 `-tags embedui` 与非内嵌二进制，以及 `./server`、`./evidence`、`./agent`、`./selfupdate`、`./internal/processenv` 和 `-tags embedui ./server` 的 `go test -c`） | 阻断合并（`quality` 汇总强要求 `native=success`） |
+| `native-macos.yml`（PR / `main` / 每日 03:17 UTC / 手动） | `false` | `true` | 真实 `macos-15-intel`（`amd64`）与 `macos-15`（`arm64`）原生回归、`.pkg` 打包、`pkgutil`、`sudo installer` 升级路径、`lipo` 与 `native-smoke.py` | 独立非阻断（PR 并发自动取消旧运行，文档变更沿用 `paths:` 过滤跳过） |
+| `release.yml`（正式 `v*` 标签发布） | `true`（默认） | `true`（显式） | 全量六平台原生打包与安装验证（包含双架构真实 macOS `.pkg` 产物），全部成功后方进入 `release-draft` | 强阻断发布（缺任一平台产物无法起草发布） |
 
 `make audit-ui` 在本地运行 Chromium、bugx 和 Lighthouse。`make audit-sast` 对 `git archive HEAD` 的快照运行 bugx。`quality` 校验这两个脚本的部分行为，完整审计需要分别运行对应命令。
 

@@ -9,7 +9,8 @@ import (
 	"strings"
 )
 
-// telegramTextLimit 是 Telegram sendMessage 的 text 字段上限（字符数）。
+// telegramTextLimit 是 Telegram sendMessage 的 text 字段上限（按 UTF-16 代码单元计，
+// 超出 BMP 的字符如 emoji 占 2 个单元）。
 const telegramTextLimit = 4096
 
 // telegramChannel 实现 Telegram Bot API。
@@ -142,7 +143,7 @@ func telegramBriefHTML(m Message) (string, int) {
 	if !m.Batch && len(items) > 1 {
 		items = items[:1]
 	}
-	kept := packItemCount(items, telegramTextLimit, telegramReservedRunes, "", runeSize, func(it Item, _ int) string {
+	kept := packItemCount(items, telegramTextLimit, telegramReservedUnits, "", utf16Size, func(it Item, _ int) string {
 		return "\n" + telegramBriefLine(it)
 	})
 	var b strings.Builder
@@ -176,14 +177,11 @@ func telegramHTML(m Message) (string, int) {
 	var b strings.Builder
 	b.WriteString("<b>" + telegramEscape(markdownTitle(m)) + "</b>\n")
 	if m.Batch {
-		// Telegram 的上限是**字符数**，所以打包也按字符计量（runeSize）。
-		footer := ""
-		if m.HomeURL != "" {
-			footer = fmt.Sprintf("\n\n<a href=\"%s\">在平台中查看全部</a>", telegramEscapeAttr(m.HomeURL))
-		}
+		// Telegram 的上限按 UTF-16 代码单元计量，所以打包也按 utf16Size 计量。
+		footer := telegramFooter(m.HomeURL, "在平台中查看全部")
 		// 按实际写入消息的转义后整行（含前导换行）计预算：若按未转义原文计量，
-		// 含大量 HTML 元字符的摘要转义后可能超出预算，导致 TruncateHTML 截断本已计入发送的条目。
-		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, runeSize, func(it Item, idx int) string {
+		// 含大量 HTML 元字符的摘要转义后可能超出预算，导致 TruncateHTMLUTF16 截断本已计入发送的条目。
+		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedUnits, footer, utf16Size, func(it Item, idx int) string {
 			return "\n" + telegramEscape(telegramBatchLine(it, idx+1))
 		})
 		items := m.Items[:kept]
@@ -192,8 +190,7 @@ func telegramHTML(m Message) (string, int) {
 		for i, it := range items {
 			b.WriteString("\n" + telegramEscape(telegramBatchLine(it, i+1)))
 		}
-		b.WriteString(footer)
-		return TruncateHTML(b.String(), telegramTextLimit), kept
+		return telegramFit(b.String(), footer), kept
 	}
 	if len(m.Items) == 0 {
 		return b.String(), 0
@@ -212,14 +209,42 @@ func telegramHTML(m Message) (string, int) {
 	if s := OneLine(it.Summary, maxSummaryRunes); s != "" {
 		b.WriteString("\n<b>摘要</b>：" + telegramEscape(s))
 	}
-	if it.DetailURL != "" {
-		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">查看详情</a>", telegramEscapeAttr(it.DetailURL)))
-	}
-	return TruncateHTML(b.String(), telegramTextLimit), 1
+	footer := telegramFooter(it.DetailURL, "查看详情")
+	return telegramFit(b.String(), footer), 1
 }
 
-// telegramReservedRunes 预留给消息标题与可能出现的截断提示（按字符计）。
-const telegramReservedRunes = 160
+// The escaped body uses only non-nested bold tags. TruncateHTMLUTF16 avoids
+// partial tags and entities, but a cut can still leave a complete <b> open.
+func telegramFit(body, footer string) string {
+	budget := telegramTextLimit - utf16Size(footer)
+	cut := TruncateHTMLUTF16(body, budget)
+	if open := strings.LastIndex(cut, "<b>"); open > strings.LastIndex(cut, "</b>") {
+		if open == 0 {
+			// The title alone exceeds the budget. Leave room to close it.
+			cut = TruncateHTMLUTF16(body, budget-utf16Size("</b>")) + "</b>"
+		} else {
+			// Omit a partial field label and its leading newline.
+			cut = strings.TrimSuffix(cut[:open], "\n")
+		}
+	}
+	return cut + footer
+}
+
+// telegramReservedUnits 预留给消息标题与可能出现的截断提示（按 UTF-16 代码单元计）。
+const telegramReservedUnits = 160
+
+// Keep the link whole or omit it if it would crowd out the message header.
+// Decide before packing so an omitted link doesn't displace digest items.
+func telegramFooter(url, label string) string {
+	if url == "" {
+		return ""
+	}
+	footer := fmt.Sprintf("\n\n<a href=\"%s\">%s</a>", telegramEscapeAttr(url), label)
+	if utf16Size(footer) > telegramTextLimit-telegramReservedUnits {
+		return ""
+	}
+	return footer
+}
 
 // telegramBatchLine 渲染汇总里的一条（未转义，由调用方统一转义）。
 // 统一拍平成单行，防止不可信的标题或资产包含换行符伪造多条汇总条目。

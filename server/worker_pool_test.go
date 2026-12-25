@@ -63,7 +63,7 @@ func TestWorkerPoolFailedReadPreservesCapacity(t *testing.T) {
 	s := &Server{m: m, engine: e}
 	w := httptest.NewRecorder()
 	s.putSettings(w, httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"workers":6}`)))
-	if w.Code != 400 {
+	if w.Code != 500 {
 		t.Fatalf("failed persist status=%d", w.Code)
 	}
 	p.mu.Lock()

@@ -450,7 +450,13 @@ export default function TrafficPage() {
           </PopoverContent>
         </Popover>
         <div className="relative w-48">
-          <Input placeholder="host…" value={host} onChange={(e) => setHost(e.target.value)} className="h-8" />
+          <Input
+            placeholder="host…"
+            aria-label={uiText("主机")}
+            value={host}
+            onChange={(e) => setHost(e.target.value)}
+            className="h-8"
+          />
         </div>
         <Button
           variant="destructive"
@@ -480,6 +486,7 @@ export default function TrafficPage() {
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             placeholder={uiText("搜索全部（URL / 方法 / 类型 / 状态码…）")}
+            aria-label={uiText("搜索全部（URL / 方法 / 类型 / 状态码…）")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             className="h-8 pl-8"
@@ -559,6 +566,7 @@ export default function TrafficPage() {
         <div className="relative w-56">
           <Input
             placeholder={uiText("响应内容（正文关键词，≥3字）")}
+            aria-label={uiText("响应内容（正文关键词，≥3字）")}
             value={body}
             onChange={(e) => setBody(e.target.value)}
             className="h-8"
@@ -567,6 +575,7 @@ export default function TrafficPage() {
         <div className="relative w-52">
           <Input
             placeholder={uiText("路径（如 /api/user/…）")}
+            aria-label={uiText("路径（如 /api/user/…）")}
             value={path}
             onChange={(e) => setPath(e.target.value)}
             className="h-8"
@@ -597,6 +606,7 @@ export default function TrafficPage() {
             type="number"
             min={0}
             placeholder={uiText("最小(B)")}
+            aria-label={uiText("最小(B)")}
             value={respMin}
             onChange={(e) => setRespMin(e.target.value)}
             className="h-8 w-24"
@@ -606,6 +616,7 @@ export default function TrafficPage() {
             type="number"
             min={0}
             placeholder={uiText("最大(B)")}
+            aria-label={uiText("最大(B)")}
             value={respMax}
             onChange={(e) => setRespMax(e.target.value)}
             className="h-8 w-24"

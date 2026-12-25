@@ -53,7 +53,11 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	if err := pg.SetAgentSkillVisibility(ag.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, orig) })
+	t.Cleanup(func() {
+		if err := pg.SetAgentSkillVisibility(ag.ID, orig); err != nil {
+			t.Errorf("cleanup: SetAgentSkillVisibility: %v", err)
+		}
+	})
 
 	// before: skill not visible → no Skill meta-tool
 	extra, _, cleanup := agent.ToolAugment(context.Background(), "planner")
@@ -66,7 +70,11 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	if err := pg.ToggleSkillVisibility(ag.ID, skillName, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = pg.ToggleSkillVisibility(ag.ID, skillName, false) })
+	t.Cleanup(func() {
+		if err := pg.ToggleSkillVisibility(ag.ID, skillName, false); err != nil {
+			t.Errorf("cleanup: ToggleSkillVisibility: %v", err)
+		}
+	})
 
 	// after: the Skill meta-tool is packed in
 	extra, _, cleanup = agent.ToolAugment(context.Background(), "planner")

@@ -250,16 +250,13 @@ func (c *Compactor) minorWithSnapshot(ctx context.Context, ts *db.ExplorationSto
 	if len(blocks) == 0 {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
-	for _, b := range blocks {
-		if ctx.Err() != nil {
-			return
-		}
+	folded := foldBlocks(ctx, blocks, func(b block) {
 		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+	})
+	if folded < len(blocks) || ctx.Err() != nil {
+		return // deadline expired mid-run; the next round retries after cooldown
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
-	if ctx.Err() != nil {
-		return
-	}
 	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
 		c.majorWithSnapshot(ctx, ts, &coldGraphSnapshot{g: g, nodeByID: nodeByID})
 	}
@@ -337,8 +334,13 @@ func (c *Compactor) majorWithSnapshot(ctx context.Context, ts *db.ExplorationSto
 	}
 	replacements := make([]db.DigestReplacement, 0, len(toCreate))
 	var fresh *coldGraph
-	for _, b := range toCreate {
+	aborted := false
+	folded := foldBlocks(ctx, toCreate, func(b block) {
+		if aborted {
+			return
+		}
 		if c.blockInCooldown(b) {
+			aborted = true
 			return
 		}
 		replacement, nextFresh, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
@@ -346,16 +348,18 @@ func (c *Compactor) majorWithSnapshot(ctx context.Context, ts *db.ExplorationSto
 			if ctx.Err() == nil {
 				c.markBlockFailed(b)
 			}
+			aborted = true
 			return
 		}
 		if replacement == nil {
+			aborted = true
 			return
 		}
 		fresh = nextFresh
 		c.clearBlockFailed(b)
 		replacements = append(replacements, *replacement)
-	}
-	if ctx.Err() != nil {
+	})
+	if aborted || folded < len(toCreate) || ctx.Err() != nil {
 		return
 	}
 	// Earlier blocks may revive while a later provider call is running. Reuse
@@ -373,6 +377,21 @@ func (c *Compactor) majorWithSnapshot(ctx context.Context, ts *db.ExplorationSto
 	if err := ts.ReplaceDigests(ctx, stale, replacements); err != nil {
 		log.Printf("[compaction] replace digests exp=%d: %v", ts.ID(), err)
 	}
+}
+
+// foldBlocks runs fold over blocks and stops as soon as ctx is done. Without
+// the check every remaining block still issues a call that fails immediately
+// with "context deadline exceeded": one log line per block, an llm_usage row
+// for a call that never ran, and a compaction round that is wasted anyway.
+// Returns the number of blocks folded.
+func foldBlocks(ctx context.Context, blocks []block, fold func(block)) int {
+	for i, b := range blocks {
+		if ctx.Err() != nil {
+			return i
+		}
+		fold(b)
+	}
+	return len(blocks)
 }
 
 // foldBlock compresses one block and writes its digest — with a commit-time
@@ -858,13 +877,16 @@ const compactionMaxTokens = 16384
 // 5.5 reject {"type":"disabled"} with HTTP 400; inheriting the profile's working
 // thinking setting avoids sending an unsupported parameter).
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystemPrompt},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
 		MaxTokens: compactionMaxTokens,
 	}
 	msg, stopReason, _, err := c.prov.Complete(ctx, req)
-	if err != nil && isThinkingBetweenToolsError(err) {
+	if err != nil && ctx.Err() == nil && isThinkingBetweenToolsError(err) {
 		req.Thinking = "between_tools"
 		msg, stopReason, _, err = c.prov.Complete(ctx, req)
 	}
@@ -874,6 +896,9 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	body, bodyErr := compressionResultBody(msg, stopReason)
 	if bodyErr == nil {
 		return body, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	retryReq := req
 	retryReq.MaxTokens = compactionMaxTokens * 2

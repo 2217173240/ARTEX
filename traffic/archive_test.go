@@ -3,6 +3,7 @@ package traffic
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -155,4 +156,40 @@ func simulateTrafficStageProcessExit(t *testing.T, stage *HostDeleteStage) {
 	}
 	stage.done = true
 	stage.traffic.wmu.Unlock()
+}
+
+func TestTrafficArchiveRestoreKeepsBlobDirectoryPrivate(t *testing.T) {
+	data := []byte("archived body")
+	hash := archiveTestHash(data)
+	item := ArchiveExchange{
+		ID: "restore-mode", TS: 1, Host: "archive.example", Method: "GET",
+		URLTemplate: "/", URL: "https://archive.example/", Status: 200,
+		RespBlob: hash, RespLen: len(data), ContentType: "text/plain",
+	}
+	dir := t.TempDir()
+	writeArchiveFixture(t, dir, []ArchiveExchange{item}, map[string][]byte{hash: data})
+
+	store := t.TempDir()
+	tr, err := Open(store, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	if count, err := tr.ImportArchive(dir); err != nil || count != 1 {
+		t.Fatalf("ImportArchive = (%d, %v), want (1, nil)", count, err)
+	}
+	if runtime.GOOS != "windows" {
+		for _, sub := range []string{
+			filepath.Join(store, "_blobs", "sha256"),
+			filepath.Join(store, "_blobs", "sha256", hash[:2]),
+		} {
+			info, err := os.Stat(sub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got&0o077 != 0 {
+				t.Fatalf("restored blob directory %s mode %o grants group or other access", sub, got)
+			}
+		}
+	}
 }

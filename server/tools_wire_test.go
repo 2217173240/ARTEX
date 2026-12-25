@@ -71,7 +71,11 @@ func TestWireTools(t *testing.T) {
 
 	// Edit description + add a default to a scalar param, then confirm the resolved
 	// worker tool reflects both. Restore from code default on cleanup.
-	t.Cleanup(func() { _ = pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents)) })
+	t.Cleanup(func() {
+		if err := pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents)); err != nil {
+			t.Errorf("cleanup: UpsertToolForce: %v", err)
+		}
+	})
 	var schema map[string]any
 	_ = json.Unmarshal(rf.Schema, &schema)
 	if props, ok := schema["properties"].(map[string]any); ok {

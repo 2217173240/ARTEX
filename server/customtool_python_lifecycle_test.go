@@ -47,7 +47,7 @@ print(p['unicode'])`, map[string]any{"value": "fixture", "unicode": "参数-é"}
 		t.Fatalf("normal output %q, err %v", body, err)
 	}
 	body, err = execPython(context.Background(), filepath.Join(t.TempDir(), "missing-python"), "missing", "", nil, t.TempDir(), nil, time.Second)
-	if err != nil || !strings.Contains(body, "[exit:") {
+	if err == nil || !strings.Contains(err.Error(), "[exit:") {
 		t.Fatalf("start failure contract %q, %v", body, err)
 	}
 }
@@ -98,20 +98,30 @@ subprocess.run([` + pythonStringLiteral(p) + `, '-c', ` + pythonStringLiteral(ch
 			if timeout {
 				limit = time.Millisecond * 1500
 			}
-			done := make(chan string, 1)
-			go func() { body, _ := execPython(ctx, p, "tree", code, nil, dir, nil, limit); done <- body }()
+			type pyResult struct {
+				body string
+				err  error
+			}
+			done := make(chan pyResult, 1)
+			go func() {
+				body, err := execPython(ctx, p, "tree", code, nil, dir, nil, limit)
+				done <- pyResult{body: body, err: err}
+			}()
 			conn := accept()
 			start := time.Now()
 			if !timeout {
 				cancel()
 			}
 			select {
-			case body := <-done:
-				if !strings.Contains(body, "started") {
-					t.Fatalf("lost output: %q", body)
+			case res := <-done:
+				if !strings.Contains(res.body, "started") {
+					t.Fatalf("lost output: %q", res.body)
 				}
-				if timeout && !strings.Contains(body, "[超时终止]") {
-					t.Fatalf("missing timeout note: %q", body)
+				if timeout && (res.err == nil || !strings.Contains(res.err.Error(), "[超时终止]")) {
+					t.Fatalf("missing timeout error: body=%q err=%v", res.body, res.err)
+				}
+				if !timeout && res.err == nil {
+					t.Fatalf("expected cancel error: body=%q", res.body)
 				}
 			case <-time.After(time.Second * 3):
 				t.Fatal("cancellation blocked on descendant pipes")
@@ -136,7 +146,7 @@ func TestPythonLifecycleAlreadyCanceled(t *testing.T) {
 	cancel()
 	dir := t.TempDir()
 	body, err := execPython(ctx, p, "canceled", `open('should-not-exist','w').write('started')`, nil, dir, nil, time.Second)
-	if err != nil || !strings.Contains(body, "[exit:") {
+	if err == nil || !strings.Contains(err.Error(), "[exit:") {
 		t.Fatalf("cancel contract: %q, %v", body, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "should-not-exist")); !os.IsNotExist(err) {

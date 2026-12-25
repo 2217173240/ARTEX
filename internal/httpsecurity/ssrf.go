@@ -20,13 +20,16 @@ var (
 		netip.MustParseAddr("168.63.129.16"),
 		netip.MustParseAddr("100.100.100.200"),
 		netip.MustParseAddr("fd00:ec2::254"),
+		netip.MustParseAddr("fd00:ec2::23"),
+		netip.MustParseAddr("fd20:ce::254"),
 	}
 	nat64Prefixes = []netip.Prefix{
 		netip.MustParsePrefix("64:ff9b::/96"),
 		netip.MustParsePrefix("64:ff9b:1::/48"),
 	}
-	thisNetworkV4 = netip.MustParsePrefix("0.0.0.0/8")
-	v4CompatV6    = netip.MustParsePrefix("::/96")
+	sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+	thisNetworkV4   = netip.MustParsePrefix("0.0.0.0/8")
+	v4CompatV6      = netip.MustParsePrefix("::/96")
 )
 
 // ProxyURL is a validated outbound proxy URL (http, https, socks5, or socks5h)
@@ -143,7 +146,7 @@ func IsNeverTargetAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	return CheckDialAddress("target", netip.AddrPortFrom(addr.Unmap(), 80).String(), false) != nil
+	return CheckDialAddress("target", netip.AddrPortFrom(addr.WithZone("").Unmap(), 80).String(), false) != nil
 }
 
 // IsNeverTargetIP reports whether ip can never be a legitimate target.
@@ -160,8 +163,9 @@ func IsNeverTargetIP(ip net.IP) bool {
 
 // CheckDialAddress enforces SSRF dial restrictions against a resolved socket
 // peer address before connect(2) executes. Cloud metadata, link-local,
-// multicast, unspecified, and NAT64 addresses are always blocked; loopback is
-// blocked unless allowLoopback is true (e.g. explicit localhost/127.0.0.1 URLs).
+// multicast, unspecified, NAT64, and 6to4-embedded restricted IPv4 addresses
+// are always blocked; direct loopback is blocked unless allowLoopback is true
+// (e.g. explicit localhost/127.0.0.1 URLs).
 func CheckDialAddress(prefix, address string, allowLoopback bool) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
@@ -171,6 +175,10 @@ func CheckDialAddress(prefix, address string, allowLoopback bool) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("%s: blocked dial to invalid address %q", prefix, address)
 	}
+	return checkDialAddr(prefix, addr, allowLoopback)
+}
+
+func checkDialAddr(prefix string, addr netip.Addr, allowLoopback bool) error {
 	for _, m := range metadataIPs {
 		if addr == m {
 			return fmt.Errorf("%s: blocked dial to cloud metadata address %s", prefix, addr)
@@ -191,6 +199,16 @@ func CheckDialAddress(prefix, address string, allowLoopback bool) error {
 	for _, p := range nat64Prefixes {
 		if p.Contains(addr) {
 			return fmt.Errorf("%s: blocked dial to NAT64 address %s", prefix, addr)
+		}
+	}
+	// RFC 3056 6to4 (2002::/16) carries an embedded IPv4 address in bits 16–47.
+	// Classify the embedded IPv4 address strictly (never granting loopback
+	// exemptions to a 6to4 relay form).
+	if sixToFourPrefix.Contains(addr) {
+		b := addr.As16()
+		v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+		if err := checkDialAddr(prefix, v4, false); err != nil {
+			return fmt.Errorf("%s: blocked dial to 6to4 address %s (%w)", prefix, addr, err)
 		}
 	}
 	if addr.IsLoopback() && !allowLoopback {

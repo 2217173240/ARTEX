@@ -100,11 +100,58 @@ func TruncateHTML(s string, max int) string {
 	if !exceeded {
 		return s
 	}
-	cut := s[:byteCut]
-	// Single right-to-left scan computes the exact fixed point of stripping
-	// trailing unclosed '<' (no '>' after it) and '&' (no ';' after it).
-	// Resetting both flags on a cut discards any '>' or ';' from the removed
-	// suffix so earlier '<' or '&' positions are re-checked against what remains.
+	cut := trimHTMLTail(s[:byteCut])
+	if sawReplacement && !utf8.ValidString(cut) {
+		cut = string([]rune(cut))
+	}
+	return cut + suffix
+}
+
+// TruncateHTMLUTF16 truncates an HTML fragment to at most max UTF-16 code
+// units. Telegram measures its 4096-character message limit in UTF-16 code
+// units, so an astral rune (for example an emoji) counts as two characters.
+func TruncateHTMLUTF16(s string, max int) string {
+	if max <= 0 || utf16Size(s) <= max {
+		return s
+	}
+	suffix := ellipsis
+	suffixSize := utf16Size(suffix)
+	if max <= suffixSize {
+		suffix = ""
+		suffixSize = 0
+	}
+	budget := max - suffixSize
+	used := 0
+	cut := 0
+	sawReplacement := false
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		w := 1
+		if r > 0xffff {
+			w = 2
+		}
+		if used+w > budget {
+			break
+		}
+		if r == utf8.RuneError && size == 1 {
+			sawReplacement = true
+		}
+		used += w
+		i += size
+		cut = i
+	}
+	out := trimHTMLTail(s[:cut])
+	if sawReplacement && !utf8.ValidString(out) {
+		out = string([]rune(out))
+	}
+	return out + suffix
+}
+
+// trimHTMLTail backs off from an unclosed '<' (no '>' after it) or cut HTML
+// entity '&' (no ';' after it) at the end of cut in a single right-to-left pass.
+// Resetting both flags on a cut discards any '>' or ';' from the removed suffix
+// so earlier '<' or '&' positions are re-checked against what remains.
+func trimHTMLTail(cut string) string {
 	end := len(cut)
 	seenGT := false
 	seenSemi := false
@@ -128,11 +175,7 @@ func TruncateHTML(s string, max int) string {
 			}
 		}
 	}
-	cut = cut[:end]
-	if sawReplacement && !utf8.ValidString(cut) {
-		cut = string([]rune(cut))
-	}
-	return cut + suffix
+	return cut[:end]
 }
 
 // packItemCount 计算在预算内能**完整**放下多少条，供汇总消息按整条打包。
@@ -167,10 +210,21 @@ func packItemCount(items []Item, maxSize, reserve int, footer string, size func(
 	return len(items)
 }
 
-// byteSize / runeSize 是 packItemCount 的两种计量口径，命名出来避免调用处
+// byteSize / runeSize / utf16Size 是 packItemCount 的计量口径，命名出来避免调用处
 // 出现裸的 func(s string) int 闭包，否则很难一眼看出用的是哪种口径。
 func byteSize(s string) int { return len(s) }
 func runeSize(s string) int { return utf8.RuneCountInString(s) }
+func utf16Size(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xffff {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
 
 // assetLine 把资产列表渲染成一行展示文本，超过 limit 个时省略其余并标注总数。
 // 一个漏洞可能锚定几十个资产，全列出来会挤爆消息。

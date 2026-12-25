@@ -142,6 +142,7 @@ export default function CommandsPage() {
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             placeholder={uiText("搜索工具 / 参数...")}
+            aria-label={uiText("搜索工具 / 参数...")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             className="h-8 pl-8"
@@ -149,6 +150,7 @@ export default function CommandsPage() {
         </div>
         <Input
           placeholder={uiText("任务 ID")}
+          aria-label={uiText("任务 ID")}
           className="h-8 w-28"
           value={taskFilter}
           onChange={(e) => {
@@ -168,7 +170,7 @@ export default function CommandsPage() {
             }
           }}
         >
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger size="sm" className="w-28" aria-label={uiText("每页条数")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>

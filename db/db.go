@@ -8,8 +8,11 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -115,6 +118,12 @@ type DB struct {
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
+//
+// Automatic creation is optional: a target database that already exists is
+// usable whether or not this succeeds, so a deadline on the maintenance route
+// is returned as a diagnostic rather than as a fatal startup error. The caller
+// continues to the target either way, and surfaces the diagnostic only if the
+// target ping also fails.
 func ensureDatabase(dsn string) error {
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -132,8 +141,8 @@ func ensureDatabase(dsn string) error {
 		return nil // best-effort; let Open surface the real error
 	}
 	defer admin.Close()
-	if err := admin.Ping(); err != nil {
-		return nil
+	if pingErr := admin.Ping(); pingErr != nil {
+		return maintenanceCreateFailure(dbName, pingErr)
 	}
 	var exists bool
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
@@ -148,11 +157,264 @@ func ensureDatabase(dsn string) error {
 	return nil
 }
 
+// maintenanceCreateFailure describes a failed maintenance ping. Creation is
+// best-effort, so an ordinary failure is reported only through Open's own
+// error; when the ping hit the startup deadline, the target database was never
+// created, and the caller keeps this diagnostic so a missing database is not
+// mistaken for a provisioning fault.
+func maintenanceCreateFailure(dbName string, pingErr error) error {
+	if errors.Is(pingErr, context.DeadlineExceeded) {
+		return fmt.Errorf("connect to the postgres maintenance database to create %q: %w", dbName, pingErr)
+	}
+	return nil
+}
+
+// DefaultStartupConnectTimeout bounds each connection attempt made while
+// starting, so an unreachable database is reported as an error instead of
+// leaving the process waiting on a TCP connect that never completes.
+const DefaultStartupConnectTimeout = 15 * time.Second
+
+// startupConnectTimeoutEnv overrides DefaultStartupConnectTimeout. A Go
+// duration ("30s", "2m") or a number of seconds is accepted; an invalid,
+// non-positive, or over-maxStartupConnectTimeout value keeps the default.
+const startupConnectTimeoutEnv = "ARTEX_PG_CONNECT_TIMEOUT"
+
+// maxStartupConnectTimeout caps the configured bound, keeping every accepted
+// value far from int64 nanosecond overflow of time.Duration.
+const maxStartupConnectTimeout = 24 * time.Hour
+
+// StartupConnectTimeout returns the bound applied to each connection attempt
+// made while starting. The result is always in (0, maxStartupConnectTimeout].
+func StartupConnectTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv(startupConnectTimeoutEnv))
+	if raw == "" {
+		return DefaultStartupConnectTimeout
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d <= 0 || d > maxStartupConnectTimeout {
+			return DefaultStartupConnectTimeout
+		}
+		return d
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		// Check before multiplying: secs*int64(time.Second) wraps silently.
+		if secs <= 0 || secs > int64(maxStartupConnectTimeout/time.Second) {
+			return DefaultStartupConnectTimeout
+		}
+		return time.Duration(secs) * time.Second
+	}
+	return DefaultStartupConnectTimeout
+}
+
+// connectTimeoutSeconds renders timeout as the driver's whole-second
+// connect_timeout, rounding up so sub-second bounds never become 0 ("no timeout").
+func connectTimeoutSeconds(timeout time.Duration) int64 {
+	if timeout <= 0 {
+		return 0
+	}
+	secs := int64(timeout / time.Second)
+	if timeout%time.Second != 0 {
+		if secs == math.MaxInt64/int64(time.Second) {
+			return 0
+		}
+		secs++
+	}
+	return secs
+}
+
+// hasConnectTimeout reports whether a URL query already names connect_timeout.
+func hasConnectTimeout(rawQuery string) bool {
+	for rawQuery != "" {
+		var pair string
+		pair, rawQuery, _ = strings.Cut(rawQuery, "&")
+		key, _, _ := strings.Cut(pair, "=")
+		if k, err := url.QueryUnescape(key); err == nil {
+			key = k
+		}
+		if strings.Trim(key, " ") == "connect_timeout" {
+			return true
+		}
+	}
+	return false
+}
+
+// pgxQueryStart returns the offset of the '?' that starts the URL query, or -1,
+// mirroring pgconn's parseURLSettings ('#' is data, not a fragment; '?' and '#'
+// are literal inside userinfo; host lists are comma separated).
+func pgxQueryStart(dsn string) int {
+	p := dsn
+	for _, prefix := range []string{"postgres://", "postgresql://"} {
+		if strings.HasPrefix(p, prefix) {
+			p = p[len(prefix):]
+			break
+		}
+	}
+	if i := strings.IndexAny(p, "@/"); i >= 0 && p[i] == '@' {
+		p = p[i+1:]
+	}
+	for {
+		if strings.HasPrefix(p, "[") {
+			end := strings.IndexByte(p, ']')
+			if end < 0 {
+				return -1
+			}
+			p = p[end+1:]
+			if strings.HasPrefix(p, ":") {
+				p = p[1:]
+				i := strings.IndexAny(p, "/?,")
+				if i < 0 {
+					return -1
+				}
+				p = p[i:]
+			}
+		} else {
+			i := strings.IndexAny(p, ":/?,")
+			if i < 0 {
+				return -1
+			}
+			p = p[i:]
+			if strings.HasPrefix(p, ":") {
+				p = p[1:]
+				j := strings.IndexAny(p, "/?,")
+				if j < 0 {
+					return -1
+				}
+				p = p[j:]
+			}
+		}
+		if strings.HasPrefix(p, ",") {
+			p = p[1:]
+			continue
+		}
+		break
+	}
+	if strings.HasPrefix(p, "/") {
+		p = p[1:]
+	}
+	if i := strings.IndexByte(p, '?'); i >= 0 {
+		return len(dsn) - len(p) + i
+	}
+	return -1
+}
+
+// withConnectTimeout adds connect_timeout to a postgres:// URL or keyword/value
+// DSN when neither the DSN, PGCONNECT_TIMEOUT, nor a pg_service file already
+// configures one. Malformed DSNs are returned unchanged so Open reports them.
+func withConnectTimeout(dsn string, timeout time.Duration) string {
+	secs := connectTimeoutSeconds(timeout)
+	if secs <= 0 {
+		return dsn
+	}
+	isURL := strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://")
+	if !isURL && dsn == "" {
+		return dsn
+	}
+	param := "connect_timeout=" + strconv.FormatInt(secs, 10)
+	if !isURL {
+		if kvNamesConnectTimeout(dsn) || envNamesConnectTimeout() {
+			return dsn
+		}
+		if cfg, err := pgx.ParseConfig(dsn); err != nil || cfg.ConnectTimeout != 0 {
+			return dsn
+		}
+		return param + " " + dsn
+	}
+	if envNamesConnectTimeout() {
+		return dsn
+	}
+	at := pgxQueryStart(dsn)
+	rawQuery := ""
+	if at >= 0 {
+		rawQuery = dsn[at+1:]
+	}
+	if hasConnectTimeout(rawQuery) {
+		return dsn
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil || cfg.ConnectTimeout != 0 {
+		return dsn
+	}
+	if at < 0 {
+		return dsn + "?" + param
+	}
+	if rawQuery == "" || strings.HasSuffix(rawQuery, "&") {
+		return dsn + param
+	}
+	return dsn + "&" + param
+}
+
+func envNamesConnectTimeout() bool {
+	return os.Getenv("PGCONNECT_TIMEOUT") != ""
+}
+
+// kvSpace is the whitespace pgconn's keyword/value parser treats as a
+// separator or as trivia.
+const kvSpace = " \t\n\r\v\f"
+
+// kvNamesConnectTimeout reports whether a keyword/value DSN carries a
+// connect_timeout key in any position (including an explicit 0).
+func kvNamesConnectTimeout(dsn string) bool {
+	named := false
+	s := dsn
+	for len(s) > 0 {
+		s = strings.TrimLeft(s, kvSpace)
+		eq := strings.IndexByte(s, '=')
+		if eq < 0 {
+			break
+		}
+		key := strings.Trim(s[:eq], kvSpace)
+		s = strings.TrimLeft(s[eq+1:], kvSpace)
+		switch {
+		case strings.HasPrefix(s, "'"):
+			i := 1
+			for ; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+					continue
+				}
+				if s[i] == '\'' {
+					break
+				}
+			}
+			if i >= len(s) {
+				return false
+			}
+			s = s[i+1:]
+		default:
+			i := 0
+			for ; i < len(s); i++ {
+				if strings.IndexByte(kvSpace, s[i]) >= 0 {
+					break
+				}
+				if s[i] == '\\' {
+					i++
+					if i == len(s) {
+						break
+					}
+				}
+			}
+			if i > len(s) {
+				i = len(s)
+			}
+			s = s[i:]
+		}
+		if key == "connect_timeout" {
+			named = true
+		}
+	}
+	if !named {
+		return false
+	}
+	_, err := pgx.ParseConfig(dsn)
+	return err == nil
+}
+
 // connectionError keeps driver diagnostics out of user-facing logs while
 // preserving errors.Is and errors.As for cancellation and retry decisions.
 type connectionError struct {
-	operation string
-	cause     error
+	operation       string
+	cause           error
+	provisioningErr error
 }
 
 func (e *connectionError) Error() string {
@@ -185,16 +447,23 @@ func (e *connectionError) Error() string {
 			detail = "network connection failed"
 		}
 	}
-	return e.operation + ": " + detail
+	msg := e.operation + ": " + detail
+	if e.provisioningErr != nil {
+		prov := (&connectionError{operation: "maintenance database", cause: e.provisioningErr}).Error()
+		msg += " (automatic database creation did not complete: " + prov + ")"
+	}
+	return msg
 }
 func (e *connectionError) Unwrap() error { return e.cause }
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
 func Open(dsn string) (*DB, error) {
-	if err := ensureDatabase(dsn); err != nil {
-		return nil, &connectionError{operation: "prepare postgres", cause: err}
+	startupDSN := withConnectTimeout(dsn, StartupConnectTimeout())
+	provisioningErr := ensureDatabase(startupDSN)
+	if provisioningErr != nil && !errors.Is(provisioningErr, context.DeadlineExceeded) {
+		return nil, &connectionError{operation: "prepare postgres", cause: provisioningErr}
 	}
-	sqlDB, err := sql.Open("pgx", dsn)
+	sqlDB, err := sql.Open("pgx", startupDSN)
 	if err != nil {
 		return nil, &connectionError{operation: "open postgres", cause: err}
 	}
@@ -210,7 +479,7 @@ func Open(dsn string) (*DB, error) {
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
-		return nil, &connectionError{operation: "ping postgres", cause: err}
+		return nil, &connectionError{operation: "ping postgres", cause: err, provisioningErr: provisioningErr}
 	}
 	d := &DB{DB: sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.

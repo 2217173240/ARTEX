@@ -818,9 +818,11 @@ func (l *loop) requestMessages() []llm.Message {
 }
 
 // toolStreamBuffer owns completion boundaries for one model stream. Indexed
-// calls remain pending until successful EOF; legacy calls close on the next
-// content event. The accumulator supplies block identity and signatures; raw
-// input retains the executor's existing validation contract.
+// calls remain pending until successful EOF; legacy calls close on an unindexed
+// SEToolUseStop, the next SEToolUseStart, or SEMessageDelta/SEMessageStop
+// (never on interleaved text or thinking deltas). The accumulator supplies
+// block identity and signatures; raw input retains the executor's existing
+// validation contract.
 type toolStreamBuffer struct {
 	acc     *llm.Accumulator
 	tools   []*bufferedStreamTool
@@ -858,11 +860,20 @@ func (b *toolStreamBuffer) closeLegacy() *llm.ContentBlock {
 
 func (b *toolStreamBuffer) add(ev llm.StreamEvent) *llm.ContentBlock {
 	var ready *llm.ContentBlock
-	// Metadata carries no block-completion boundary, even when it targets a
-	// different call. Indexed tool_use_stop also cannot close a legacy call.
-	if ev.Type != llm.SEToolInputJSON && ev.Type != llm.SEToolUseSignature && ev.Type != llm.SEThinkingSignature &&
-		!(ev.Type == llm.SEToolUseStop && ev.ToolIndex != nil) {
+	// A legacy (unindexed) tool block is complete only when (a) an unindexed
+	// tool_use_stop closes it, (b) the next tool block starts, or (c) the
+	// message ends. Text/thinking deltas and signature metadata must NOT
+	// finalize the in-flight tool: OpenAI-compatible gateways are free to
+	// interleave content deltas (e.g. trailing "\n\n") with a tool call's
+	// argument stream, and finalizing on them dispatches a truncated input
+	// that dispatchBlock turns into "{}".
+	switch ev.Type {
+	case llm.SEToolUseStart, llm.SEMessageDelta, llm.SEMessageStop:
 		ready = b.closeLegacy()
+	case llm.SEToolUseStop:
+		if ev.ToolIndex == nil {
+			ready = b.closeLegacy()
+		}
 	}
 	if ev.Type == llm.SEToolUseStart {
 		t := &bufferedStreamTool{ordinal: len(b.tools), indexed: ev.ToolIndex != nil}

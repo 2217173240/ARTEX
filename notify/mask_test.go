@@ -430,3 +430,31 @@ func TestPrepareConfigUpdateRejectsMaskedInContainer(t *testing.T) {
 		t.Fatalf("正常提交新请求头不应被拦: %v", err)
 	}
 }
+
+// A tail hint is only safe while at least as many characters stay hidden as are
+// shown (< 12 runes gets no hint).
+func TestMaskedValueGivesNoHintUntilTheTailIsASmallShare(t *testing.T) {
+	for _, secret := range []string{
+		"abcdefg",     // 7
+		"abcdefgh",    // 8
+		"token1234",   // 9
+		"shortsecret", // 11
+		"密码密钥abc",     // 7 runes, multi-byte
+		"密码密钥abcd",    // 8 runes, multi-byte
+	} {
+		if got := MaskedValue(secret); got != MaskedPrefix {
+			t.Errorf("MaskedValue(%q) = %q, want no hint (%q)", secret, got, MaskedPrefix)
+		}
+	}
+	for _, secret := range []string{
+		"abcdefghijkl",      // 12
+		"https://real/hook", // 17
+		"https://oapi.dingtalk.com/robot/send?access_token=" + "abcdef123456",
+	} {
+		got := MaskedValue(secret)
+		runes := []rune(secret)
+		if got == MaskedPrefix || !strings.HasSuffix(got, string(runes[len(runes)-6:])) {
+			t.Errorf("MaskedValue(%q) = %q, want the six-character tail hint", secret, got)
+		}
+	}
+}

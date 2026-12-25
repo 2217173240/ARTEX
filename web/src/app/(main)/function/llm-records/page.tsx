@@ -301,14 +301,21 @@ export default function LLMRecordsPage() {
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             placeholder={uiText("搜索 Session ID...")}
+            aria-label={uiText("搜索 Session ID...")}
             value={session}
             onChange={(e) => setSession(e.target.value)}
             className="h-8 pl-8"
           />
         </div>
-        <Input placeholder="Model" className="h-8 w-48" value={model} onChange={(e) => setModel(e.target.value)} />
+        <Input
+          placeholder="Model"
+          aria-label={uiText("模型")}
+          className="h-8 w-48"
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+        />
         <Select value={pickedTask} onValueChange={setPickedTask}>
-          <SelectTrigger size="sm" className="w-56">
+          <SelectTrigger size="sm" className="w-56" aria-label={uiText("选择任务…")}>
             <SelectValue placeholder={uiText("选择任务…")} />
           </SelectTrigger>
           <SelectContent>
@@ -338,7 +345,7 @@ export default function LLMRecordsPage() {
           {uiText("删除任务对话")}
         </Button>
         <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger size="sm" className="w-28" aria-label={uiText("每页条数")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
