@@ -37,6 +37,7 @@ type sideQuestionState struct {
 	seen         map[string][2]int64
 	retries      map[string]sideCheckpointRetry
 	runs         map[string]sideRun
+	watchers     map[string]map[chan struct{}]struct{}
 	done         chan struct{}
 	outputTokens int
 }
@@ -84,7 +85,7 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 }
 
 func (s *Server) initSideQuestions() {
-	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, retries: map[string]sideCheckpointRetry{}, runs: map[string]sideRun{}, done: make(chan struct{})}
+	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, retries: map[string]sideCheckpointRetry{}, runs: map[string]sideRun{}, watchers: map[string]map[chan struct{}]struct{}{}, done: make(chan struct{})}
 	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
 	}
@@ -351,6 +352,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 			writeErr(w, 500, err.Error())
 			return
 		}
+		s.notifySideAll()
 		writeJSON(w, 200, map[string]bool{"cleared": true})
 		return
 	}
@@ -508,6 +510,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 			log.Printf("[btw] answer persistence: %v", err)
 			return true, err
 		}
+		s.notifySideRequest(e.ID)
 		return ok, nil
 	}
 	memory, runErr := s.m.pg.SideMemory(ctx, e)
@@ -573,6 +576,65 @@ func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"cancelled": true})
 }
 
+func (s *Server) watchSideRequest(id string) (<-chan struct{}, func()) {
+	if s.side == nil {
+		return nil, func() {}
+	}
+	ch := make(chan struct{}, 1)
+	s.side.mu.Lock()
+	if s.side.watchers == nil {
+		s.side.watchers = map[string]map[chan struct{}]struct{}{}
+	}
+	if s.side.watchers[id] == nil {
+		s.side.watchers[id] = map[chan struct{}]struct{}{}
+	}
+	s.side.watchers[id][ch] = struct{}{}
+	s.side.mu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			s.side.mu.Lock()
+			if m := s.side.watchers[id]; m != nil {
+				delete(m, ch)
+				if len(m) == 0 {
+					delete(s.side.watchers, id)
+				}
+			}
+			s.side.mu.Unlock()
+		})
+	}
+}
+
+func (s *Server) notifySideRequest(id string) {
+	if s.side == nil {
+		return
+	}
+	s.side.mu.Lock()
+	for ch := range s.side.watchers[id] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.side.mu.Unlock()
+}
+
+func (s *Server) notifySideAll() {
+	if s.side == nil {
+		return
+	}
+	s.side.mu.Lock()
+	for _, set := range s.side.watchers {
+		for ch := range set {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	s.side.mu.Unlock()
+}
+
 func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 	authorized, ok := s.streamAuthorization(w, r)
 	if !ok {
@@ -584,6 +646,9 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("requestID")
+	// Register before the initial DB read so updates between snapshot and wait are never missed.
+	notifyCh, unsub := s.watchSideRequest(id)
+	defer unsub()
 	first, err := s.m.pg.SideRequest(r.Context(), id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -597,8 +662,8 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	seq := int64(-1)
-	tick := time.NewTicker(250 * time.Millisecond)
-	defer tick.Stop()
+	fallback := time.NewTicker(5 * time.Second)
+	defer fallback.Stop()
 	heartbeat := time.NewTicker(streamAuthInterval)
 	defer heartbeat.Stop()
 	for {
@@ -632,7 +697,8 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.lifecycleCtx().Done():
 			return
-		case <-tick.C:
+		case <-notifyCh:
+		case <-fallback.C:
 		case <-heartbeat.C:
 			if !authorized(true) {
 				return

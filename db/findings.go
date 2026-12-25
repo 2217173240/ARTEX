@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DBFinding is a row in the standalone findings table. It persists across task
@@ -92,10 +93,27 @@ func ValidSeverity(s string) bool {
 	return false
 }
 
+// MaxFindingNameRunes is the maximum rune count kept for a finding name or
+// consolidated finding case title.
+const MaxFindingNameRunes = 60
+
+// NormalizeFindingName trims surrounding whitespace, collapses runs of whitespace
+// (including newlines) into a single space, and truncates to MaxFindingNameRunes
+// on UTF-8 rune boundaries so multi-byte characters are never split.
+func NormalizeFindingName(name string) string {
+	cleaned := strings.Join(strings.Fields(name), " ")
+	if utf8.RuneCountInString(cleaned) <= MaxFindingNameRunes {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	return strings.TrimSpace(string(runes[:MaxFindingNameRunes]))
+}
+
 // AddFinding inserts a finding into the standalone findings table. taskID and
 // nodeID may be 0 (stored as NULL). name may be "" (frontend falls back to
 // vulnclass). Returns the new finding id.
 func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
+	name = NormalizeFindingName(name)
 	aidsJSON, _ := json.Marshal(assetIDs)
 	if assetIDs == nil {
 		aidsJSON = []byte("[]")
@@ -821,7 +839,7 @@ func (d *DB) SetFindingSeverity(id int64, severity string) (int64, error) {
 // SetFindingName updates one finding's 漏洞名称 (+ node payload sync). Empty name is
 // allowed — the frontend falls back to the vuln class for display.
 func (d *DB) SetFindingName(id int64, name string) (int64, error) {
-	return d.setFindingCol(id, "name", "name", name)
+	return d.setFindingCol(id, "name", "name", NormalizeFindingName(name))
 }
 
 // SetFindingVulnClass updates one finding's 漏洞类别 (+ node payload sync).

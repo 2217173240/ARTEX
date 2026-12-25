@@ -22,34 +22,36 @@ CodeQL 的 Go 任务也显式选择同一工具链；其他语言不安装 Go，
 | 任务 | 保留的校验 |
 | --- | --- |
 | changes | 路径分类（`scripts/ci-changes.py`）与仓库级门禁防篡改自检（`scripts/check-gate-integrity.py`，所有 PR 与 push 必跑） |
-| backend-race | 动态枚举全部根模块 package，分成三个互不重叠的分片；分片按 `scripts/package-timings.json` 的实测时长做 LPT（最长优先）均衡，时长表缺失或包无数据时按默认估值，表整体缺失时退回轮转。每个 package 使用独立 PostgreSQL 数据库，执行 `go test -race -count=1`，仅排除需要真实模型凭据的既有 `TestLiveContextReview` |
-| backend-tools | 两个嵌套 Go 模块运行全包测试。`mcphttp`、`selfupdate` 全包和 `server` 中选定的测试运行三轮竞态检查。任务还运行静态采集与 CI 辅助程序回归，后者读取 Git 提交历史。 |
-| frontend | Biome 静态检查、Node 测试、TypeScript、Go↔TS DTO 契约校验（`check-dto-contract.mjs`）、严格翻译覆盖审计、非 mock 与 mock 静态导出审计、npm 依赖审计 |
-| native | Windows、macOS、Linux 的 AMD64/ARM64 普通构建和内嵌界面构建、原生回归、安装与升级生命周期 |
+| backend-race | 动态枚举全部根模块 package，按 `--shards 5 --split-package github.com/Autumn-27/artex/server=3` 拆成五个互不重叠的分片；重包 `server` 按 `scripts/package-timings.json` 的 `_test_timings` 拆成三个精确互斥 `-run` 切片并与其他 package 一起做 LPT（最长优先）均衡。每个 package 使用临时 PostgreSQL（`postgres:16-alpine`，测试容器内关闭 `synchronous_commit`）独立建库，执行 `go test -race -count=1`，仅排除需要真实模型凭据的既有 `TestLiveContextReview` |
+| backend-tools | 两个嵌套 Go 模块（`third_party/norma`、`third_party/go-mitmproxy`）全包竞态测试，以及静态采集与 CI 辅助程序回归（需完整 Git 提交历史） |
+| backend-soak | 与 `backend-race`、`backend-tools` 并行运行 `make test-race-soak`（`mcphttp`、`selfupdate` 全包与 `server` 选定测试的三轮竞态检查） |
+| frontend-ui | 轻量前置任务：仅安装 npm 依赖并构建、审计与上传 `ci-only-mock-ui` 产物，让 `native` 与 `image` 无需等待全量前端检查即可提前启动 |
+| frontend | 并行运行 Biome 静态检查、Node 测试、TypeScript、Go↔TS DTO 契约校验（`check-dto-contract.mjs`）、严格翻译覆盖审计与 npm 依赖审计，再执行非 mock 生产静态导出构建与审计 |
+| native | Windows、macOS、Linux 的 AMD64/ARM64 普通构建和内嵌界面构建、并行原生回归与打包、安装与升级生命周期验证 |
 | image | 内嵌二进制、容器启动、离线浏览器工具、镜像各层私有文件排除 |
 | security | 采集依赖与运行回归、发行辅助程序、发布输入、当前文件和完整提交历史密钥扫描 |
 
-frontend 先构建并审计生产静态导出，再构建并审计 mock 导出。native 和 image 使用同一份 `ci-only-mock-ui` 产物。普通构建在对应原生平台完成。发布流程独立构建生产前端。
+`frontend-ui` 负责构建、审计并上传 `native` 与 `image` 消费的 `ci-only-mock-ui` 产物；`frontend` 与其并行运行静态检查、单测、依赖审计及生产非 mock 静态导出审计。普通构建在对应原生平台完成，发布流程独立构建生产前端。
 
 `make audit-ui` 在本地运行 Chromium、bugx 和 Lighthouse。`make audit-sast` 对 `git archive HEAD` 的快照运行 bugx。`quality` 校验这两个脚本的部分行为，完整审计需要分别运行对应命令。
 
 ## 缓存与工具
 
-Node 使用 `setup-node` 的 npm 缓存，仍通过 lockfile 执行 `npm ci`。Go 使用 `setup-go` 的模块与编译缓存；依赖键覆盖本次任务实际使用的模块。原生测试与发行构建统一 `-trimpath`，复用编译缓存，同时保留 `-count=1` 强制执行测试。
+所有 Ubuntu 任务统一固定在 `ubuntu-24.04`（预装 Go 1.27.4，不再同时保留 `ubuntu26` 与 `ubuntu24` 双份缓存）。Linux x64 的 `-race`（`CGO_ENABLED=1`）Go 缓存与 `native`/`image` 的非 race（`CGO_ENABLED=0`）Go 缓存通过 `setup-go` 的 `cache-dependency-path` 隔离复用，避免竞态任务命中非 race 主键后每次重编标准库和依赖。重包 `server` 的测试拆分通过 `go list -json` 获取 build-tag 解析后的测试文件并静态扫描顶层 `Test*` 函数，避免 `go test -list` 先行编译链接整包。Node 使用 `setup-node` 的 npm 缓存，仍通过 lockfile 执行 `npm ci`。Go 使用 `setup-go` 的模块与编译缓存；依赖键覆盖本次任务实际使用的模块。原生测试与发行构建统一 `-trimpath`，复用编译缓存，同时保留 `-count=1` 强制执行测试。
 
-前端另缓存 `.next/cache` 和 TypeScript 编译元数据，按平台、Node 版本、构建模式、依赖、配置和源码区分。每次仍执行全部 Node 测试、独立 TypeScript 检查和静态导出，不缓存测试结果或导出产物。
+前端 `.next/cache` 与 TypeScript 增量元数据仅按平台、Node 版本、依赖 lockfile 与 Next/TS 配置生成缓存键（不把 `web/src/**` 纳入键哈希），避免每次改前端源码都新写约 115 MB 缓存冲爆 10 GB 配额；`frontend-ui` 只读恢复缓存，由 `frontend` 维护可复用基线。每次仍执行全部 Node 测试、独立 TypeScript 检查和静态导出，不缓存测试结果或导出产物。
 
 PR 缓存限定在 merge ref，不能污染 main 缓存。main push 可更新可信缓存；release 和 offline workflow 的 `cache-mode: read` 继续限制缓存写入。缓存不保存应用配置、模型凭据、数据库、发行包或容器镜像层。
 
-PR 关闭后，独立 `cache-cleanup.yml` 使用 `pull_request_target: closed` 回收该 PR 的 `refs/pull/<number>/merge` 缓存。该任务不检出代码、不安装工具链、不读写构建缓存，仅授予删除缓存所需的 `actions: write` 和核实 PR 当前状态所需的 `pull-requests: read`；先核实 PR 已关闭，再通过分页 REST 查询和精确 ref 筛选逐 ID 删除。main 与开放 PR 的缓存保留。[GitHub 缓存管理文档](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manage-caches)说明了关闭 PR 后清理缓存的用途和事件权限。
+PR 关闭后，独立 `cache-cleanup.yml` 通过 `pull_request: types: [closed]`（同仓库 PR）、`push` 到 `main`、每日定时任务与 `workflow_dispatch` 回收已关闭 PR 的 `refs/pull/<number>/merge` 缓存（不再使用公开仓库默认阻断的 `pull_request_target`）。该任务不检出代码、不安装工具链、不读写构建缓存，仅授予删除缓存所需的 `actions: write` 与核实 PR 状态所需的 `pull-requests: read`；先核实 PR 已关闭，再通过分页 REST 查询和精确 ref 筛选逐 ID 删除。main 与开放 PR 的缓存保留。[GitHub 缓存管理文档](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manage-caches)说明了关闭 PR 后清理缓存的用途。
 
-image 与 Linux amd64 native 使用 Ubuntu 24.04、相同的三个模块依赖键及 `-trimpath` 编译参数。image 只读取缓存，两个任务在 frontend 成功后并行；frontend 因文档变更跳过或执行失败时，image 同样跳过。backend-race 的缓存键仅跟随模块依赖变化，执行脚本仍使用 `-count=1` 强制运行测试。
+image 与 Linux amd64 native 共享 `ubuntu-24.04`、相同的三个模块依赖键及 `-trimpath` 编译参数。image 只读取缓存，两个任务在 `frontend-ui` 成功后立即并行；文档变更跳过或 `frontend-ui` 失败时，两者同样跳过。backend-race 的缓存键仅跟随模块依赖变化，执行脚本仍使用 `-count=1` 强制运行测试。
 
-Linux 打包在每个任务中下载一次固定版本的预编译 nFPM，并校验 SHA-256。DEB、RPM 和 previous 包复用该工具，分别保留安装生命周期验证。
+Linux 打包在每个任务中下载一次固定版本的预编译 nFPM，并校验 SHA-256。DEB、RPM 和 previous 包复用该工具，DEB 与 RPM 打包及容器安装生命周期并行执行。
 
 缓存命中以对应 setup action 的恢复日志或命中输出为依据。nFPM 的安装脚本每次执行下载与校验，没有单独配置 Actions 工具缓存；阶段记录的 `0s` 受整秒计时精度影响，不能据此判定缓存命中。分阶段计时用于定位耗时，setup-go 的缓存恢复与工具链安装仍需查看各自日志。
 
-Windows 打包在每个任务中安装一次固定版本、经过 SHA-256 校验的 WiX。当前版本、previous 包和跨架构包复用同一工具；公共打包入口未指定 `WIX_BIN` 时仍使用独立、经过校验的工具安装。
+Windows 打包通过固定版本键缓存经过 SHA-256 校验的 WiX 4.0.6（命中后校验版本，未命中则下载并校验 SHA-256）。当前版本、previous 包和跨架构包复用同一工具并尽可能并行打包，不再生成 `arm64` 校验不消费的 `previous` MSI；公共打包入口未指定 `WIX_BIN` 时仍使用独立、经过校验的工具安装。
 
 ## 耗时判读
 

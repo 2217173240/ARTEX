@@ -3,6 +3,7 @@ package compaction
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -156,6 +157,102 @@ func TestMicroCompactExecuteExtraToolDeferredCalls(t *testing.T) {
 			if got == microClearedMessage {
 				t.Fatalf("extra tool %d (%s) was unexpectedly cleared", i, inputs[i])
 			}
+		}
+	}
+}
+
+func TestMicroCompactIgnoresPreBoundaryResults(t *testing.T) {
+	payload := strings.Repeat("a", 800)
+	var msgs []llm.Message
+	// Put more than microKeepRecent compactable exchanges behind a boundary.
+	for i := range microKeepRecent + 3 {
+		msgs = append(msgs, makeToolExchange(i, "Read", payload)...)
+	}
+	msgs = append(msgs, llm.BoundaryMessage(llm.BoundaryMeta{Trigger: "auto", PreTokens: 50000}))
+	// Post-boundary content is tiny locally (e.g. non-ASCII/dense text undercounted
+	// by chars/4), while lastInputTokens accurately reports that we are over threshold.
+	msgs = append(msgs, llm.UserText("hi"))
+	msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("ok")}})
+
+	sumCalls := 0
+	c := New(Config{ContextWindow: 100000, MaxOutputTokens: 8000, KeepRecent: 1}, func(context.Context, []llm.Message) (string, error) {
+		sumCalls++
+		return "Summary:\npost-boundary digest", nil
+	})
+	// lastInputTokens is over autoThreshold (79000), local estimate is ~1 token.
+	out := c.Pre(context.Background(), msgs, 85000)
+	if sumCalls != 1 {
+		t.Fatalf("autoCompact calls = %d, want 1 (pre-boundary microCompact must not discard lastInputTokens)", sumCalls)
+	}
+	if got := toolResultText(out[1]); got == microClearedMessage {
+		t.Fatal("pre-boundary tool result was modified by microCompact")
+	}
+}
+
+func TestCompactorTrippedRecoversOnReactiveAndCooldown(t *testing.T) {
+	var msgs []llm.Message
+	for i := range 10 {
+		msgs = append(msgs, llm.UserText(fmt.Sprintf("msg-%d %s", i, strings.Repeat("x", 100))))
+	}
+	shouldFail := true
+	calls := 0
+	c := New(Config{ContextWindow: 100000, MaxOutputTokens: 8000, KeepRecent: 2}, func(context.Context, []llm.Message) (string, error) {
+		calls++
+		if shouldFail {
+			return "", errors.New("transient summarizer outage")
+		}
+		return "Summary:\nrecovered", nil
+	})
+	for range maxAutoCompactFails {
+		_ = c.Pre(context.Background(), msgs, 90000)
+	}
+	if !c.tripped {
+		t.Fatal("expected compactor to trip after maxAutoCompactFails consecutive errors")
+	}
+	callsBeforeOpen := calls
+	_ = c.Pre(context.Background(), msgs, 90000)
+	if calls != callsBeforeOpen {
+		t.Fatal("expected tripped compactor to skip immediate Pre retry")
+	}
+
+	// Summarizer recovers: Reactive prompt-too-long must retry and reset tripped.
+	shouldFail = false
+	out, shrank := c.Reactive(context.Background(), msgs)
+	if !shrank || boundaryCount(out) != 1 || c.tripped {
+		t.Fatalf("expected Reactive to recover after outage: shrank=%v boundaries=%d tripped=%v", shrank, boundaryCount(out), c.tripped)
+	}
+
+	// Trip again and verify Pre recovers after the cooldown turns elapse.
+	shouldFail = true
+	for range maxAutoCompactFails {
+		_ = c.Pre(context.Background(), msgs, 90000)
+	}
+	if !c.tripped {
+		t.Fatal("expected second trip")
+	}
+	shouldFail = false
+	recovered := false
+	for range 20 {
+		out := c.Pre(context.Background(), msgs, 90000)
+		if boundaryCount(out) > 0 && !c.tripped {
+			recovered = true
+			break
+		}
+	}
+	if !recovered {
+		t.Fatal("tripped compactor never recovered across subsequent Pre calls")
+	}
+}
+
+func TestAutoThresholdNeverUnderflowsSmallWindow(t *testing.T) {
+	for _, cfg := range []Config{
+		{ContextWindow: 32000, MaxOutputTokens: 20000},
+		{ContextWindow: 4000, MaxOutputTokens: 20000},
+		{ContextWindow: 1000, MaxOutputTokens: 1000},
+	} {
+		c := New(cfg, nil)
+		if got := c.autoThreshold(); got <= 0 {
+			t.Fatalf("Config=%+v: autoThreshold() = %d, want > 0", cfg, got)
 		}
 	}
 }

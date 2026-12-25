@@ -84,10 +84,11 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	return f
 }
 
-// compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
+// compiledRule is an InterceptRule with the regex and config digest pre-computed.
 type compiledRule struct {
 	db.InterceptRule
-	re *regexp.Regexp
+	re           *regexp.Regexp
+	configDigest string
 }
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
@@ -199,7 +200,11 @@ func (i *Interceptor) cacheLocked(rules []db.InterceptRule, names []string) {
 		if !r.Enabled {
 			continue
 		}
-		cr := compiledRule{InterceptRule: r}
+		configJSON, _ := json.Marshal(r)
+		cr := compiledRule{
+			InterceptRule: r,
+			configDigest:  digestInput(configJSON),
+		}
 		if r.MatchType == "regex" {
 			re, err := regexp.Compile(r.Pattern)
 			if err != nil {
@@ -418,13 +423,10 @@ func (i *Interceptor) judgeEnabled() (bool, error) {
 }
 
 func (i *Interceptor) judgeConfigForEnabled(enabled bool) (JudgeConfig, error) {
-	values := make(map[string]string)
-	for _, key := range []string{settingJudgeProfileID, settingJudgePrompt, settingJudgeTimeoutSecs, settingJudgeFailAction, settingJudgeAskTimeoutSecs, settingJudgeAskTimeoutAction} {
-		v, _, err := i.db.GetSetting(key)
-		if err != nil {
-			return JudgeConfig{}, fmt.Errorf("read %s: %w", key, err)
-		}
-		values[key] = v
+	keys := []string{settingJudgeProfileID, settingJudgePrompt, settingJudgeTimeoutSecs, settingJudgeFailAction, settingJudgeAskTimeoutSecs, settingJudgeAskTimeoutAction}
+	values, err := i.db.GetSettings(keys)
+	if err != nil {
+		return JudgeConfig{}, fmt.Errorf("read judge settings: %w", err)
 	}
 	c := JudgeConfig{
 		Enabled:           enabled,
@@ -471,14 +473,12 @@ func settingChoice(v, def string, allowed ...string) string {
 // is the effective prompt (built-in template when unset), so the UI can prefill.
 func (i *Interceptor) GetJudgeConfig() (JudgeConfig, error) { return i.judgeConfig() }
 
-// SetJudgeConfig persists the judge configuration. An empty Prompt clears the
-// override (the built-in template is used again).
+// SetJudgeConfig persists the judge configuration atomically in one transaction.
+// An empty Prompt clears the override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
-	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
-		return err
+	enabledStr := "false"
+	if c.Enabled {
+		enabledStr = "true"
 	}
 	// Store the prompt only when it differs from the built-in template, so version
 	// updates to DefaultJudgePrompt flow through for users who never customized it.
@@ -486,22 +486,15 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
 		promptToStore = c.Prompt
 	}
-	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
-		return err
-	}
-	return nil
+	return i.db.SetSettings([]db.SettingKV{
+		{Key: settingJudgeEnabled, Value: enabledStr},
+		{Key: settingJudgeProfileID, Value: strconv.FormatInt(c.ProfileID, 10)},
+		{Key: settingJudgePrompt, Value: promptToStore},
+		{Key: settingJudgeTimeoutSecs, Value: strconv.Itoa(c.TimeoutSeconds)},
+		{Key: settingJudgeFailAction, Value: c.FailAction},
+		{Key: settingJudgeAskTimeoutSecs, Value: strconv.Itoa(c.AskTimeoutSeconds)},
+		{Key: settingJudgeAskTimeoutAction, Value: c.AskTimeoutAction},
+	})
 }
 
 // Judge runs the LLM fallback judge for a tool call that matched no rule. It
@@ -608,15 +601,21 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool, erro
 	if err != nil {
 		return Decision{}, false, err
 	}
+	cache := matchInputCache{toolName: toolName, raw: input}
 	for _, r := range rules {
-		if ruleMatches(r, toolName, input) {
+		if ruleMatchesCached(r, &cache) {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
 			}
-			configJSON, _ := json.Marshal(r.InterceptRule)
+			digest := r.configDigest
+			if digest == "" {
+				configJSON, _ := json.Marshal(r.InterceptRule)
+				digest = digestInput(configJSON)
+			}
 			return Decision{
-				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+				RuleName:       r.Name,
+				ConfigDigest:   digest,
 				Action:         r.Action,
 				Message:        msg,
 				RuleID:         r.ID,
@@ -637,30 +636,131 @@ func isWorkspaceFileEditTool(toolName string) bool {
 	return false
 }
 
+type jsonStringLeaf struct {
+	raw       []byte // non-nil when pure ASCII without escapes (zero-copy slice of input)
+	unescaped string // decoded string when escapes or non-ASCII bytes are present
+}
+
+type matchInputCache struct {
+	toolName   string
+	raw        []byte
+	rawStr     string
+	hasRawStr  bool
+	jsonParsed bool
+	jsonValid  bool
+	jsonLeaves []jsonStringLeaf
+}
+
+func (c *matchInputCache) toolInputString() string {
+	if !c.hasRawStr {
+		c.rawStr = string(c.raw)
+		c.hasRawStr = true
+	}
+	return c.rawStr
+}
+
+func (c *matchInputCache) decodedJSONStrings() ([]jsonStringLeaf, bool) {
+	if !c.jsonParsed {
+		c.jsonParsed = true
+		if json.Valid(c.raw) {
+			c.jsonValid = true
+			c.jsonLeaves = extractJSONStringValues(c.raw)
+		}
+	}
+	return c.jsonLeaves, c.jsonValid
+}
+
+// extractJSONStringValues scans already-validated JSON (guaranteed by json.Valid)
+// and collects only string value leaves, excluding object keys. Pure-ASCII
+// unescaped strings are referenced zero-copy; escaped or non-ASCII strings go
+// through encoding/json.Unmarshal to preserve exact escape and UTF-8 handling.
+func extractJSONStringValues(data []byte) []jsonStringLeaf {
+	var leaves []jsonStringLeaf
+	var stack [16]bool
+	inObjStack := stack[:0]
+	expectKey := false
+
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '{':
+			inObjStack = append(inObjStack, true)
+			expectKey = true
+		case '[':
+			inObjStack = append(inObjStack, false)
+			expectKey = false
+		case '}', ']':
+			if len(inObjStack) > 0 {
+				inObjStack = inObjStack[:len(inObjStack)-1]
+			}
+			expectKey = false
+		case ',':
+			expectKey = len(inObjStack) > 0 && inObjStack[len(inObjStack)-1]
+		case ':':
+			expectKey = false
+		case '"':
+			start := i + 1
+			needsDecode := false
+			j := start
+			for j < len(data) {
+				b := data[j]
+				if b == '"' {
+					break
+				}
+				if b == '\\' {
+					needsDecode = true
+					j += 2
+					continue
+				}
+				if b >= 0x80 {
+					needsDecode = true
+				}
+				j++
+			}
+			if !expectKey {
+				if !needsDecode {
+					leaves = append(leaves, jsonStringLeaf{raw: data[start:j]})
+				} else {
+					var s string
+					if err := json.Unmarshal(data[i:j+1], &s); err == nil {
+						leaves = append(leaves, jsonStringLeaf{unescaped: s})
+					}
+				}
+			}
+			i = j
+		}
+	}
+	return leaves
+}
+
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	cache := matchInputCache{toolName: toolName, raw: input}
+	return ruleMatchesCached(r, &cache)
+}
+
+func ruleMatchesCached(r compiledRule, c *matchInputCache) bool {
 	// Built-in [内置] tool_input patterns target destructive shell/DB/HTTP
 	// actions and would falsely block reports or PoCs written with file-editing
 	// tools; custom user rules and the LLM judge still apply to file edits.
-	if strings.HasPrefix(r.Name, "[内置]") && r.MatchTarget == "tool_input" && isWorkspaceFileEditTool(toolName) {
+	if strings.HasPrefix(r.Name, "[内置]") && r.MatchTarget == "tool_input" && isWorkspaceFileEditTool(c.toolName) {
 		return false
 	}
-	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
-		subject = toolName
+		if r.MatchType == "regex" {
+			return r.re != nil && r.re.MatchString(c.toolName)
+		}
+		return strings.Contains(c.toolName, r.Pattern)
 	case "tool_input":
-		subject = string(input)
-	default:
-		return false
-	}
-	if r.MatchType == "regex" {
+		if r.MatchType != "regex" {
+			return strings.Contains(c.toolInputString(), r.Pattern)
+		}
 		if r.re == nil {
 			return false
 		}
-		if r.re.MatchString(subject) {
+		if r.re.Match(c.raw) {
 			return true
 		}
-		if r.MatchTarget != "tool_input" || (r.Action != "deny" && r.Action != "ask") || !json.Valid(input) {
+		if r.Action != "deny" && r.Action != "ask" {
 			return false
 		}
 		// Match decoded payload values independently; keys and field boundaries
@@ -668,15 +768,23 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		// rules that intentionally target JSON syntax. Only restrictive rules gain
 		// decoded matching: an unrelated leaf must not broaden an automatic allow.
 		// This is not a command sandbox.
-		var payload any
-		decoder := json.NewDecoder(bytes.NewReader(input))
-		decoder.UseNumber() // Valid JSON numbers need not fit in float64.
-		if err := decoder.Decode(&payload); err != nil {
+		leaves, valid := c.decodedJSONStrings()
+		if !valid {
 			return false
 		}
-		return matchesJSONStrings(r.re, payload)
+		for _, leaf := range leaves {
+			if leaf.raw != nil {
+				if r.re.Match(leaf.raw) {
+					return true
+				}
+			} else if r.re.MatchString(leaf.unescaped) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
 	}
-	return strings.Contains(subject, r.Pattern)
 }
 
 func matchesJSONStrings(re *regexp.Regexp, value any) bool {
@@ -754,6 +862,9 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	// registered. Re-read after registration so that decision cannot be lost;
 	// later decisions will be delivered through ch.
 	if saved, err := i.db.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
+		if ctx.Err() != nil {
+			return false
+		}
 		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
 	}
 
@@ -783,15 +894,19 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+			if resolved, err := i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消"); err == nil && resolved {
+				_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+			}
 			return false
 		}
 	}
 
+	const maxAskTimeoutSeconds = 86400
 	secs := dec.TimeoutSeconds
 	if secs <= 0 {
 		secs = 60
+	} else if secs > maxAskTimeoutSeconds {
+		secs = maxAskTimeoutSeconds
 	}
 	timer := time.NewTimer(time.Duration(secs) * time.Second)
 	defer timer.Stop()
@@ -804,8 +919,26 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if allowed {
 			action = "allow"
 		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+		var (
+			resolved bool
+			err      error
+		)
+		baseCtx := context.WithoutCancel(ctx)
+		for attempt := 0; attempt < 3; attempt++ {
+			attemptCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+			resolved, err = i.db.ResolveInterceptContext(attemptCtx, pendingID, "timeout", action, "审批超时，按超时策略处理")
+			cancel()
+			if err == nil {
+				break
+			}
+			if attempt < 2 {
+				time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+			}
+		}
 		if err != nil {
+			return false
+		}
+		if ctx.Err() != nil {
 			return false
 		}
 		if !resolved {
@@ -814,8 +947,9 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		}
 		return allowed
 	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+		if resolved, err := i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消"); err == nil && resolved {
+			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+		}
 		return false
 	}
 }

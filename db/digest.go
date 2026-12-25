@@ -67,20 +67,39 @@ func (s *ExplorationStore) ApplyStampOps(ops []StampOp) error {
 	if len(ops) == 0 {
 		return nil
 	}
+	// Deduplicate by node ID keeping the last op, matching sequential execution.
+	lastByID := make(map[int64]StampOp, len(ops))
+	for _, o := range ops {
+		lastByID[o.ID] = o
+	}
+	var clearIDs []int64
+	setByRound := make(map[int64][]int64)
+	for _, o := range lastByID {
+		if o.Set {
+			setByRound[o.Round] = append(setByRound[o.Round], o.ID)
+		} else {
+			clearIDs = append(clearIDs, o.ID)
+		}
+	}
+	rounds := make([]int64, 0, len(setByRound))
+	for r := range setByRound {
+		rounds = append(rounds, r)
+	}
+	sort.Slice(rounds, func(i, j int) bool { return rounds[i] < rounds[j] })
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, o := range ops {
-		if o.Set {
-			if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=$1 WHERE id=$2 AND exploration_id=$3`, o.Round, o.ID, s.expID); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=NULL WHERE id=$1 AND exploration_id=$2`, o.ID, s.expID); err != nil {
-				return err
-			}
+	if len(clearIDs) > 0 {
+		if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=NULL WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, clearIDs); err != nil {
+			return err
+		}
+	}
+	for _, r := range rounds {
+		if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=$1 WHERE exploration_id=$2 AND id = ANY($3::bigint[])`, r, s.expID, setByRound[r]); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -134,13 +153,17 @@ VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`,
 		s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
 		return 0, err
 	}
+	members := make([]int64, 0, len(memberIDs))
 	for _, m := range memberIDs {
-		if m == id {
-			continue
+		if m != id {
+			members = append(members, m)
 		}
+	}
+	if len(members) > 0 {
 		if _, err := tx.Exec(`
-INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, m); err != nil {
+INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+SELECT $1, $2, $3, m FROM unnest($4::bigint[]) AS m
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, members); err != nil {
 			return 0, err
 		}
 	}
@@ -171,18 +194,20 @@ func (s *ExplorationStore) ReplaceDigests(ctx context.Context, staleIDs []int64,
 VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`, s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
 			return err
 		}
-		for _, member := range replacement.MemberIDs {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, member); err != nil {
+		if len(replacement.MemberIDs) > 0 {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+SELECT $1, $2, $3, m FROM unnest($4::bigint[]) AS m
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, replacement.MemberIDs); err != nil {
 				return err
 			}
 		}
 	}
-	for _, id := range staleIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, id, RelCovers); err != nil {
+	if len(staleIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id = ANY($2::bigint[]) AND rel=$3`, s.expID, staleIDs, RelCovers); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=$3 AND kind=$4`, StateDigestSuperseded, id, s.expID, KindDigest); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state=$1 WHERE id = ANY($2::bigint[]) AND exploration_id=$3 AND kind=$4`, StateDigestSuperseded, staleIDs, s.expID, KindDigest); err != nil {
 			return err
 		}
 	}
@@ -238,6 +263,36 @@ func (s *ExplorationStore) DigestMembers(digestID int64) ([]int64, error) {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids, rows.Err()
+}
+
+// DigestMembersBatch returns sorted member ids for each requested digest id in
+// a single query.
+func (s *ExplorationStore) DigestMembersBatch(digestIDs []int64) (map[int64][]int64, error) {
+	return s.DigestMembersBatchContext(context.Background(), digestIDs)
+}
+
+// DigestMembersBatchContext returns sorted member ids for each requested digest
+// id in a single ANY($2) query with context cancellation support.
+func (s *ExplorationStore) DigestMembersBatchContext(ctx context.Context, digestIDs []int64) (map[int64][]int64, error) {
+	out := make(map[int64][]int64, len(digestIDs))
+	if len(digestIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT src_id, dst_id FROM exploration_edges
+		WHERE exploration_id=$1 AND rel=$2 AND src_id = ANY($3::bigint[])
+		ORDER BY src_id, dst_id`, s.expID, RelCovers, digestIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var src, dst int64
+		if err := rows.Scan(&src, &dst); err != nil {
+			return nil, err
+		}
+		out[src] = append(out[src], dst)
+	}
+	return out, rows.Err()
 }
 
 // SupersedeDigests retires digest nodes (state→superseded) AND removes their

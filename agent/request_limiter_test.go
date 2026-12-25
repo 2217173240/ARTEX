@@ -462,7 +462,7 @@ func TestProviderRateLimitPublicFactory(t *testing.T) {
 						t.Fatalf("got %v, want quota wait deadline", err)
 					}
 					if i == 0 {
-						if !IsQuotaExhaustedMessage(err.Error()) || !strings.Contains(err.Error(), "402") {
+						if !IsQuotaExhaustedError(err) || !strings.Contains(err.Error(), "402") {
 							t.Fatalf("lost quota normalization: %v", err)
 						}
 						attempts := capture.Attempts()

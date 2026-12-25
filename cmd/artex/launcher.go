@@ -24,6 +24,7 @@ import (
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/distribution"
+	"github.com/Autumn-27/artex/internal/httpsecurity"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -63,7 +64,11 @@ func launcherRequest(s launcherState, method, path string) (*http.Response, erro
 		return nil, e
 	}
 	r.Header.Set("Authorization", "Bearer "+s.Token)
-	return (&http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(r)
+	return httpsecurity.NewSafeClient(
+		httpsecurity.TargetPolicy{Prefix: "launcher", AllowLoopback: true},
+		2*time.Second,
+		func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	).Do(r)
 }
 func runLauncher(args []string, stdout, stderr io.Writer) int {
 	noBrowser := false
@@ -484,7 +489,11 @@ func launcherServe(home string, stdout, stderr io.Writer) int {
 					case <-time.After(100 * time.Millisecond):
 					}
 					// Health is probed only on the newly launched child's selected port; the child must still be alive.
-					resp, e := (&http.Client{Timeout: 200 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Get("http://" + addr + "/api/health")
+					resp, e := httpsecurity.NewSafeClient(
+						httpsecurity.TargetPolicy{Prefix: "launcher", AllowLoopback: true},
+						200*time.Millisecond,
+						func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+					).Get("http://" + addr + "/api/health")
 					if e == nil {
 						resp.Body.Close()
 						if resp.StatusCode == 200 && resp.Header.Get("X-ARTEX-Launch-Token") == childToken {

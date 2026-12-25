@@ -44,6 +44,34 @@ var (
 // Projection calls this before hashing: a tag inside the identity would make
 // the id drift every turn the tag is re-rendered.
 func StripRefTag(s string) string {
+	end := len(s)
+	for end > 0 {
+		switch s[end-1] {
+		case ' ', '\t', '\n', '\r', '\f':
+			end--
+			continue
+		}
+		break
+	}
+	if end < 2 || s[end-2] != '/' || s[end-1] != '>' {
+		return s
+	}
+	idx := strings.LastIndex(s[:end], "<noa-ref")
+	if idx < 0 {
+		return s
+	}
+	if idx == 0 {
+		if trailingTagRE.MatchString(s) {
+			return ""
+		}
+		return s
+	}
+	if s[idx-1] == '\n' {
+		if trailingTagRE.MatchString(s[idx-1:]) {
+			return s[:idx-1]
+		}
+		return s
+	}
 	return trailingTagRE.ReplaceAllString(s, "")
 }
 

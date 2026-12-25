@@ -110,6 +110,15 @@ type claimQuery struct {
 	args []any
 }
 
+// DeliveryClaim identifies a claimed delivery row at the exact attempt count
+// returned by ClaimRealtimeDeliveries or ClaimDigestBatch.
+type DeliveryClaim struct {
+	ID       int64
+	Attempts int
+}
+
+const expiredLeaseMaxAttemptsError = "投递尝试已达上限（租约过期），请人工检查后重发"
+
 // ClaimRealtimeDeliveries 领取某渠道一批到期的实时投递，最多 limit 条。
 //
 // 刻意按**单个渠道**领取而不是「全局领一批再挑着发」：限流闸在投递引擎里按渠道
@@ -125,15 +134,15 @@ func (d *DB) ClaimRealtimeDeliveries(ctx context.Context, channelID int64, limit
 	if limit <= 0 {
 		return nil, nil
 	}
-	return d.claimDeliveries(ctx, lease, claimQuery{
+	return d.claimDeliveries(ctx, channelID, lease, claimQuery{
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
-  AND c.enabled AND c.mode = $4
+  AND dd.attempts < $5 AND c.enabled AND c.mode = $4
 ORDER BY dd.next_attempt_at, dd.id
 FOR UPDATE OF dd SKIP LOCKED
-LIMIT $5`,
-		args: []any{channelID, NotifyStatePending, NotifyStateSending, NotifyModeRealtime, limit},
+LIMIT $6`,
+		args: []any{channelID, NotifyStatePending, NotifyStateSending, NotifyModeRealtime, MaxNotifyAttempts, limit},
 	}, nil)
 }
 
@@ -183,14 +192,15 @@ func (d *DB) ClaimDigestBatch(ctx context.Context, channelID int64, limit int, l
 	if limit > MaxDigestBatchSize {
 		limit = MaxDigestBatchSize
 	}
-	out, err := d.claimDeliveries(ctx, lease, claimQuery{
+	out, err := d.claimDeliveries(ctx, channelID, lease, claimQuery{
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
-WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
+WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
+  AND dd.attempts < $4 AND c.enabled
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
-LIMIT $4`,
-		args: []any{channelID, NotifyStatePending, NotifyStateSending, limit},
+LIMIT $5`,
+		args: []any{channelID, NotifyStatePending, NotifyStateSending, MaxNotifyAttempts, limit},
 	}, func(tx *sql.Tx, ids []int64) error {
 		batchID := ids[0]
 		for _, id := range ids {
@@ -206,14 +216,24 @@ WHERE id IN (`+ph+`)`, append([]any{batchID}, idArgs...)...)
 	return out, err
 }
 
-// claimDeliveries 执行「选取 + 置 sending 延长租约 + 读取完整行」，全在一个事务里。
+// claimDeliveries 执行「清理耗尽租约 + 选取 + 置 sending 延长租约 + 读取完整行」，全在一个事务里。
 // postClaim 是可选的附加步骤（汇总批次用它写入 batch_id）。
-func (d *DB) claimDeliveries(ctx context.Context, lease time.Duration, cq claimQuery, postClaim func(*sql.Tx, []int64) error) ([]*NotificationDelivery, error) {
+func (d *DB) claimDeliveries(ctx context.Context, channelID int64, lease time.Duration, cq claimQuery, postClaim func(*sql.Tx, []int64) error) ([]*NotificationDelivery, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck // 提交成功后是 no-op
+	defer tx.Rollback()
+
+	// Repeated crashes after claim can leave expired sending rows with attempts
+	// already at MaxNotifyAttempts. Transition them to failed before selecting
+	// so crash loops never claim past the attempt budget.
+	if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
+SET state=$1, last_error=$2
+WHERE channel_id=$3 AND state=$4 AND next_attempt_at <= now() AND attempts >= $5`,
+		NotifyStateFailed, expiredLeaseMaxAttemptsError, channelID, NotifyStateSending, MaxNotifyAttempts); err != nil {
+		return nil, err
+	}
 
 	ids, err := selectForClaim(ctx, tx, cq.sql, cq.args...)
 	if err != nil {
@@ -278,34 +298,35 @@ func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*Notifica
 	return out, rows.Err()
 }
 
-// MarkDeliveriesSent 把一批投递标记为已送达。
-func (d *DB) MarkDeliveriesSent(ctx context.Context, ids []int64) error {
-	ph, args := placeholders(2, ids)
+// MarkDeliveriesSent 把一批仍由当前领取者持有的投递标记为已送达。
+func (d *DB) MarkDeliveriesSent(ctx context.Context, claims []DeliveryClaim) error {
+	ph, args := claimTuplePlaceholders(3, claims)
 	if len(args) == 0 {
 		return nil
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
-SET state=$1, sent_at=now(), last_error='' WHERE id IN (`+ph+`)`, append([]any{NotifyStateSent}, args...)...)
+SET state=$1, sent_at=now(), last_error=''
+WHERE state=$2 AND (id, attempts) IN (`+ph+`)`, append([]any{NotifyStateSent, NotifyStateSending}, args...)...)
 	return err
 }
 
-// RescheduleDeliveries 把一批投递退回 pending 并推后重试时间。
+// RescheduleDeliveries 把一批仍由当前领取者持有的投递退回 pending 并推后重试时间。
 //
 // 退回 pending 而不是引入新的中间状态，是为了让「还剩几次机会」只由一个地方
 // 表达（MaxNotifyAttempts），避免状态机的分支随重试策略膨胀。
-func (d *DB) RescheduleDeliveries(ctx context.Context, ids []int64, delay time.Duration, errMsg string) error {
-	ph, args := placeholders(4, ids)
+func (d *DB) RescheduleDeliveries(ctx context.Context, claims []DeliveryClaim, delay time.Duration, errMsg string) error {
+	ph, args := claimTuplePlaceholders(5, claims)
 	if len(args) == 0 {
 		return nil
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, next_attempt_at=now()+make_interval(secs => $2), last_error=$3
-WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg)}, args...)...)
+WHERE state=$4 AND (id, attempts) IN (`+ph+`)`,
+		append([]any{NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg), NotifyStateSending}, args...)...)
 	return err
 }
 
-// DeferDeliveries 把一批投递退回 pending、立即可再领，并**撤销领取时计的那一次尝试**。
+// DeferDeliveries 把一批仍由当前领取者持有的投递退回 pending、立即可再领，并**撤销领取时计的那一次尝试**。
 //
 // 用途只有一个：汇总消息按渠道长度上限分段发送时，没装进本条的条目要留到下一批。
 // 那不是失败，所以不该消耗重试预算——领取时 attempts 已经乐观地 +1 了，
@@ -314,27 +335,29 @@ WHERE id IN (`+ph+`)`,
 //
 // GREATEST(...,0) 兜住「有人手工重发把 attempts 清零后又走到这里」的情况，
 // 不让计数变成负数。
-func (d *DB) DeferDeliveries(ctx context.Context, ids []int64, reason string) error {
-	ph, args := placeholders(3, ids)
+func (d *DB) DeferDeliveries(ctx context.Context, claims []DeliveryClaim, reason string) error {
+	ph, args := claimTuplePlaceholders(4, claims)
 	if len(args) == 0 {
 		return nil
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, attempts=GREATEST(attempts-1, 0), next_attempt_at=now(), last_error=$2
-WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStatePending, truncateNotifyError(reason)}, args...)...)
+WHERE state=$3 AND (id, attempts) IN (`+ph+`)`,
+		append([]any{NotifyStatePending, truncateNotifyError(reason), NotifyStateSending}, args...)...)
 	return err
 }
 
-// FailDeliveries 把一批投递标记为最终失败，等待人工在投递历史里重发。
-func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) error {
-	// 占位符从 $3 开始：$1 是 state、$2 是 last_error。
-	ph, args := placeholders(3, ids)
+// FailDeliveries 把一批仍由当前领取者持有的投递标记为最终失败，等待人工在投递历史里重发。
+func (d *DB) FailDeliveries(ctx context.Context, claims []DeliveryClaim, errMsg string) error {
+	// 占位符从 $4 开始：$1 是 state、$2 是 last_error、$3 是当前持有态 sending。
+	ph, args := claimTuplePlaceholders(4, claims)
 	if len(args) == 0 {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries SET state=$1, last_error=$2 WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStateFailed, truncateNotifyError(errMsg)}, args...)...)
+	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
+SET state=$1, last_error=$2
+WHERE state=$3 AND (id, attempts) IN (`+ph+`)`,
+		append([]any{NotifyStateFailed, truncateNotifyError(errMsg), NotifyStateSending}, args...)...)
 	return err
 }
 
@@ -441,6 +464,17 @@ func placeholders(start int, ids []int64) (string, []any) {
 	for i, id := range ids {
 		ph = append(ph, fmt.Sprintf("$%d", start+i))
 		args = append(args, id)
+	}
+	return strings.Join(ph, ","), args
+}
+
+func claimTuplePlaceholders(start int, claims []DeliveryClaim) (string, []any) {
+	ph := make([]string, 0, len(claims))
+	args := make([]any, 0, len(claims)*2)
+	for i, c := range claims {
+		base := start + i*2
+		ph = append(ph, fmt.Sprintf("($%d,$%d)", base, base+1))
+		args = append(args, c.ID, c.Attempts)
 	}
 	return strings.Join(ph, ","), args
 }

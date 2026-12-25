@@ -197,7 +197,7 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
+		_ = n.pg.FailDeliveries(ctx, deliveryClaims(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
 		return 0
 	}
 	sent := 0
@@ -205,7 +205,7 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 		msg, err := n.renderSingle(ctx, dl, baseURL)
 		if err != nil {
 			// 渲染失败是本地数据问题，重试不会变好。
-			_ = n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error())
+			_ = n.pg.FailDeliveries(ctx, deliveryClaims([]*db.NotificationDelivery{dl}), err.Error())
 			continue
 		}
 		n.send(ctx, channel, cfg, msg, []*db.NotificationDelivery{dl})
@@ -235,12 +235,12 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
+		_ = n.pg.FailDeliveries(ctx, deliveryClaims(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
 		return false
 	}
 	msg, included, err := n.renderBatch(ctx, deliveries, baseURL, int(window.Minutes()))
 	if err != nil {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error())
+		_ = n.pg.FailDeliveries(ctx, deliveryClaims(deliveries), err.Error())
 		return false
 	}
 	// 快照坏掉、没能进消息的那些投递要显式判失败。不这么做的话它们会留在
@@ -248,7 +248,7 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 	// 之后的批量标记漏掉，永远停在 sending 直到租约过期被反复领取。
 	if skipped := excludeDeliveries(deliveries, included); len(skipped) > 0 {
 		reason := "事件快照无法解析，本条漏洞无法渲染成消息"
-		if fErr := n.pg.FailDeliveries(ctx, deliveryIDs(skipped), reason); fErr != nil {
+		if fErr := n.pg.FailDeliveries(ctx, deliveryClaims(skipped), reason); fErr != nil {
 			log.Printf("[notify] 标记坏快照投递失败 channel=%s ids=%v: %v", ch.Kind, deliveryIDs(skipped), fErr)
 		}
 		log.Printf("[notify] 跳过 %d 条快照无法解析的投递 channel=%d", len(skipped), ch.ID)
@@ -281,14 +281,14 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 			delivered = len(deliveries)
 		}
 		sent, rest := deliveries[:delivered], deliveries[delivered:]
-		if err := n.pg.MarkDeliveriesSent(ctx, deliveryIDs(sent)); err != nil {
+		if err := n.pg.MarkDeliveriesSent(ctx, deliveryClaims(sent)); err != nil {
 			log.Printf("[notify] 标记已送达失败 channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(sent), err)
 		}
 		if len(rest) > 0 {
 			// 本条消息已达渠道长度上限：剩下的立刻回队，由下一个 tick 续发。
 			// 用 DeferDeliveries 而非 RescheduleDeliveries —— 这不是失败，
 			// 不该消耗重试预算（领取时已经乐观 +1 了，那里会减回去）。
-			if err := n.pg.DeferDeliveries(ctx, deliveryIDs(rest),
+			if err := n.pg.DeferDeliveries(ctx, deliveryClaims(rest),
 				fmt.Sprintf("本条消息已达渠道长度上限，仅送达前 %d 条，其余留待下一批", delivered)); err != nil {
 				log.Printf("[notify] 分段续发排队失败 channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(rest), err)
 			}
@@ -308,41 +308,42 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 	// 全新的投递（attempts=1）一起拖进 failed——新漏洞一条重试都没用上就永久丢了，
 	// 与「不让老行拖新行下水」的初衷正好相反。
 	permanent := notify.IsPermanent(err)
-	var failIDs, exhaustedIDs []int64
-	byDelay := map[time.Duration][]int64{}
+	var failClaims, exhaustedClaims []db.DeliveryClaim
+	byDelay := map[time.Duration][]db.DeliveryClaim{}
 	for _, dl := range deliveries {
+		claim := db.DeliveryClaim{ID: dl.ID, Attempts: dl.Attempts}
 		switch {
 		case permanent:
-			failIDs = append(failIDs, dl.ID)
+			failClaims = append(failClaims, claim)
 		case dl.Attempts >= db.MaxNotifyAttempts:
-			exhaustedIDs = append(exhaustedIDs, dl.ID)
+			exhaustedClaims = append(exhaustedClaims, claim)
 		default:
 			delay := notifyBackoff[min(dl.Attempts, len(notifyBackoff)-1)]
-			byDelay[delay] = append(byDelay[delay], dl.ID)
+			byDelay[delay] = append(byDelay[delay], claim)
 		}
 	}
 
-	if len(failIDs) > 0 {
-		if fErr := n.pg.FailDeliveries(ctx, failIDs, err.Error()); fErr != nil {
-			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), failIDs, fErr)
+	if len(failClaims) > 0 {
+		if fErr := n.pg.FailDeliveries(ctx, failClaims, err.Error()); fErr != nil {
+			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), claimIDs(failClaims), fErr)
 		}
 	}
-	if len(exhaustedIDs) > 0 {
+	if len(exhaustedClaims) > 0 {
 		reason := fmt.Sprintf("重试 %d 次后仍失败: %s", db.MaxNotifyAttempts, err)
-		if fErr := n.pg.FailDeliveries(ctx, exhaustedIDs, reason); fErr != nil {
-			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), exhaustedIDs, fErr)
+		if fErr := n.pg.FailDeliveries(ctx, exhaustedClaims, reason); fErr != nil {
+			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), claimIDs(exhaustedClaims), fErr)
 		}
 	}
 	// 按延迟分组重排：只有 3 档退避，分组数天然很小，不必为每条单独发一次
 	// UPDATE（那会让一个 500 条的批次产生 500 次往返）。
 	for delay, group := range byDelay {
 		if rErr := n.pg.RescheduleDeliveries(ctx, group, delay, err.Error()); rErr != nil {
-			log.Printf("[notify] 重排投递失败 channel=%s ids=%v: %v", channel.Kind(), group, rErr)
+			log.Printf("[notify] 重排投递失败 channel=%s ids=%v: %v", channel.Kind(), claimIDs(group), rErr)
 		}
 	}
-	if len(failIDs)+len(exhaustedIDs) > 0 {
+	if len(failClaims)+len(exhaustedClaims) > 0 {
 		log.Printf("[notify] 投递失败 channel=%d kind=%s 永久失败=%d 重试耗尽=%d 待重试=%d: %s",
-			deliveries[0].ChannelID, channel.Kind(), len(failIDs), len(exhaustedIDs), len(byDelay), err)
+			deliveries[0].ChannelID, channel.Kind(), len(failClaims), len(exhaustedClaims), len(byDelay), err)
 	}
 }
 
@@ -559,6 +560,22 @@ func deliveryIDs(deliveries []*db.NotificationDelivery) []int64 {
 	out := make([]int64, 0, len(deliveries))
 	for _, dl := range deliveries {
 		out = append(out, dl.ID)
+	}
+	return out
+}
+
+func deliveryClaims(deliveries []*db.NotificationDelivery) []db.DeliveryClaim {
+	out := make([]db.DeliveryClaim, 0, len(deliveries))
+	for _, dl := range deliveries {
+		out = append(out, db.DeliveryClaim{ID: dl.ID, Attempts: dl.Attempts})
+	}
+	return out
+}
+
+func claimIDs(claims []db.DeliveryClaim) []int64 {
+	out := make([]int64, 0, len(claims))
+	for _, c := range claims {
+		out = append(out, c.ID)
 	}
 	return out
 }

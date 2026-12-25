@@ -1,5 +1,8 @@
 import { execSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+
+const appVersion = String(JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version ?? "");
 
 // 静态导出：`NEXT_EXPORT=1 next build` 产出纯静态目录到 web/out，可直接丢进
 // nginx web 根目录运行。开发(next dev)不设该变量，保留 /api 反代与热更新。
@@ -28,6 +31,7 @@ const nextConfig = {
   // 生产静态导出（release.yml / build.sh / 本地 build:static）能由 Turbopack 常量折叠裁剪 mock/ chunk。
   env: {
     NEXT_PUBLIC_MOCK: isMock ? "1" : "0",
+    NEXT_PUBLIC_APP_VERSION: appVersion,
   },
   // 避免父目录的 lockfile 影响根目录推断及资源路径生成。
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },

@@ -130,7 +130,7 @@ func (s *CompanyStore) CreateCompanyWithScope(name, logo string, inputs []ScopeI
 	if err != nil {
 		return 0, 0, 0, invalid, validationErrors, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, 0, 0, invalid, validationErrors, err
 	}
@@ -216,7 +216,7 @@ func (s *CompanyStore) DeleteCompanyWithAssets(id int64, deleteAssets bool) (ass
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, err
 	}
@@ -388,7 +388,7 @@ func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInpu
 	if err != nil {
 		return 0, 0, invalid, errors, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, 0, invalid, errors, err
 	}
@@ -464,55 +464,91 @@ func lockCompanyScopeMutation(tx *sql.Tx) error {
 	return err
 }
 
+func lockCompanyScopeShared(tx *sql.Tx) error {
+	_, err := tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, companyScopeMutationLock)
+	return err
+}
+
 func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason string) (
 	added, skipped int, needsAttribution bool, err error,
 ) {
+	if len(rules) == 0 {
+		return 0, 0, false, nil
+	}
+	var (
+		domains, domainRaws     []string
+		netKinds, nets, netRaws []string
+		icpVals, icpRaws        []string
+		kwVals, kwRaws          []string
+	)
 	for _, rule := range rules {
-		inserted, insertErr := insertScopeRuleTx(tx, companyID, rule, reason)
-		if insertErr != nil {
-			return 0, 0, false, insertErr
+		switch rule.Kind {
+		case "domain":
+			domains = append(domains, rule.Domain)
+			domainRaws = append(domainRaws, rule.Raw)
+		case "ip", "cidr":
+			netKinds = append(netKinds, rule.Kind)
+			nets = append(nets, rule.Net)
+			netRaws = append(netRaws, rule.Raw)
+		case "icp":
+			icpVals = append(icpVals, rule.Value)
+			icpRaws = append(icpRaws, rule.Raw)
+		case "keyword":
+			kwVals = append(kwVals, rule.Value)
+			kwRaws = append(kwRaws, rule.Raw)
+		default:
+			return 0, 0, false, fmt.Errorf("unsupported company scope kind %q", rule.Kind)
 		}
-		if !inserted {
-			skipped++
-			continue
+	}
+	execBatch := func(total int, affectsAttr bool, query string, args ...any) error {
+		if total == 0 {
+			return nil
 		}
-		added++
-		needsAttribution = needsAttribution || rule.Kind != "keyword"
+		res, execErr := tx.Exec(query, args...)
+		if execErr != nil {
+			return execErr
+		}
+		n, _ := res.RowsAffected()
+		added += int(n)
+		skipped += total - int(n)
+		if affectsAttr && n > 0 {
+			needsAttribution = true
+		}
+		return nil
+	}
+	if err := execBatch(len(domains), true, `
+INSERT INTO company_scope(company_id, kind, domain, raw, reason)
+SELECT $1, 'domain', t.domain, t.raw, $4
+FROM unnest($2::text[], $3::text[]) AS t(domain, raw)
+ON CONFLICT ON CONSTRAINT uq_sv2_domain DO NOTHING`,
+		companyID, domains, domainRaws, reason); err != nil {
+		return 0, 0, false, err
+	}
+	if err := execBatch(len(nets), true, `
+INSERT INTO company_scope(company_id, kind, net, raw, reason)
+SELECT $1, t.kind, t.net::cidr, t.raw, $5
+FROM unnest($2::text[], $3::text[], $4::text[]) AS t(kind, net, raw)
+ON CONFLICT ON CONSTRAINT uq_sv2_net DO NOTHING`,
+		companyID, netKinds, nets, netRaws, reason); err != nil {
+		return 0, 0, false, err
+	}
+	if err := execBatch(len(icpVals), true, `
+INSERT INTO company_scope(company_id, kind, value, raw, reason)
+SELECT $1, 'icp', t.value, t.raw, $4
+FROM unnest($2::text[], $3::text[]) AS t(value, raw)
+ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
+		companyID, icpVals, icpRaws, reason); err != nil {
+		return 0, 0, false, err
+	}
+	if err := execBatch(len(kwVals), false, `
+INSERT INTO company_scope(company_id, kind, value, raw, reason)
+SELECT $1, 'keyword', t.value, t.raw, $4
+FROM unnest($2::text[], $3::text[]) AS t(value, raw)
+ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
+		companyID, kwVals, kwRaws, reason); err != nil {
+		return 0, 0, false, err
 	}
 	return added, skipped, needsAttribution, nil
-}
-
-// insertScopeRuleTx inserts a scope rule. inserted=false means a duplicate was
-// ignored by ON CONFLICT, not an error.
-func insertScopeRuleTx(tx *sql.Tx, companyID int64, rule ParsedScope, reason string) (inserted bool, err error) {
-	var res interface{ RowsAffected() (int64, error) }
-	switch rule.Kind {
-	case "domain":
-		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, domain, raw, reason)
-VALUES ($1, 'domain', $2, $3, $4)
-ON CONFLICT ON CONSTRAINT uq_sv2_domain DO NOTHING`,
-			companyID, rule.Domain, rule.Raw, reason)
-	case "ip", "cidr":
-		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, net, raw, reason)
-VALUES ($1, $2, $3::cidr, $4, $5)
-ON CONFLICT ON CONSTRAINT uq_sv2_net DO NOTHING`,
-			companyID, rule.Kind, rule.Net, rule.Raw, reason)
-	case "icp", "keyword":
-		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, value, raw, reason)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
-			companyID, rule.Kind, rule.Value, rule.Raw, reason)
-	default:
-		return false, fmt.Errorf("unsupported company scope kind %q", rule.Kind)
-	}
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
 }
 
 // RecomputeAttribution rebuilds only scope-derived ownership. Explicit company
@@ -523,7 +559,7 @@ func (s *CompanyStore) RecomputeAttribution() error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return err
 	}
@@ -545,7 +581,7 @@ func recomputeAttributionTx(tx *sql.Tx) (string, error) {
 	if _, err := tx.Exec(`
 UPDATE assets
 SET company_id = NULL, company_source = 'scope'
-WHERE company_source = 'scope'`); err != nil {
+WHERE company_source = 'scope' AND company_id IS NOT NULL`); err != nil {
 		return "", err
 	}
 
@@ -588,16 +624,21 @@ WHERE a.id = matched.asset_id`); err != nil {
 	// Exact normalized ICP attribution after domain/network precedence.
 	if _, err := tx.Exec(`
 WITH matched AS (
-    SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
-    FROM assets a
-    JOIN company_scope cs ON cs.kind = 'icp'
-      AND (
-        lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = cs.value
-        OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = cs.value
-      )
-	WHERE a.company_id IS NULL
-      AND (COALESCE(a.icp,'') <> '' OR COALESCE(a.app_icp,'') <> '')
-    ORDER BY a.id, cs.company_id
+    SELECT DISTINCT ON (asset_id) asset_id, company_id
+    FROM (
+        SELECT a.id AS asset_id, cs.company_id
+        FROM assets a
+        JOIN company_scope cs ON cs.kind = 'icp'
+          AND lower(regexp_replace(a.icp, '[[:space:]]+', '', 'g')) = cs.value
+        WHERE a.company_id IS NULL AND COALESCE(a.icp,'') <> ''
+        UNION ALL
+        SELECT a.id AS asset_id, cs.company_id
+        FROM assets a
+        JOIN company_scope cs ON cs.kind = 'icp'
+          AND lower(regexp_replace(a.app_icp, '[[:space:]]+', '', 'g')) = cs.value
+        WHERE a.company_id IS NULL AND COALESCE(a.app_icp,'') <> ''
+    ) candidates
+    ORDER BY asset_id, company_id
 )
 UPDATE assets a
 SET company_id = matched.company_id, company_source = 'scope'
@@ -716,7 +757,7 @@ func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeI
 	if err != nil {
 		return 0, invalid, errs, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if err := lockCompanyScopeMutation(tx); err != nil {
 		return 0, invalid, errs, err
 	}

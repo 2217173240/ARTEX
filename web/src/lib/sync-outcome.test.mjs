@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 const { api } = loadWebModule("./api.ts", import.meta.url);
-const { translate, I18nProvider, LOCALE_STORAGE_KEY } = loadWebModule("./i18n/index.tsx", import.meta.url);
+const { translate, loadLocale, I18nProvider, LOCALE_STORAGE_KEY } = loadWebModule("./i18n/index.tsx", import.meta.url);
+await loadLocale("en");
 const { default: SyncPage } = loadWebModule("../app/(main)/function/sync/page.tsx", import.meta.url);
 const { toast } = loadWebModule("sonner", import.meta.url);
 const base = { status: "success", truncated: false, synced: {}, companies: null, warnings: null, errors: null };

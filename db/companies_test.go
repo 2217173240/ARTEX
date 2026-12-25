@@ -328,7 +328,7 @@ VALUES ('root_domain', $1, $1, $2, 'explicit')
 RETURNING id`, domain, id).Scan(&assetID); err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM assets WHERE id = $1`, assetID) //nolint:errcheck
+	defer func() { _, _ = d.Exec(`DELETE FROM assets WHERE id = $1`, assetID) }()
 
 	deleted, err := cs.DeleteCompanyWithAssets(id, true)
 	if err != nil {
@@ -419,7 +419,7 @@ func TestListCompanies(t *testing.T) {
 func companyListTestDB(t *testing.T) *DB {
 	t.Helper()
 	dsn := testpg.CreateTempDB(t, "company_list")
-	d := &DB{testpg.OpenSQL(t, dsn)}
+	d := &DB{DB: testpg.OpenSQL(t, dsn)}
 	d.SetMaxOpenConns(1)
 	if _, err := d.Exec(`SET timezone TO 'UTC'; SET statement_timeout TO '5s'`); err != nil {
 		t.Fatal(err)

@@ -19,7 +19,7 @@ import (
 // ref: http/transport.go dialConn func
 func GetProxyConn(ctx context.Context, proxyUrl *url.URL, address string, sslInsecure bool) (net.Conn, error) {
 	var conn net.Conn
-	if proxyUrl.Scheme == "socks5" {
+	if proxyUrl.Scheme == "socks5" || proxyUrl.Scheme == "socks5h" {
 		//检测socks5认证信息
 		proxyAuth := &proxy.Auth{}
 		if proxyUrl.User != nil {

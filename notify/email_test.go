@@ -7,6 +7,7 @@ import (
 
 	"net"
 	"net/mail"
+	"net/smtp"
 	"strings"
 	"sync"
 	"testing"
@@ -87,6 +88,10 @@ func (f *fakeSMTP) serve() {
 	if err != nil {
 		return
 	}
+	f.serveConn(conn)
+}
+
+func (f *fakeSMTP) serveConn(conn net.Conn) {
 	defer conn.Close()
 	br := bufio.NewReader(conn)
 	w := func(s string) { _, _ = conn.Write([]byte(s + "\r\n")) }
@@ -279,14 +284,25 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 
 func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
 	// net/smtp 的 PlainAuth 拒绝在未加密连接上发凭据（除非目标是 localhost）。
-	// 这是**正确**的安全行为，不能被绕过；但要给出能指导用户修复的错误。
-	// 这里用一个非 localhost 的主机名触发它。
-	f := newFakeSMTP(t)
-	f.advertiseAuth = true
-	_, port := f.hostPort(t)
+	// 通过内存 net.Pipe() 与注入拨号钩子确定性地连接伪造的非 localhost SMTP 服务，
+	// 不依赖公网 DNS 或 TCP 端口。
+	f := &fakeSMTP{rcptReply: "250 OK", mailReply: "250 OK", advertiseAuth: true}
+	origDial := emailDialFunc
+	t.Cleanup(func() { emailDialFunc = origDial })
+	emailDialFunc = func(_ context.Context, _, host string, _ bool) (*smtp.Client, error) {
+		clientConn, serverConn := net.Pipe()
+		go f.serveConn(serverConn)
+		_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+		client, err := smtp.NewClient(clientConn, host)
+		if err != nil {
+			_ = clientConn.Close()
+			return nil, err
+		}
+		return client, nil
+	}
 	cfg := map[string]any{
 		"host":     "smtp.example.com", // 非 localhost
-		"port":     float64(port),
+		"port":     float64(25),
 		"from":     "a@example.com",
 		"to":       []any{"b@example.com"},
 		"username": "artex",
@@ -294,11 +310,13 @@ func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
 	}
 	_, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg())
 	if err == nil {
-		t.Skip("本机 DNS 解析到了本地服务器，跳过（不影响其它用例）")
+		t.Fatal("expected plaintext credential refusal for non-localhost SMTP host")
 	}
-	// 连不上 或 被拒发凭据都算通过这条断言；关键是**不能**静默把密码发出去。
-	if !IsPermanent(err) && !strings.Contains(err.Error(), "连接") {
-		t.Logf("错误：%v（非 localhost 下未能连上属预期）", err)
+	if !IsPermanent(err) || !strings.Contains(err.Error(), "拒发凭据") {
+		t.Fatalf("expected permanent plaintext-refusal error, got %v", err)
+	}
+	if f.sawCommand("AUTH") {
+		t.Fatal("SMTP client sent AUTH over unencrypted connection")
 	}
 }
 

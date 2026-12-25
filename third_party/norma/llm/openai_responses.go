@@ -100,11 +100,59 @@ type orTool struct {
 	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
+type orPlainInputItem struct {
+	Type      string `json:"type,omitempty"`
+	Role      string `json:"role,omitempty"`
+	Content   string `json:"content,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+	Output    string `json:"output,omitempty"`
+}
+
+type orPlainReq struct {
+	Model           string             `json:"model"`
+	Instructions    string             `json:"instructions,omitempty"`
+	Input           []orPlainInputItem `json:"input"`
+	Tools           []orTool           `json:"tools,omitempty"`
+	MaxOutputTokens int                `json:"max_output_tokens,omitempty"`
+	Reasoning       *orReasoning       `json:"reasoning,omitempty"`
+	Temperature     *float64           `json:"temperature,omitempty"`
+	Stream          bool               `json:"stream"`
+	Store           bool               `json:"store"`
+}
+
+func hasORImageParts(items []orInputItem) bool {
+	for i := range items {
+		if len(items[i].Parts) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func toORPlainItems(items []orInputItem) []orPlainInputItem {
+	out := make([]orPlainInputItem, len(items))
+	for i, it := range items {
+		out[i] = orPlainInputItem{
+			Type:      it.Type,
+			Role:      it.Role,
+			Content:   it.Content,
+			CallID:    it.CallID,
+			Name:      it.Name,
+			Arguments: it.Arguments,
+			Output:    it.Output,
+		}
+	}
+	return out
+}
+
 func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
+	items := toResponsesInput(req.Messages)
 	body := orReq{
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
-		Input:           toResponsesInput(req.Messages),
+		Input:           items,
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
 		Stream:          stream,
@@ -118,6 +166,19 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	}
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})
+	}
+	if !hasORImageParts(items) {
+		return json.Marshal(orPlainReq{
+			Model:           body.Model,
+			Instructions:    body.Instructions,
+			Input:           toORPlainItems(items),
+			Tools:           body.Tools,
+			MaxOutputTokens: body.MaxOutputTokens,
+			Reasoning:       body.Reasoning,
+			Temperature:     body.Temperature,
+			Stream:          body.Stream,
+			Store:           body.Store,
+		})
 	}
 	return json.Marshal(body)
 }
@@ -213,9 +274,13 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		}
 		defer resp.Body.Close()
 		scan := newSSEScanner(resp.Body)
+		sawComplete := false
 		for {
 			event, data, serr := scan.next()
 			if serr == io.EOF {
+				if !sawComplete {
+					yield(StreamEvent{}, io.ErrUnexpectedEOF)
+				}
 				return
 			}
 			if serr != nil {
@@ -225,10 +290,13 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			if data == "" {
 				continue
 			}
-			ev, ok, perr := parseResponsesFrame(event, data)
+			ev, ok, terminal, perr := parseResponsesFrameTerminal(event, data)
 			if perr != nil {
 				yield(StreamEvent{}, perr)
 				return
+			}
+			if terminal {
+				sawComplete = true
 			}
 			if !ok {
 				continue
@@ -244,6 +312,11 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 // StreamEvent. Unrecognized events (response.created, *.in_progress, item.done,
 // content_part.*, etc.) return ok=false and are skipped.
 func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
+	ev, ok, _, err := parseResponsesFrameTerminal(event, data)
+	return ev, ok, err
+}
+
+func parseResponsesFrameTerminal(event, data string) (StreamEvent, bool, bool, error) {
 	// The event name is authoritative; some gateways omit the SSE `event:` line
 	// and put the discriminator only in the JSON `type` field, so fall back to it.
 	var f struct {
@@ -270,7 +343,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		Message string    `json:"message"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
-		return StreamEvent{}, false, nil // tolerate keepalives / non-JSON
+		return StreamEvent{}, false, false, nil // tolerate keepalives / non-JSON
 	}
 	kind := event
 	if kind == "" {
@@ -279,19 +352,23 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	switch kind {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
-			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, nil
+			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, false, nil
 		}
 	case "response.output_text.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SETextDelta, Text: f.Delta}, true, nil
+			return StreamEvent{Type: SETextDelta, Text: f.Delta}, true, false, nil
 		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEThinkingDelta, Text: f.Delta}, true, nil
+			return StreamEvent{Type: SEThinkingDelta, Text: f.Delta}, true, false, nil
 		}
 	case "response.function_call_arguments.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta}, true, nil
+			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta}, true, false, nil
+		}
+	case "response.output_item.done":
+		if f.Item.Type == "function_call" {
+			return StreamEvent{Type: SEToolUseStop}, true, false, nil
 		}
 	case "response.completed", "response.incomplete":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}
@@ -301,7 +378,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		if f.Response.Usage != nil {
 			ev.Usage = f.Response.Usage.norm()
 		}
-		return ev, true, nil
+		return ev, true, true, nil
 	case "response.failed", "error":
 		msg, code, typ := "stream error", "", ""
 		switch {
@@ -315,9 +392,9 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 				msg = "stream error"
 			}
 		}
-		return StreamEvent{}, false, newInBandError("openai-responses", code, typ, msg, data)
+		return StreamEvent{}, false, false, newInBandError("openai-responses", code, typ, msg, data)
 	}
-	return StreamEvent{}, false, nil
+	return StreamEvent{}, false, false, nil
 }
 
 // ---- non-streaming ----

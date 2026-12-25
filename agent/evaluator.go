@@ -248,9 +248,11 @@ func (t *ToolSet) guardGoalProof(ctx context.Context, goalID, evidenceID int64, 
 // untrusted data). It returns inconclusive when the reply is not a valid
 // structured verdict.
 type IsolatedEvaluator struct {
-	Provider     llm.Provider
-	NonStreaming bool
-	MaxTokens    int
+	Provider             llm.Provider
+	NonStreaming         bool
+	MaxTokens            int
+	NonStreamingResolver func() bool
+	MaxTokensResolver    func() int
 }
 
 const evaluatorFindingSystem = `你是授权渗透测试系统的独立复核者。你没有参与发现过程，只根据给你的漏洞声明及其证据判断：证据是否表明该漏洞在本次测试中被真实触发并可复现。
@@ -277,12 +279,32 @@ func (e *IsolatedEvaluator) EvaluateGoal(ctx context.Context, c GoalClaim) (Eval
 }
 
 func (e *IsolatedEvaluator) run(ctx context.Context, system, source string, claim any) (Evaluation, error) {
-	if e == nil || e.Provider == nil {
-		return Evaluation{}, errors.New("evaluator provider not configured")
-	}
-	raw, err := json.Marshal(claim)
+	reply, err := e.runRaw(ctx, system, source, claim)
 	if err != nil {
 		return Evaluation{}, err
+	}
+	return parseEvaluation(reply), nil
+}
+
+// runRaw runs one isolated, tool-less model evaluation session with untrusted-data
+// framing and returns the raw assistant text. Shared by finding/goal evaluators and
+// the Layer 2 StallAuditor so every independent judge uses the exact same isolation
+// boundary.
+func (e *IsolatedEvaluator) runRaw(ctx context.Context, system, source string, payload any) (string, error) {
+	if e == nil || e.Provider == nil {
+		return "", errors.New("evaluator provider not configured")
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	nonStreaming := e.NonStreaming
+	if e.NonStreamingResolver != nil {
+		nonStreaming = e.NonStreamingResolver()
+	}
+	maxTokens := e.MaxTokens
+	if e.MaxTokensResolver != nil {
+		maxTokens = e.MaxTokensResolver()
 	}
 	// A fresh session per evaluation: no shared history, no tools.
 	reply, _, err := captureRun(ctx, agentcore.Options{
@@ -290,13 +312,13 @@ func (e *IsolatedEvaluator) run(ctx context.Context, system, source string, clai
 		SystemPrompt:   []string{system + untrustedDataRule},
 		PermissionMode: acperm.ModeBypass, // no tools: nothing to permit
 		MaxTurns:       1,
-		NonStreaming:   e.NonStreaming,
-		MaxTokens:      e.MaxTokens,
+		NonStreaming:   nonStreaming,
+		MaxTokens:      maxTokens,
 	}, WrapUntrustedData(source, string(raw)), nil)
 	if err != nil {
-		return Evaluation{}, err
+		return "", err
 	}
-	return parseEvaluation(reply), nil
+	return reply, nil
 }
 
 // parseEvaluation reads the judge's JSON object. Anything that is not a valid

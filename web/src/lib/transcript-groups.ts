@@ -275,8 +275,59 @@ export function estimateGroupHeight(group: Group): number {
   }
 }
 
+interface OffsetsCacheEntry {
+  measureVer: number;
+  measuredHeights: ReadonlyMap<string, number>;
+  measuredSize: number;
+  offsets: Float64Array;
+}
+
+const offsetsCache = new WeakMap<readonly Group[], OffsetsCacheEntry>();
+
+function buildOffsets(groups: readonly Group[], measuredHeights: ReadonlyMap<string, number>): Float64Array {
+  const n = groups.length;
+  const offsets = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    const g = groups[i];
+    const h = measuredHeights.get(groupKeyOf(g)) ?? estimateGroupHeight(g);
+    offsets[i + 1] = offsets[i] + (h > 0 ? h : DEFAULT_GROUP_HEIGHT_PX);
+  }
+  return offsets;
+}
+
+function getOffsets(
+  groups: readonly Group[],
+  measuredHeights: ReadonlyMap<string, number>,
+  measureVer?: number,
+): Float64Array {
+  if (measureVer === undefined) {
+    // Unversioned callers may mutate measuredHeights in place without signaling.
+    return buildOffsets(groups, measuredHeights);
+  }
+  const cached = offsetsCache.get(groups);
+  if (
+    cached &&
+    cached.measureVer === measureVer &&
+    cached.measuredHeights === measuredHeights &&
+    cached.measuredSize === measuredHeights.size
+  ) {
+    return cached.offsets;
+  }
+  const offsets = buildOffsets(groups, measuredHeights);
+  offsetsCache.set(groups, {
+    measureVer,
+    measuredHeights,
+    measuredSize: measuredHeights.size,
+    offsets,
+  });
+  return offsets;
+}
+
 // computeVirtualWindow computes the visible slice [startIndex, endIndex) plus
 // top/bottom spacer heights from per-item cached heights.
+// When `measureVer` is supplied, prefix-sum offsets are cached per
+// (groups, measuredHeights, measureVer) so scroll ticks run pure O(log N)
+// binary search with zero allocations.
 export function computeVirtualWindow(params: {
   groups: readonly Group[];
   measuredHeights: ReadonlyMap<string, number>;
@@ -285,6 +336,7 @@ export function computeVirtualWindow(params: {
   overscanPx?: number;
   focusIndex?: number;
   initialTailCount?: number;
+  measureVer?: number;
 }): VirtualWindow {
   const {
     groups,
@@ -294,17 +346,14 @@ export function computeVirtualWindow(params: {
     overscanPx = VIRTUAL_OVERSCAN_PX,
     focusIndex = -1,
     initialTailCount = INITIAL_TAIL_WINDOW,
+    measureVer,
   } = params;
   const n = groups.length;
   if (n === 0) {
     return { startIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0, totalHeightPx: 0 };
   }
 
-  const offsets = new Float64Array(n + 1);
-  for (let i = 0; i < n; i++) {
-    const h = measuredHeights.get(groupKeyOf(groups[i])) ?? estimateGroupHeight(groups[i]);
-    offsets[i + 1] = offsets[i] + (h > 0 ? h : DEFAULT_GROUP_HEIGHT_PX);
-  }
+  const offsets = getOffsets(groups, measuredHeights, measureVer);
   const totalHeightPx = offsets[n];
 
   let startIndex: number;

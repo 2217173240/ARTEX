@@ -18,6 +18,7 @@ import { api } from "@/lib/api";
 import { findingReportHref } from "@/lib/finding-navigation";
 import { useI18n } from "@/lib/i18n";
 import type { Finding, FindingsPage } from "@/lib/types";
+import { startVisibilityPoll } from "@/lib/visibility-poll";
 
 const PAGE_SIZE = 20;
 
@@ -31,41 +32,44 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   const [data, setData] = React.useState<FindingsPage | null>(null);
   const [selectedId, setSelectedId] = React.useState("");
   const [error, setError] = React.useState("");
-  const [refreshVersion, setRefreshVersion] = React.useState(0);
-  const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
+  const requestSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Only this task's own findings, including those without graph nodes.
-  // Fetch history only for the selection, and wait for each poll to finish.
-  React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      try {
-        const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
-        if (disposed) return;
-        const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
-        if (page > lastPage) {
-          setPage(lastPage);
-          return;
-        }
-        setData(result);
-        setSelectedId((current) =>
-          result.items.some((finding) => finding.id === current) ? current : (result.items[0]?.id ?? ""),
-        );
-        setError("");
-      } catch (e) {
-        if (!disposed) setError((e as Error).message);
-      } finally {
-        if (!disposed) timer = setTimeout(() => void load(), 3000);
+  // Fetch history only for the selection, and pause polling when hidden.
+  const load = React.useCallback(async () => {
+    const seq = ++requestSeqRef.current;
+    try {
+      const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+      if (page > lastPage) {
+        setPage(lastPage);
+        return;
       }
+      setData(result);
+      setSelectedId((current) =>
+        result.items.some((finding) => finding.id === current) ? current : (result.items[0]?.id ?? ""),
+      );
+      setError("");
+    } catch (e) {
+      if (mountedRef.current && seq === requestSeqRef.current) setError((e as Error).message);
     }
-    void refreshVersion; // Refresh triage immediately after a retest completes.
+  }, [taskId, page]);
+
+  const refresh = React.useCallback(() => {
     void load();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-    };
-  }, [taskId, page, refreshVersion]);
+  }, [load]);
+
+  React.useEffect(() => {
+    return startVisibilityPoll(load, 3000);
+  }, [load]);
 
   const loaded = data?.page === page;
   const findings = loaded ? data.items : [];

@@ -3,24 +3,51 @@ package noa
 import (
 	"fmt"
 	"maps"
-	"regexp"
 	"strconv"
 	"strings"
 )
 
-var blockIDPattern = regexp.MustCompile(`^b0*(\d{1,9})$`)
-
-// tierSuffixPattern strips the "(T2)" the panel and block map render, so a model
-// that copies the displayed form verbatim still parses.
-var tierSuffixPattern = regexp.MustCompile(`\(t\d+\)$`)
+// stripTierSuffix drops a trailing "(tN)" / "(TN)" label as displayed by the
+// panel and block map, matching the former \(t\d+\)$ pattern without regex.
+func stripTierSuffix(s string) string {
+	n := len(s)
+	if n < 4 || s[n-1] != ')' {
+		return s
+	}
+	i := n - 2
+	for i >= 0 && s[i] >= '0' && s[i] <= '9' {
+		i--
+	}
+	if i == n-2 || i < 1 {
+		return s
+	}
+	if (s[i] == 't' || s[i] == 'T') && s[i-1] == '(' {
+		return s[:i-1]
+	}
+	return s
+}
 
 // ParseBlockID accepts "b5", "b005", or a bare "5", plus a trailing tier label
 // as displayed ("b5(T2)"). Returns the canonical "bN".
 func ParseBlockID(s string) (string, bool) {
-	s = tierSuffixPattern.ReplaceAllString(strings.ToLower(strings.TrimSpace(s)), "")
-	if m := blockIDPattern.FindStringSubmatch(s); m != nil {
-		n, err := strconv.Atoi(m[1])
-		if err != nil || n < 1 {
+	s = stripTierSuffix(strings.TrimSpace(s))
+	if len(s) >= 2 && (s[0] == 'b' || s[0] == 'B') {
+		i := 1
+		for i < len(s) && s[i] == '0' {
+			i++
+		}
+		if i == len(s) || len(s)-i > 9 {
+			return "", false
+		}
+		n := 0
+		for ; i < len(s); i++ {
+			b := s[i]
+			if b < '0' || b > '9' {
+				return "", false
+			}
+			n = n*10 + int(b-'0')
+		}
+		if n < 1 {
 			return "", false
 		}
 		return "b" + strconv.Itoa(n), true

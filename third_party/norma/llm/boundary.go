@@ -111,36 +111,71 @@ func MessagesForAPI(msgs []Message) []Message {
 // orphan from an earlier compaction. Drops (not synthesizes), matching the
 // summarizer's pairForReplay.
 func PairToolBlocks(msgs []Message) []Message {
-	useIDs := make(map[string]bool)
-	resIDs := make(map[string]bool)
+	var useIDs, resIDs map[string]bool
+	hasEmpty := false
 	for _, m := range msgs {
+		if len(m.Content) == 0 {
+			hasEmpty = true
+			continue
+		}
 		for _, b := range m.Content {
 			switch b.Type {
 			case BlockToolUse:
+				if useIDs == nil {
+					useIDs = make(map[string]bool)
+				}
 				useIDs[b.ID] = true
 			case BlockToolResult:
+				if resIDs == nil {
+					resIDs = make(map[string]bool)
+				}
 				resIDs[b.ToolUseID] = true
 			}
 		}
 	}
+	if !hasEmpty && useIDs == nil && resIDs == nil {
+		return msgs
+	}
+	if !hasEmpty && len(useIDs) == len(resIDs) {
+		allPaired := true
+		for id := range useIDs {
+			if !resIDs[id] {
+				allPaired = false
+				break
+			}
+		}
+		if allPaired {
+			return msgs
+		}
+	}
 	out := make([]Message, 0, len(msgs))
 	for _, m := range msgs {
-		kept := make([]ContentBlock, 0, len(m.Content))
-		for _, b := range m.Content {
+		var kept []ContentBlock
+		for j, b := range m.Content {
+			drop := false
 			switch b.Type {
 			case BlockToolUse:
-				if !resIDs[b.ID] {
-					continue
-				}
+				drop = !resIDs[b.ID]
 			case BlockToolResult:
-				if !useIDs[b.ToolUseID] {
-					continue
-				}
+				drop = !useIDs[b.ToolUseID]
 			}
-			kept = append(kept, b)
+			if drop {
+				if kept == nil {
+					kept = make([]ContentBlock, j, len(m.Content)-1)
+					copy(kept, m.Content[:j])
+				}
+				continue
+			}
+			if kept != nil {
+				kept = append(kept, b)
+			}
 		}
-		if len(kept) > 0 {
-			out = append(out, Message{Role: m.Role, Content: kept})
+		if kept != nil {
+			if len(kept) > 0 {
+				out = append(out, Message{Role: m.Role, Content: kept})
+			}
+		} else if len(m.Content) > 0 {
+			out = append(out, m)
 		}
 	}
 	return out

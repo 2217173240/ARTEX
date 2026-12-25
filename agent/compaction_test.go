@@ -285,3 +285,60 @@ func TestDigestReplacementWriteFailureKeepsOldCoverage(t *testing.T) {
 		}
 	}
 }
+
+func TestMajorAndFoldCanceledDoNotCooldownBlock(t *testing.T) {
+	c, ts, p := newCompactionFixture(t)
+	nodes, err := ts.Nodes(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := block{Members: []int64{nodes[0].ID, nodes[1].ID}}
+	nodeMap := map[int64]*db.Node{nodes[0].ID: nodes[0], nodes[1].ID: nodes[1]}
+
+	// 1. foldBlock canceled mid-prepareBlock must NOT enter failedBlockCooldown.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		c.foldBlock(ctx1, ts, newColdGraph(nil, nil), b, nodeMap, map[int64]int{}, 1)
+	}()
+	waitCompactionSignal(t, p.started)
+	cancel1()
+	p.result <- context.Canceled
+	<-done1
+	if c.blockInCooldown(b) {
+		t.Fatal("foldBlock put canceled block into failed cooldown")
+	}
+
+	// 2. major canceled mid-prepareBlock must NOT enter failedBlockCooldown.
+	if _, _, _, err := c.maintain(ts); err != nil {
+		t.Fatal(err)
+	}
+	c.m = 1
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		c.major(ctx2, ts)
+	}()
+	waitCompactionSignal(t, p.started)
+	cancel2()
+	p.result <- errors.New("late provider error after cancel")
+	<-done2
+	if c.blockInCooldown(b) {
+		t.Fatal("major put canceled block into failed cooldown")
+	}
+
+	// 3. A genuine non-canceled provider error MUST still cooldown the block.
+	done3 := make(chan struct{})
+	go func() {
+		defer close(done3)
+		c.foldBlock(context.Background(), ts, newColdGraph(nil, nil), b, nodeMap, map[int64]int{}, 1)
+	}()
+	waitCompactionSignal(t, p.started)
+	p.result <- errors.New("provider 500")
+	<-done3
+	if !c.blockInCooldown(b) {
+		t.Fatal("real provider failure should still cooldown the block")
+	}
+}

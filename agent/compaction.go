@@ -18,10 +18,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -80,21 +84,28 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 // no compaction is running / cooling down) launches a background compaction that
 // outlives this planner round.
 func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore) {
+	_ = c.OnPlannerRoundWithHotSet(ctx, ts)
+}
+
+// OnPlannerRoundWithHotSet performs the same round maintenance as OnPlannerRound
+// and returns the hot-node set computed during maintain() so the planner can
+// reuse it in graphOverviewData without loading the full graph a second time.
+func (c *Compactor) OnPlannerRoundWithHotSet(ctx context.Context, ts *db.ExplorationStore) map[int64]bool {
 	if c == nil || c.prov == nil || ts == nil || ctx.Err() != nil {
-		return
+		return nil
 	}
-	round, uncompressed, activeDigests, err := c.maintain(ts)
+	round, uncompressed, activeDigests, hot, snap, err := c.maintainSnapshot(ts)
 	if err != nil {
 		log.Printf("[compaction] maintain exp=%d: %v", ts.ID(), err)
-		return
+		return nil
 	}
 	needMinor := uncompressed >= c.n
 	needMajor := activeDigests >= c.m
 	if !needMinor && !needMajor {
-		return
+		return hot
 	}
 	if !c.tryStart(ts.ID()) {
-		return // already running, or within cooldown —派生态最终一致，下轮再压
+		return hot // already running, or within cooldown —派生态最终一致，下轮再压
 	}
 	release := func() {}
 	if c.admitTask != nil {
@@ -104,7 +115,7 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 			c.mu.Lock()
 			delete(c.running, ts.ID())
 			c.mu.Unlock()
-			return
+			return hot
 		}
 	}
 	go func() {
@@ -119,12 +130,18 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		// 也让 llmrec 能把这次调用的 token 归因回该探索（此前记不到）。
 		bg = transcript.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
 		if needMajor {
-			c.major(bg, ts)
+			c.majorWithSnapshot(bg, ts, snap)
 		} else {
-			c.minor(bg, ts)
+			c.minorWithSnapshot(bg, ts, snap)
 		}
 	}()
 	_ = round
+	return hot
+}
+
+type coldGraphSnapshot struct {
+	g        *coldGraph
+	nodeByID map[int64]*db.Node
 }
 
 // maintain bumps round_no, recomputes hot/cold over the whole graph, and applies
@@ -132,19 +149,33 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 // counts that drive the trigger: how many eligible-cold nodes are not yet covered
 // (minor) and how many active digests exist (major).
 func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, err error) {
+	round, uncompressed, activeDigests, _, _, err = c.maintainSnapshot(ts)
+	return
+}
+
+// maintainWithHotSet performs maintain and also returns the computed hot-node
+// set so OnPlannerRoundWithHotSet can reuse it in graphOverviewData without
+// loading the full graph twice.
+func (c *Compactor) maintainWithHotSet(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, hot map[int64]bool, err error) {
+	round, uncompressed, activeDigests, hot, _, err = c.maintainSnapshot(ts)
+	return
+}
+
+func (c *Compactor) maintainSnapshot(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, hot map[int64]bool, snap *coldGraphSnapshot, err error) {
 	round, err = ts.BumpRound()
 	if err != nil {
 		return
 	}
-	g, _, err := loadColdGraph(ts)
+	g, nodeByID, err := loadColdGraph(ts)
 	if err != nil {
 		return
 	}
+	snap = &coldGraphSnapshot{g: g, nodeByID: nodeByID}
 	stamps, err := ts.ColdStamps()
 	if err != nil {
 		return
 	}
-	hot := g.hotSet()
+	hot = g.hotSet()
 	structCold := g.structuralCold(hot)
 	ops := computeStampOps(structCold, stamps, round)
 	if err = ts.ApplyStampOps(toDBStampOps(ops)); err != nil {
@@ -172,6 +203,10 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 // minor folds the not-yet-covered eligible-cold set into new digest segments
 // (tiered append, §5). Existing digests are untouched.
 func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
+	c.minorWithSnapshot(ctx, ts, nil)
+}
+
+func (c *Compactor) minorWithSnapshot(ctx context.Context, ts *db.ExplorationStore, snap *coldGraphSnapshot) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -179,9 +214,17 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 	if err != nil {
 		return
 	}
-	g, nodeByID, err := loadColdGraph(ts)
-	if err != nil {
-		return
+	var (
+		g        *coldGraph
+		nodeByID map[int64]*db.Node
+	)
+	if snap != nil {
+		g, nodeByID = snap.g, snap.nodeByID
+	} else {
+		g, nodeByID, err = loadColdGraph(ts)
+		if err != nil {
+			return
+		}
 	}
 	stamps, err := ts.ColdStamps()
 	if err != nil {
@@ -218,7 +261,7 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 		return
 	}
 	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
-		c.major(ctx, ts)
+		c.majorWithSnapshot(ctx, ts, &coldGraphSnapshot{g: g, nodeByID: nodeByID})
 	}
 }
 
@@ -228,6 +271,10 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 // new/changed blocks are compressed afresh. This is where tiered fragments of one
 // direction merge and where "later became connected" blocks unify (§5.2).
 func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
+	c.majorWithSnapshot(ctx, ts, nil)
+}
+
+func (c *Compactor) majorWithSnapshot(ctx context.Context, ts *db.ExplorationStore, snap *coldGraphSnapshot) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -235,9 +282,17 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	if err != nil {
 		return
 	}
-	g, nodeByID, err := loadColdGraph(ts)
-	if err != nil {
-		return
+	var (
+		g        *coldGraph
+		nodeByID map[int64]*db.Node
+	)
+	if snap != nil {
+		g, nodeByID = snap.g, snap.nodeByID
+	} else {
+		g, nodeByID, err = loadColdGraph(ts)
+		if err != nil {
+			return
+		}
 	}
 	stamps, err := ts.ColdStamps()
 	if err != nil {
@@ -255,9 +310,11 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	elig := g.eligibleCold(g.structuralCold(hot), stamps, round, c.params)
 	blocks := g.group(elig, c.params)
 
-	bySig := map[string]*db.Node{}
-	for _, d := range active {
+	bySig := make(map[string]*db.Node, len(active))
+	activeSigs := make([]string, len(active))
+	for i, d := range active {
 		sig, _ := digestSigGen(d)
+		activeSigs[i] = sig
 		bySig[sig] = d
 	}
 	desired := map[string]bool{}
@@ -273,43 +330,43 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	// Build every replacement before changing active coverage. A cancelled or
 	// failed compression leaves the previous bodies and covers available.
 	var stale []int64
-	for _, d := range active {
-		sig, _ := digestSigGen(d)
-		if !desired[sig] {
+	for i, d := range active {
+		if !desired[activeSigs[i]] {
 			stale = append(stale, d.ID)
 		}
 	}
 	replacements := make([]db.DigestReplacement, 0, len(toCreate))
+	var fresh *coldGraph
 	for _, b := range toCreate {
 		if c.blockInCooldown(b) {
 			return
 		}
-		replacement, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		replacement, nextFresh, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
 		if err != nil {
-			c.markBlockFailed(b)
+			if ctx.Err() == nil {
+				c.markBlockFailed(b)
+			}
 			return
 		}
 		if replacement == nil {
 			return
 		}
+		fresh = nextFresh
 		c.clearBlockFailed(b)
 		replacements = append(replacements, *replacement)
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	// Earlier blocks may revive while a later provider call is running. Keep
-	// the old coverage if any prepared member is now hot; render-time revival
-	// already exposes those members directly.
-	fresh, _, err := loadColdGraph(ts)
-	if err != nil {
-		return
-	}
-	freshHot := fresh.hotSet()
-	for _, replacement := range replacements {
-		for _, id := range replacement.MemberIDs {
-			if freshHot[id] {
-				return
+	// Earlier blocks may revive while a later provider call is running. Reuse
+	// the final prepareBlock snapshot instead of reloading the full graph.
+	if len(replacements) > 0 && fresh != nil {
+		freshHot := fresh.hotSet()
+		for _, replacement := range replacements {
+			for _, id := range replacement.MemberIDs {
+				if freshHot[id] {
+					return
+				}
 			}
 		}
 	}
@@ -334,9 +391,11 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		if c.blockInCooldown(ch) {
 			continue
 		}
-		replacement, err := c.prepareBlock(ctx, ts, g, ch, nodeByID, cvers, generation)
+		replacement, _, err := c.prepareBlock(ctx, ts, g, ch, nodeByID, cvers, generation)
 		if err != nil {
-			c.markBlockFailed(ch)
+			if ctx.Err() == nil {
+				c.markBlockFailed(ch)
+			}
 			continue
 		}
 		if replacement == nil {
@@ -396,7 +455,20 @@ func blockKey(b block) string {
 	if len(b.Members) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d-%d-%d", b.Members[0], b.Members[len(b.Members)-1], len(b.Members))
+	ids := b.Members
+	if !slices.IsSorted(ids) {
+		ids = slices.Clone(b.Members)
+		slices.Sort(ids)
+	}
+	h := sha256.New()
+	var buf [32]byte
+	for i, id := range ids {
+		if i > 0 {
+			_, _ = h.Write([]byte{','})
+		}
+		_, _ = h.Write(strconv.AppendInt(buf[:0], id, 10))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (c *Compactor) blockInCooldown(b block) bool {
@@ -420,17 +492,32 @@ func (c *Compactor) blockInCooldown(b block) bool {
 	return true
 }
 
+func (c *Compactor) evictExpiredLocked(now time.Time) {
+	for k, t := range c.failedBlocks {
+		if now.Sub(t) > failedBlockCooldown {
+			delete(c.failedBlocks, k)
+		}
+	}
+	for id, t := range c.lastRun {
+		if !c.running[id] && now.Sub(t) >= c.cooldown {
+			delete(c.lastRun, id)
+		}
+	}
+}
+
 func (c *Compactor) markBlockFailed(b block) {
 	key := blockKey(b)
 	if key == "" {
 		return
 	}
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.failedBlocks == nil {
 		c.failedBlocks = map[string]time.Time{}
 	}
-	c.failedBlocks[key] = time.Now()
+	c.evictExpiredLocked(now)
+	c.failedBlocks[key] = now
 }
 
 func (c *Compactor) clearBlockFailed(b block) {
@@ -443,23 +530,26 @@ func (c *Compactor) clearBlockFailed(b block) {
 	delete(c.failedBlocks, key)
 }
 
-// prepareBlock produces a replacement without publishing it.
-func (c *Compactor) prepareBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) (*db.DigestReplacement, error) {
+// prepareBlock produces a replacement without publishing it and returns the
+// post-compression cold graph snapshot so callers can reuse it.
+func (c *Compactor) prepareBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) (*db.DigestReplacement, *coldGraph, error) {
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
-		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
-		return nil, err
+		if ctx.Err() == nil {
+			log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
+		}
+		return nil, nil, err
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	freshHot := fresh.hotSet()
 	members := make([]int64, 0, len(b.Members))
@@ -469,14 +559,14 @@ func (c *Compactor) prepareBlock(ctx context.Context, ts *db.ExplorationStore, g
 		}
 	}
 	if len(members) < c.params.K {
-		return nil, nil // A major keeps old coverage until every replacement is ready.
+		return nil, fresh, nil // A major keeps old coverage until every replacement is ready.
 	}
 	final := block{Members: members, Anchors: b.Anchors}
 	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, fresh, ctx.Err()
 	}
-	return &db.DigestReplacement{Payload: payload, MemberIDs: members}, nil
+	return &db.DigestReplacement{Payload: payload, MemberIDs: members}, fresh, nil
 }
 
 // generationFor computes a digest's重摘代次 (§1): 1 for a fresh fold; for a major
@@ -507,12 +597,14 @@ func (c *Compactor) generationFor(b block, active []*db.Node) int {
 
 // tryStart acquires the per-task compaction lock, honoring the cooldown.
 func (c *Compactor) tryStart(expID int64) bool {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evictExpiredLocked(now)
 	if c.running[expID] {
 		return false
 	}
-	if t, ok := c.lastRun[expID]; ok && time.Since(t) < c.cooldown {
+	if t, ok := c.lastRun[expID]; ok && now.Sub(t) < c.cooldown {
 		return false
 	}
 	c.running[expID] = true
@@ -520,10 +612,12 @@ func (c *Compactor) tryStart(expID int64) bool {
 }
 
 func (c *Compactor) finish(expID int64) {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.running[expID] = false
-	c.lastRun[expID] = time.Now()
+	delete(c.running, expID)
+	c.lastRun[expID] = now
+	c.evictExpiredLocked(now)
 }
 
 // --- helpers: db ↔ coldgraph ---
@@ -631,41 +725,50 @@ func digestMemberIDs(n *db.Node) []int64 {
 
 // --- helpers: compression input + LLM (§4) ---
 
-func nodeSummary(n *db.Node) string {
-	s := nodeSummaryRaw(n)
+type nodeCompactPayload struct {
+	Summary    string `json:"summary"`
+	Text       string `json:"text"`
+	Confidence string `json:"confidence"`
+}
+
+func parseNodeCompactPayload(n *db.Node) nodeCompactPayload {
+	if n == nil || len(n.Payload) == 0 {
+		return nodeCompactPayload{}
+	}
+	var p nodeCompactPayload
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return nodeCompactPayload{}
+	}
+	return p
+}
+
+func truncateNodeSummary(s string) string {
 	if utf8.RuneCountInString(s) > maxNodeSummaryChars {
-		s = string([]rune(s)[:maxNodeSummaryChars]) + "…（已截断）"
+		// Walk rune boundaries directly instead of materializing []rune(s).
+		end := 0
+		for n := 0; n < maxNodeSummaryChars && end < len(s); n++ {
+			_, size := utf8.DecodeRuneInString(s[end:])
+			end += size
+		}
+		return s[:end] + "…（已截断）"
 	}
 	return s
 }
 
+func nodeSummary(n *db.Node) string {
+	return truncateNodeSummary(nodeSummaryRaw(n))
+}
+
 func nodeSummaryRaw(n *db.Node) string {
-	if n == nil {
-		return ""
+	p := parseNodeCompactPayload(n)
+	if p.Summary != "" {
+		return p.Summary
 	}
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if s, ok := p["summary"].(string); ok {
-			return s
-		}
-		if t, ok := p["text"].(string); ok {
-			return t
-		}
-	}
-	return ""
+	return p.Text
 }
 
 func nodeConfidence(n *db.Node) string {
-	if n == nil {
-		return ""
-	}
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if c, ok := p["confidence"].(string); ok {
-			return c
-		}
-	}
-	return ""
+	return parseNodeCompactPayload(n).Confidence
 }
 
 // buildCompressionInput renders the connected sub-graph for the §4 prompt:
@@ -689,9 +792,14 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 		if n != nil {
 			state = n.State
 		}
-		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
-		if conf := nodeConfidence(n); conf != "" {
-			line += fmt.Sprintf(" (confidence=%s)", conf)
+		p := parseNodeCompactPayload(n)
+		raw := p.Summary
+		if raw == "" {
+			raw = p.Text
+		}
+		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, truncateNodeSummary(raw))
+		if p.Confidence != "" {
+			line += fmt.Sprintf(" (confidence=%s)", p.Confidence)
 		}
 		sb.WriteString(line)
 		sb.WriteByte('\n')

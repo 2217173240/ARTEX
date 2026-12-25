@@ -8,8 +8,8 @@ import (
 
 // cleanupTreeFixtures removes the assets and findings created by the test.
 func cleanupTreeFixtures(d *DB, taskID int64, rootDomains ...string) {
-	d.Exec(`DELETE FROM assets WHERE root_domain = ANY($1::text[])`, rootDomains) //nolint:errcheck
-	d.DeleteFindingsByTask(taskID)                                                //nolint:errcheck
+	_, _ = d.Exec(`DELETE FROM assets WHERE root_domain = ANY($1::text[])`, rootDomains)
+	_, _ = d.DeleteFindingsByTask(taskID)
 }
 
 // seedTreeAsset inserts one asset row.

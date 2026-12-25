@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"slices"
 	"time"
 )
@@ -29,6 +30,63 @@ func (d *DB) InsertLogContext(ctx context.Context, level, tag, text string) (int
 		level, tag, text,
 	).Scan(&id)
 	return id, err
+}
+
+// LogEntry is one row payload for InsertLogsBatchContext.
+type LogEntry struct {
+	Level string
+	Tag   string
+	Text  string
+}
+
+// InsertLogsBatchContext appends multiple log lines in a single round-trip and
+// returns their auto-assigned ids in the same order as entries.
+func (d *DB) InsertLogsBatchContext(ctx context.Context, entries []LogEntry) ([]int64, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	if len(entries) == 1 {
+		id, err := d.InsertLogContext(ctx, entries[0].Level, entries[0].Tag, entries[0].Text)
+		if err != nil {
+			return nil, err
+		}
+		return []int64{id}, nil
+	}
+	levels := make([]string, len(entries))
+	tags := make([]string, len(entries))
+	texts := make([]string, len(entries))
+	for i, e := range entries {
+		levels[i] = e.Level
+		tags[i] = e.Tag
+		texts[i] = e.Text
+	}
+	rows, err := d.QueryContext(ctx,
+		`INSERT INTO server_logs(level, tag, text)
+		 SELECT t.level, t.tag, t.text
+		 FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS t(level, tag, text, ord)
+		 ORDER BY t.ord
+		 RETURNING id`,
+		levels, tags, texts,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, len(entries))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) != len(entries) {
+		return nil, fmt.Errorf("batch log insert returned %d ids for %d entries", len(ids), len(entries))
+	}
+	return ids, nil
 }
 
 func scanDBLog(rows *sql.Rows) (*DBLog, error) {

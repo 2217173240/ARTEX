@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/evidence"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -284,12 +286,18 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	return s.evidenceStore().WithInstalledSnapshots(s.lifecycleCtx(), evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
-		return s.restoreTaskArchivePayload(job, &snapshot, extracted)
-	})
+	if err := evidence.VerifySnapshotMetadata(evidenceSnapshots); err != nil {
+		return err
+	}
+	return s.restoreTaskArchivePayload(job, &snapshot, extracted, evidenceSnapshots)
 }
 
-func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, extracted string) (runErr error) {
+func (s *Server) restoreTaskArchivePayload(
+	job *pgdb.TaskArchive,
+	snapshot *pgdb.TaskArchiveSnapshot,
+	extracted string,
+	evidenceSnapshots []pgdb.TrafficEvidenceSnapshot,
+) (runErr error) {
 	var err error
 	var llmRecordsFile *os.File
 	relative, hasStreamedLLMRecords := snapshot.StreamedTables["llm_records"]
@@ -327,16 +335,21 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		}
 	}()
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_database", 70)
-	var warnings []string
+	evidenceDir := filepath.Join(extracted, "evidence")
+	installEvidence := func() error {
+		return s.evidenceStore().InstallSnapshotBodies(evidenceSnapshots, evidenceDir)
+	}
+	var llmReader io.Reader
 	if llmRecordsFile != nil {
-		warnings, err = s.m.pg.RestoreTaskArchiveWithLLMRecords(
-			job.ID, snapshot, job.RemainingTimeoutSeconds, llmRecordsFile,
-		)
+		llmReader = llmRecordsFile
+	}
+	warnings, err := s.m.pg.RestoreTaskArchiveWithEvidence(
+		s.lifecycleCtx(), job.ID, snapshot, job.RemainingTimeoutSeconds, llmReader, installEvidence,
+	)
+	if llmRecordsFile != nil {
 		closeErr := llmRecordsFile.Close()
 		llmRecordsFile = nil
 		err = errors.Join(err, closeErr)
-	} else {
-		warnings, err = s.m.pg.RestoreTaskArchive(job.ID, snapshot, job.RemainingTimeoutSeconds)
 	}
 	if err != nil {
 		return err

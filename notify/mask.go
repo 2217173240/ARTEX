@@ -22,6 +22,9 @@ const MaskedPrefix = "__masked__"
 // 飞书的机器人 id），而前缀部分各机器人相同、没有辨识价值。末 6 位不足以
 // 还原凭据，但足以让配置者认出「是我那个群」。
 func MaskedValue(secret string) string {
+	if IsMasked(secret) {
+		return secret
+	}
 	runes := []rune(secret)
 	if len(runes) <= 6 {
 		return MaskedPrefix

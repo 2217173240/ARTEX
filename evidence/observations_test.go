@@ -151,14 +151,21 @@ func TestObservationPinsUnboundSnapshotThroughGCAndArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.WithInstalledSnapshots(ctx, snapshots, archiveDir, func() error { _, e := s.DB.RestoreTaskArchive(archive.ID, &tampered, 0); return e }); err == nil {
+	// Constrain the pool to 1 connection to prove archive restore coordinates
+	// schemaMigrationLockKey -> findingEvidenceLockKey in a single transaction
+	// without nested-tx self-deadlock or lock-order inversion.
+	s.DB.SetMaxOpenConns(1)
+	defer s.DB.SetMaxOpenConns(0)
+
+	installBodies := func() error { return s.InstallSnapshotBodies(snapshots, archiveDir) }
+	if _, err = s.DB.RestoreTaskArchiveWithEvidence(ctx, archive.ID, &tampered, 0, nil, installBodies); err == nil {
 		t.Fatal("restored observation with snapshot outside package")
 	}
 	var restoredNodes int
 	if err = s.DB.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1`, in.ExplorationID).Scan(&restoredNodes); err != nil || restoredNodes != 0 {
 		t.Fatalf("partial bad restore count=%d err=%v", restoredNodes, err)
 	}
-	if err = s.WithInstalledSnapshots(ctx, snapshots, archiveDir, func() error { _, err := s.DB.RestoreTaskArchive(archive.ID, snapshot, 0); return err }); err != nil {
+	if _, err = s.DB.RestoreTaskArchiveWithEvidence(ctx, archive.ID, snapshot, 0, nil, installBodies); err != nil {
 		t.Fatal(err)
 	}
 	readBody()

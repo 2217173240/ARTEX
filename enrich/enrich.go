@@ -41,6 +41,11 @@ type job struct {
 	arg  string // host (DNS) or url (HTTP)
 }
 
+type coolEntry struct {
+	key string
+	ts  time.Time
+}
+
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
 // The resolver and workers are initialized lazily on the first enqueue call.
 type Engine struct {
@@ -52,6 +57,8 @@ type Engine struct {
 	jobs      chan job
 	coolMu    sync.Mutex
 	cool      map[string]time.Time // bounded dedup/cooldown: "kind:id" -> last run
+	coolOrder []coolEntry          // FIFO eviction queue (stale entries skipped on pop)
+	coolHead  int
 	mu        sync.Mutex
 	started   bool
 	isClosed  bool
@@ -275,8 +282,7 @@ func (e *Engine) worker() {
 }
 
 // onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
-// The map is bounded to maxCooldownEntries by sweeping expired keys and evicting
-// the oldest entry if the map is still full.
+// The map is bounded to maxCooldownEntries with O(1) amortized FIFO eviction.
 func (e *Engine) onCooldown(j job) bool {
 	key := strconv.Itoa(int(j.kind)) + ":" + itoa(j.id)
 	now := time.Now()
@@ -289,28 +295,58 @@ func (e *Engine) onCooldown(j job) bool {
 		return true
 	}
 	if len(e.cool) >= maxCooldownEntries {
-		for k, ts := range e.cool {
-			if now.Sub(ts) >= cooldown {
-				delete(e.cool, k)
-			}
-		}
-		for len(e.cool) >= maxCooldownEntries {
-			var oldestKey string
-			var oldestTime time.Time
-			for k, ts := range e.cool {
-				if oldestKey == "" || ts.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = ts
-				}
-			}
-			if oldestKey == "" {
-				break
-			}
-			delete(e.cool, oldestKey)
-		}
+		e.evictCooldownLocked(now)
 	}
 	e.cool[key] = now
+	e.coolOrder = append(e.coolOrder, coolEntry{key: key, ts: now})
+	if e.coolHead > maxCooldownEntries && e.coolHead*2 >= len(e.coolOrder) {
+		e.compactCooldownQueueLocked()
+	}
 	return false
+}
+
+func (e *Engine) evictCooldownLocked(now time.Time) {
+	// Pop expired/oldest live entries from the FIFO queue in O(1) amortized time.
+	for e.coolHead < len(e.coolOrder) && len(e.cool) >= maxCooldownEntries {
+		entry := e.coolOrder[e.coolHead]
+		e.coolOrder[e.coolHead] = coolEntry{}
+		e.coolHead++
+		cur, ok := e.cool[entry.key]
+		if !ok || !cur.Equal(entry.ts) {
+			continue // stale entry from an expired refresh or external deletion
+		}
+		delete(e.cool, entry.key)
+	}
+	if len(e.cool) < maxCooldownEntries {
+		return
+	}
+	// Fallback only if entries were injected into e.cool without going through onCooldown.
+	for k, ts := range e.cool {
+		if now.Sub(ts) >= cooldown {
+			delete(e.cool, k)
+		}
+	}
+	for len(e.cool) >= maxCooldownEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, ts := range e.cool {
+			if oldestKey == "" || ts.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = ts
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(e.cool, oldestKey)
+	}
+}
+
+func (e *Engine) compactCooldownQueueLocked() {
+	remaining := copy(e.coolOrder, e.coolOrder[e.coolHead:])
+	clear(e.coolOrder[remaining:])
+	e.coolOrder = e.coolOrder[:remaining]
+	e.coolHead = 0
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

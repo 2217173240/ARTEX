@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"bytes"
+
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/norma/agentcore"
 )
@@ -13,9 +15,10 @@ import (
 // SetMaxTokens, SetGuard, SetEvaluatorGate) are promoted with the signatures
 // the server already calls.
 type AgentRuntimeConfig struct {
-	proxyAddr      string        // recording/egress proxy for WebFetch + Bash (empty = direct)
-	proxyCACert    string        // recording proxy's CA cert path (HTTPS verify); set only while recording
-	webSearch      WebSearchOpts // web_search tool backend selection (off by default)
+	proxyAddr       string        // recording/egress proxy for WebFetch + Bash (empty = direct)
+	proxyCACert     string        // recording proxy's CA cert path (HTTPS verify); set only while recording
+	proxyAuthSecret []byte        // optional per-process HMAC secret for per-worker proxy attribution
+	webSearch       WebSearchOpts // web_search tool backend selection (off by default)
 	nonStreamingFn func() bool   // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool   // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int    // resolver: per-reply output cap (nil/0 = send no cap)
@@ -27,6 +30,13 @@ type AgentRuntimeConfig struct {
 // plus the CA cert WebFetch trusts to verify HTTPS through that MITM proxy.
 func (rc *AgentRuntimeConfig) SetProxy(addr, caCert string) {
 	rc.proxyAddr, rc.proxyCACert = addr, caCert
+}
+
+// SetProxyAuthSecret configures the ephemeral HMAC secret used to sign per-run
+// worker proxy credentials (t<taskID>-i<intentID>:<hmac>) when traffic capture
+// is active. Passing nil disables proxy attribution signing.
+func (rc *AgentRuntimeConfig) SetProxyAuthSecret(secret []byte) {
+	rc.proxyAuthSecret = bytes.Clone(secret)
 }
 
 // SetWebSearch selects the web_search backend (off by default).

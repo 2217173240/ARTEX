@@ -78,7 +78,7 @@ func inspectDoctor(data string) doctorReport {
 	if skill == "" {
 		skill = filepath.Join(config.BaseDir(), "skills")
 	}
-	checkDoctorDir(skill, "skills directory", add)
+	checkDoctorOptionalDir(skill, "skills directory", add)
 	for _, name := range []string{"node", "python3", "git", "playwright-cli", "nuclei", "vulnx"} {
 		if _, e := exec.LookPath(name); e != nil {
 			add("WARN", name, "optional dependency unavailable on PATH")

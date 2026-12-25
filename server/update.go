@@ -177,6 +177,27 @@ var updHub = &updateHub{
 	subs: map[chan updateProgress]struct{}{},
 }
 
+// rollbackFn swaps back to the previous binary; replaceable only in unit tests.
+var rollbackFn = selfupdate.Rollback
+
+// beginRollback atomically reserves updHub against concurrent apply/rollback
+// operations without publishing download progress.
+func (h *updateHub) beginRollback() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.running {
+		return false
+	}
+	h.running = true
+	return true
+}
+
+func (h *updateHub) endRollback() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.running = false
+}
+
 // begin 抢占升级权限，已在进行中则返回 false。
 func (h *updateHub) begin(version string) bool {
 	h.mu.Lock()
@@ -397,11 +418,12 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, selfupdate.ErrManagedInstallation.Error())
 		return
 	}
-	if _, running := updHub.snapshot(); running {
-		writeErr(w, 409, "更新正在进行中，无法回滚")
+	if !updHub.beginRollback() {
+		writeErr(w, http.StatusConflict, "更新或回滚正在进行中，无法回滚")
 		return
 	}
-	if err := selfupdate.Rollback(); err != nil {
+	if err := rollbackFn(); err != nil {
+		updHub.endRollback()
 		writeErr(w, 400, err.Error())
 		return
 	}

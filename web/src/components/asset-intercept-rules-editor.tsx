@@ -37,13 +37,36 @@ export function AssetInterceptRulesEditor({
   onChange: (v: AssetInterceptRuleInput[]) => void;
 }) {
   const { t: uiText } = useI18n();
+  const idPrefix = React.useId();
+  const [keyState, setKeyState] = React.useState<{ next: number; keys: string[] }>(() => ({
+    next: value.length,
+    keys: value.map((_, idx) => `${idPrefix}-${idx}`),
+  }));
+  let keys = keyState.keys;
+  if (keys.length !== value.length) {
+    const nextKeys =
+      keys.length > value.length
+        ? keys.slice(0, value.length)
+        : [
+            ...keys,
+            ...Array.from(
+              { length: value.length - keys.length },
+              (_, offset) => `${idPrefix}-${keyState.next + offset}`,
+            ),
+          ];
+    const nextCount = keys.length < value.length ? keyState.next + (value.length - keys.length) : keyState.next;
+    setKeyState({ next: nextCount, keys: nextKeys });
+    keys = nextKeys;
+  }
   function update(i: number, patch: Partial<AssetInterceptRuleInput>) {
     onChange(value.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
   }
   function remove(i: number) {
+    setKeyState((prev) => ({ ...prev, keys: prev.keys.filter((_, idx) => idx !== i) }));
     onChange(value.filter((_, idx) => idx !== i));
   }
   function add() {
+    setKeyState((prev) => ({ next: prev.next + 1, keys: [...prev.keys, `${idPrefix}-${prev.next}`] }));
     onChange([...value, { action: "block", kind: "fuzzy_domain", pattern: "", note: "", enabled: true }]);
   }
   return (
@@ -51,8 +74,7 @@ export function AssetInterceptRulesEditor({
       {value.map((r, i) => {
         const ph = ASSET_INTERCEPT_KIND_OPTIONS.find((o) => o.value === r.kind)?.placeholder ?? "";
         return (
-          // biome-ignore lint/suspicious/noArrayIndexKey: 行无稳定 id，按索引受控即可
-          <div key={i} className="flex items-center gap-2">
+          <div key={keys[i]} className="flex items-center gap-2">
             <NativeSelect
               size="sm"
               className="w-[84px] shrink-0"

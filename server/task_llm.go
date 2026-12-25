@@ -86,7 +86,7 @@ func isTaskLLMChainExhausted(err error) bool {
 // network failure, or 5xx does not rotate providers; the response must explicitly
 // identify quota, credits, billing balance, or payment exhaustion.
 func isQuotaExhaustedError(err error) bool {
-	return err != nil && agent.IsQuotaExhaustedMessage(err.Error())
+	return agent.IsQuotaExhaustedError(err)
 }
 
 type taskLLMSelection struct {
@@ -637,6 +637,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	wk.SetProxyAuthSecret(s.m.ProxyAuthSecret())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
@@ -650,8 +651,16 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	pl.SetKillWork(s.engine.KillWork)
-	pl.SetSteerWork(s.engine.SteerWork)
+	if s.engine != nil {
+		pl.SetKillWork(s.engine.KillWork)
+		pl.SetSteerWork(s.engine.SteerWork)
+		if s.m != nil && s.m.pg != nil {
+			pl.SetSurfaceLedger(s.m.pg, s.engine.SurfacePolicy())
+		}
+		pl.SetHostTelemetry(func(ctx context.Context, _ int64) agent.HostTelemetrySnapshot {
+			return s.engine.HostTelemetrySnapshot(ctx, t)
+		})
+	}
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
@@ -659,9 +668,11 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// (agentsForTask),Compactor 必须接在这里。走任务路由的 planner provider(§4:与 agent
 	// 同模型,随任务 LLM 链解析),压缩用 Complete 一次性生成 body。
 	compactor := agent.NewCompactor(plannerRuntime, "task-router")
-	compactor.SetTaskAdmission(func() (func(), bool) {
-		return s.engine.beginTaskCompaction(t.ID)
-	})
+	if s.engine != nil {
+		compactor.SetTaskAdmission(func() (func(), bool) {
+			return s.engine.beginTaskCompaction(t.ID)
+		})
+	}
 	pl.SetCompactor(compactor)
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetGuard(taskGuard)
@@ -672,7 +683,25 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
-	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+	if s.engine != nil {
+		main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+	}
+	// Wire isolated finding/goal evaluator gate and Layer 2 StallAuditor when a
+	// live task LLM runtime is available (safe no-op for nil/stripped test harnesses).
+	if s.m != nil && s.m.pg != nil {
+		eval := &agent.IsolatedEvaluator{
+			Provider:             plannerRuntime,
+			NonStreamingResolver: plannerRuntime.nonStreaming,
+			MaxTokensResolver:    plannerRuntime.maxTokens,
+		}
+		gate := agent.EvaluatorGate{Finding: eval, Goal: eval}
+		wk.SetEvaluatorGate(gate)
+		pl.SetEvaluatorGate(gate)
+		main.SetEvaluatorGate(gate)
+		if s.engine != nil {
+			s.engine.SetTaskStallAuditor(t.ID, agent.NewStallAuditor(eval, s.engine.SurfacePolicy()))
+		}
+	}
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,

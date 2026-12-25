@@ -6,7 +6,7 @@ import { loadWebModule } from "../../test/web-module.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const { useSideQuestions } = loadWebModule("../hooks/use-side-questions.ts", import.meta.url);
+const { mergeSideExchanges, useSideQuestions } = loadWebModule("../hooks/use-side-questions.ts", import.meta.url);
 const { nextSideStreamLive } = loadWebModule("./side-questions-poll.ts", import.meta.url);
 const { sideAPI } = loadWebModule("./side-questions.ts", import.meta.url);
 
@@ -136,4 +136,42 @@ test("transient CONNECTING error unpauses polling immediately and open recovery 
   await stream.emit("open");
   await h.tickPoll();
   assert.equal(h.historyCalls, beforeDisconnect + 1, "stream recovery (open) must re-pause fallback polling");
+});
+
+test("mergeSideExchanges fast-paths streaming deltas, ignores stale sequences, and sorts out-of-order batches", () => {
+  const a1 = { ...runningItem(1), id: "sq-1", ordinal: 1, answer: "v1" };
+  const a2 = { ...runningItem(2), id: "sq-1", ordinal: 1, answer: "v2" };
+  const b1 = { ...runningItem(1), id: "sq-2", ordinal: 2, answer: "b1" };
+  const c0 = { ...runningItem(1), id: "sq-0", ordinal: 0, answer: "c0" };
+
+  const initial = [a1];
+  assert.equal(mergeSideExchanges(initial, []), initial);
+
+  const tailUpdated = mergeSideExchanges(initial, [a2]);
+  assert.equal(tailUpdated.length, 1);
+  assert.equal(tailUpdated[0].answer, "v2");
+  assert.equal(initial[0].answer, "v1");
+
+  // Stale delta returns previous array unchanged.
+  assert.equal(mergeSideExchanges(tailUpdated, [a1]), tailUpdated);
+
+  // New higher-ordinal append.
+  const appended = mergeSideExchanges(tailUpdated, [b1]);
+  assert.deepEqual(
+    appended.map((x) => x.id),
+    ["sq-1", "sq-2"],
+  );
+
+  // Non-tail same-ordinal replacement.
+  const a3 = { ...runningItem(3), id: "sq-1", ordinal: 1, answer: "v3" };
+  const midUpdated = mergeSideExchanges(appended, [a3]);
+  assert.equal(midUpdated[0].answer, "v3");
+  assert.equal(midUpdated[1].id, "sq-2");
+
+  // Earlier ordinal falls back cleanly to sorted merge.
+  const prepended = mergeSideExchanges(midUpdated, [c0]);
+  assert.deepEqual(
+    prepended.map((x) => x.id),
+    ["sq-0", "sq-1", "sq-2"],
+  );
 });

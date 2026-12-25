@@ -74,7 +74,20 @@ func (p *mcpClientPool) acquire(ctx context.Context, pg *db.DB, id, revision int
 	key := mcpPoolKey{pg: pg, id: id, revision: revision}
 
 	p.mu.Lock()
-	if entry, ok := p.entries[key]; ok {
+	for {
+		entry, ok := p.entries[key]
+		if !ok {
+			break
+		}
+		if !mcpClientAlive(entry.cl) {
+			delete(p.entries, key)
+			p.mu.Unlock()
+			if entry.cl != nil {
+				_ = entry.cl.Close()
+			}
+			p.mu.Lock()
+			continue
+		}
 		p.mu.Unlock()
 		if err := p.authorize(ctx, pg, id, revision); err != nil {
 			if ctx.Err() == nil {

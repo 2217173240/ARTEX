@@ -3,7 +3,6 @@ package db
 import (
 	"net"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -69,12 +68,63 @@ func TechKey(name, version string) string {
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
-var (
-	reNumeric = regexp.MustCompile(`^\d+$`)
-	reUUID    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reHex     = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
-	reLong    = regexp.MustCompile(`^[A-Za-z0-9_-]{24,}$`)
-)
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isUUIDSegment(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyTemplateSegment(s string) string {
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	allDigits := true
+	allHex := true
+	allToken := true
+	for i := 0; i < n; i++ {
+		b := s[i]
+		if b >= '0' && b <= '9' {
+			continue
+		}
+		allDigits = false
+		if (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+			continue
+		}
+		allHex = false
+		if (b >= 'g' && b <= 'z') || (b >= 'G' && b <= 'Z') || b == '_' || b == '-' {
+			continue
+		}
+		allToken = false
+		break
+	}
+	if allDigits {
+		return "{id}"
+	}
+	if n == 36 && isUUIDSegment(s) {
+		return "{uuid}"
+	}
+	if allHex && n >= 16 {
+		return "{hex}"
+	}
+	if allToken && n >= 24 {
+		return "{token}"
+	}
+	return ""
+}
 
 // TemplatePath collapses high-cardinality path segments into placeholders so the
 // graph is not flooded by instances: /user/123 -> /user/{id}.
@@ -82,22 +132,32 @@ func TemplatePath(path string) string {
 	if path == "" {
 		return "/"
 	}
-	segs := strings.Split(path, "/")
-	for i, s := range segs {
-		switch {
-		case s == "":
+	var b strings.Builder
+	wrote := false
+	start := 0
+	for i := 0; i <= len(path); i++ {
+		if i < len(path) && path[i] != '/' {
 			continue
-		case reNumeric.MatchString(s):
-			segs[i] = "{id}"
-		case reUUID.MatchString(s):
-			segs[i] = "{uuid}"
-		case reHex.MatchString(s):
-			segs[i] = "{hex}"
-		case reLong.MatchString(s):
-			segs[i] = "{token}"
 		}
+		if repl := classifyTemplateSegment(path[start:i]); repl != "" {
+			if !wrote {
+				b.Grow(len(path))
+				b.WriteString(path[:start])
+				wrote = true
+			}
+			b.WriteString(repl)
+		} else if wrote {
+			b.WriteString(path[start:i])
+		}
+		if wrote && i < len(path) {
+			b.WriteByte('/')
+		}
+		start = i + 1
 	}
-	return strings.Join(segs, "/")
+	if !wrote {
+		return path
+	}
+	return b.String()
 }
 
 // SplitURL parses a raw URL into scheme/host/port/urlTemplate/params for building

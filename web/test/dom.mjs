@@ -27,7 +27,11 @@ for (const name of [
 ]) {
   Object.defineProperty(globalThis, name, { configurable: true, value: window[name] });
 }
-window.matchMedia = (media) => Object.assign(new window.EventTarget(), { media, matches: false });
+window.matchMedia = (media) => {
+  const min = /\(min-width:\s*(\d+(?:\.\d+)?)(rem|px)\)/.exec(media);
+  const matches = min ? window.innerWidth >= Number(min[1]) * (min[2] === "rem" ? 16 : 1) : false;
+  return Object.assign(new window.EventTarget(), { media, matches });
+};
 // JSDOM has no layout engine. Radix calls this when keyboard focus moves between options.
 window.HTMLElement.prototype.scrollIntoView = () => undefined;
 globalThis.ResizeObserver = (await import("resize-observer-polyfill")).default;

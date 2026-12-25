@@ -2,8 +2,8 @@ package server
 
 import (
 	"fmt"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -49,6 +49,7 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.m.InvalidateEgressScopeCache(0)
 	writeJSON(w, 200, rule)
 }
 
@@ -76,6 +77,7 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.m.InvalidateEgressScopeCache(0)
 	writeJSON(w, 200, rule)
 }
 
@@ -93,6 +95,7 @@ func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.m.InvalidateEgressScopeCache(0)
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -117,6 +120,7 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.m.InvalidateEgressScopeCache(0)
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }
 
@@ -159,13 +163,17 @@ func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	case "exact_url", "fuzzy_ip", "fuzzy_url":
 		// free-form, no format check
 	case "exact_ip":
-		if net.ParseIP(req.Pattern) == nil {
+		canonical := db.CanonicalInterceptIP(req.Pattern)
+		if canonical == "" {
 			return fmt.Errorf("exact_ip 不是有效 IP 地址：%s", req.Pattern)
 		}
+		req.Pattern = canonical
 	case "cidr":
-		if _, _, err := net.ParseCIDR(req.Pattern); err != nil {
+		prefix, err := netip.ParsePrefix(req.Pattern)
+		if err != nil {
 			return fmt.Errorf("cidr 不是有效网段（形如 192.168.0.0/16）：%s", req.Pattern)
 		}
+		req.Pattern = prefix.Masked().String()
 	default:
 		return fmt.Errorf("kind 无效：%s", req.Kind)
 	}

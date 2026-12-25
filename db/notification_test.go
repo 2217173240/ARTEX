@@ -106,7 +106,7 @@ func TestRecordNotificationEventTxUnwindsOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback() //nolint:errcheck // 撤销临时约束，见函数注释
+	defer tx.Rollback()
 
 	// NOT VALID：只约束此后写入的行，不去校验库里已有的历史事件
 	// （否则存量行违规会导致约束加不上）。
@@ -375,11 +375,11 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 	// 必须整批重排而不是只重排一条——投递引擎发汇总消息时就是这样处理的
 	// （一条消息代表整批，成败与共）。只重排一条的话，其余仍在租约期内，
 	// 重领自然只拿到那一条。
-	allIDs := make([]int64, 0, len(batch))
+	allClaims := make([]DeliveryClaim, 0, len(batch))
 	for _, dl := range batch {
-		allIDs = append(allIDs, dl.ID)
+		allClaims = append(allClaims, DeliveryClaim{ID: dl.ID, Attempts: dl.Attempts})
 	}
-	if err := d.RescheduleDeliveries(ctx, allIDs, time.Second, "模拟失败"); err != nil {
+	if err := d.RescheduleDeliveries(ctx, allClaims, time.Second, "模拟失败"); err != nil {
 		t.Fatal(err)
 	}
 	// 把租约推到过去，模拟退避时间已到。
@@ -411,8 +411,9 @@ func TestDeliveryStateTransitions(t *testing.T) {
 		t.Fatalf("领取失败: %v (%d)", err, len(got))
 	}
 	id := got[0].ID
+	claim := []DeliveryClaim{{ID: id, Attempts: got[0].Attempts}}
 
-	if err := d.RescheduleDeliveries(ctx, []int64{id}, time.Second, "网络抖动"); err != nil {
+	if err := d.RescheduleDeliveries(ctx, claim, time.Second, "网络抖动"); err != nil {
 		t.Fatal(err)
 	}
 	var state, lastErr string
@@ -423,7 +424,15 @@ func TestDeliveryStateTransitions(t *testing.T) {
 		t.Fatalf("重排后应为 pending 并记录原因，得到 state=%s err=%q", state, lastErr)
 	}
 
-	if err := d.FailDeliveries(ctx, []int64{id}, "重试耗尽"); err != nil {
+	if _, err := d.Exec(`UPDATE notification_deliveries SET next_attempt_at = now() - interval '1 minute' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.ClaimRealtimeDeliveries(ctx, ch.ID, 10, time.Minute)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("重新领取失败: %v (%d)", err, len(got))
+	}
+	claim = []DeliveryClaim{{ID: id, Attempts: got[0].Attempts}}
+	if err := d.FailDeliveries(ctx, claim, "重试耗尽"); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT state FROM notification_deliveries WHERE id=$1`, id).Scan(&state); err != nil {
@@ -450,11 +459,135 @@ func TestDeliveryStateTransitions(t *testing.T) {
 	}
 
 	// 已送达的投递不应能被重发。
-	if err := d.MarkDeliveriesSent(ctx, []int64{id}); err != nil {
+	got, err = d.ClaimRealtimeDeliveries(ctx, ch.ID, 10, time.Minute)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("重发后领取失败: %v (%d)", err, len(got))
+	}
+	if err := d.MarkDeliveriesSent(ctx, []DeliveryClaim{{ID: id, Attempts: got[0].Attempts}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.RetryNotificationDelivery(ctx, id); err == nil {
 		t.Fatal("已送达的投递不该允许重发")
+	}
+}
+
+func TestExpiredLeaseExhaustsAtMaxAttemptsAndFencesStaleFinalizers(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+
+	// Realtime expired sending row at MaxNotifyAttempts transitions to failed and is never claimed at attempt 4.
+	rtCh := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	addTestEvent(t, d, notify.EventFindingCreated, 7901, notify.Snapshot{Severity: "high"})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.ClaimRealtimeDeliveries(ctx, rtCh.ID, 10, time.Minute)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("initial realtime claim failed: %v (%d)", err, len(got))
+	}
+	rtID := got[0].ID
+	if _, err := d.Exec(`UPDATE notification_deliveries SET attempts=$2, next_attempt_at=now() - interval '1 minute' WHERE id=$1`, rtID, MaxNotifyAttempts); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed, err := d.ClaimRealtimeDeliveries(ctx, rtCh.ID, 10, time.Minute)
+	if err != nil {
+		t.Fatalf("claim sweep failed: %v", err)
+	}
+	if len(reclaimed) != 0 {
+		t.Fatalf("exhausted expired lease was reclaimed: %+v", reclaimed)
+	}
+	var state string
+	var attempts int
+	if err := d.QueryRow(`SELECT state, attempts FROM notification_deliveries WHERE id=$1`, rtID).Scan(&state, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if state != NotifyStateFailed || attempts != MaxNotifyAttempts {
+		t.Fatalf("got state=%s attempts=%d, want failed/%d", state, attempts, MaxNotifyAttempts)
+	}
+
+	// Digest expired sending row at MaxNotifyAttempts also transitions to failed.
+	dgCh := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
+	addTestEvent(t, d, notify.EventFindingCreated, 7902, notify.Snapshot{Severity: "high"})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := d.ClaimDigestBatch(ctx, dgCh.ID, MaxDigestBatchSize, time.Minute)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("initial digest claim failed: %v (%d)", err, len(batch))
+	}
+	dgID := batch[0].ID
+	if _, err := d.Exec(`UPDATE notification_deliveries SET attempts=$2, next_attempt_at=now() - interval '1 minute' WHERE id=$1`, dgID, MaxNotifyAttempts); err != nil {
+		t.Fatal(err)
+	}
+	batch2, err := d.ClaimDigestBatch(ctx, dgCh.ID, MaxDigestBatchSize, time.Minute)
+	if err != nil || len(batch2) != 0 {
+		t.Fatalf("exhausted digest lease was reclaimed: %+v err=%v", batch2, err)
+	}
+	if err := d.QueryRow(`SELECT state, attempts FROM notification_deliveries WHERE id=$1`, dgID).Scan(&state, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if state != NotifyStateFailed || attempts != MaxNotifyAttempts {
+		t.Fatalf("digest got state=%s attempts=%d, want failed/%d", state, attempts, MaxNotifyAttempts)
+	}
+
+	// Fenced finalizers must not overwrite skipped rows or a newer live owner.
+	fenceCh := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	addTestEvent(t, d, notify.EventFindingCreated, 7903, notify.Snapshot{Severity: "high"})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	firstClaim, err := d.ClaimRealtimeDeliveries(ctx, fenceCh.ID, 10, time.Minute)
+	if err != nil || len(firstClaim) != 1 {
+		t.Fatalf("fence claim failed: %v (%d)", err, len(firstClaim))
+	}
+	stale := []DeliveryClaim{{ID: firstClaim[0].ID, Attempts: firstClaim[0].Attempts}}
+	if _, err := d.Exec(`UPDATE notification_deliveries SET next_attempt_at=now() - interval '1 minute' WHERE id=$1`, firstClaim[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	secondClaim, err := d.ClaimRealtimeDeliveries(ctx, fenceCh.ID, 10, time.Minute)
+	if err != nil || len(secondClaim) != 1 || secondClaim[0].Attempts != firstClaim[0].Attempts+1 {
+		t.Fatalf("reclaim failed: %+v err=%v", secondClaim, err)
+	}
+	if err := d.MarkDeliveriesSent(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RescheduleDeliveries(ctx, stale, time.Second, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeferDeliveries(ctx, stale, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FailDeliveries(ctx, stale, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT state, attempts FROM notification_deliveries WHERE id=$1`, firstClaim[0].ID).Scan(&state, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if state != NotifyStateSending || attempts != secondClaim[0].Attempts {
+		t.Fatalf("stale finalizer overwrote live claim: state=%s attempts=%d", state, attempts)
+	}
+
+	if err := d.SetNotificationChannelEnabled(ctx, fenceCh.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	live := []DeliveryClaim{{ID: secondClaim[0].ID, Attempts: secondClaim[0].Attempts}}
+	if err := d.MarkDeliveriesSent(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RescheduleDeliveries(ctx, live, time.Second, "late"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeferDeliveries(ctx, live, "late"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FailDeliveries(ctx, live, "late"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT state FROM notification_deliveries WHERE id=$1`, firstClaim[0].ID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != NotifyStateSkipped {
+		t.Fatalf("late finalizer overwrote skipped row: state=%s", state)
 	}
 }
 

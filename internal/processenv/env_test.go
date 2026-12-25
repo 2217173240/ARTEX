@@ -35,3 +35,28 @@ func TestStdioOverridesCaseAliases(t *testing.T) {
 		t.Fatal("caller map changed")
 	}
 }
+
+func TestToolOverridesPreservesEmptyNoProxy(t *testing.T) {
+	explicit := []string{"HTTP_PROXY=http://127.0.0.1:8080", "NO_PROXY=", "no_proxy="}
+	got := ToolOverrides(explicit)
+	want := []string{
+		"ARTEX_PG_DSN=",
+		"ANTHROPIC_API_KEY=",
+		"OPENAI_API_KEY=",
+		"ARTEX_LLM_BASE_URL=",
+		"ARTEX_LLM_PROXY=",
+		"HTTP_PROXY=http://127.0.0.1:8080",
+		"NO_PROXY=",
+		"no_proxy=",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ToolOverrides mismatch:\ngot:  %v\nwant: %v", got, want)
+	}
+	stdio := stdioOverrides(map[string]string{"NO_PROXY": "", "no_proxy": ""}, false)
+	if v, ok := stdio["NO_PROXY"]; !ok || v != "" {
+		t.Fatalf("stdioOverrides lost NO_PROXY empty override: %v", stdio)
+	}
+	if v, ok := stdio["no_proxy"]; !ok || v != "" {
+		t.Fatalf("stdioOverrides lost no_proxy empty override: %v", stdio)
+	}
+}

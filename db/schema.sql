@@ -11,14 +11,30 @@ $$ LANGUAGE plpgsql;
 -- 安全的 text→inet 转换：非法值返回 NULL 而不是抛 22P02。assets.ip 是自由文本
 -- (Agent / 资产 API 可能写进主机名)，裸转 a.ip::inet 会让单独一行脏数据把整条
 -- 企业归属重算语句打挂。调用方用 try_inet(...) IS NULL 找出这些行并告警。
--- 不用 pg_input_is_valid 是因为那要 PG16+，这里要兼容更老的存量库。
-CREATE OR REPLACE FUNCTION try_inet(value text) RETURNS inet AS $$
+-- 不用 pg_input_is_valid 在 PG16+ 可避免每行 PL/pgSQL EXCEPTION 子事务开销；
+-- PG<16 仍回退到 PL/pgSQL EXCEPTION 实现以兼容旧版存量库。
+DO $$
 BEGIN
-    RETURN value::inet;
-EXCEPTION WHEN others THEN
-    RETURN NULL;
-END;
-$$ LANGUAGE plpgsql IMMUTABLE STRICT;
+    IF current_setting('server_version_num')::int >= 160000 THEN
+        EXECUTE $fn$
+            CREATE OR REPLACE FUNCTION try_inet(value text) RETURNS inet
+            LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $body$
+                SELECT (CASE WHEN pg_input_is_valid(value, 'inet') THEN value END)::inet;
+            $body$;
+        $fn$;
+    ELSE
+        EXECUTE $fn$
+            CREATE OR REPLACE FUNCTION try_inet(value text) RETURNS inet
+            LANGUAGE plpgsql IMMUTABLE STRICT AS $body$
+            BEGIN
+                RETURN value::inet;
+            EXCEPTION WHEN others THEN
+                RETURN NULL;
+            END;
+            $body$;
+        $fn$;
+    END IF;
+END $$;
 
 -- =====================================================================
 -- A. 资产层：companies / assets / company_scope
@@ -352,6 +368,7 @@ ALTER TABLE activity ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{
 -- original session). Only worker='mainagent' rows carry it.
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS main_seg INTEGER;
 CREATE INDEX IF NOT EXISTS idx_act_node  ON activity(exploration_id, node_id, id);
+CREATE INDEX IF NOT EXISTS idx_act_node_id ON activity(node_id) WHERE node_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_act_since ON activity(exploration_id, id);
 CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, tool_use_id, id)
   WHERE kind IN ('tool_use', 'tool_result');
@@ -370,6 +387,9 @@ CREATE INDEX IF NOT EXISTS idx_act_main_seg ON activity(exploration_id, main_seg
 -- per-exploration latest-activity lookups.
 CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+    WHERE kind='result';
+CREATE INDEX IF NOT EXISTS idx_act_result_created ON activity(created_at DESC)
+    INCLUDE (input_tokens, output_tokens, cache_read_tokens)
     WHERE kind='result';
 CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at DESC);
 
@@ -559,6 +579,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    stop_reason    TEXT NOT NULL DEFAULT '',
+    outcome_meta   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    budget_tokens  BIGINT NOT NULL DEFAULT 0,
+    budget_requests BIGINT NOT NULL DEFAULT 0,
+    max_stall_rounds INT NOT NULL DEFAULT 0,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -582,6 +607,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retest_history_complete BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS outcome_meta JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS budget_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS budget_requests BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_stall_rounds INT NOT NULL DEFAULT 0;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
@@ -600,6 +630,28 @@ CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)
     WHERE deleted_at IS NULL AND pinned_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived_at DESC)
     WHERE archived_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS surface_budgets (
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    surface_key        TEXT NOT NULL,
+    host               TEXT NOT NULL DEFAULT '',
+    skeleton           TEXT NOT NULL DEFAULT '',
+    root_intent_id     BIGINT NOT NULL DEFAULT 0,
+    attempts           INT NOT NULL DEFAULT 0,
+    exhausted_streak   INT NOT NULL DEFAULT 0,
+    requests           INT NOT NULL DEFAULT 0,
+    tokens             BIGINT NOT NULL DEFAULT 0,
+    zero_gain_streak   INT NOT NULL DEFAULT 0,
+    extensions_granted INT NOT NULL DEFAULT 0,
+    state              TEXT NOT NULL DEFAULT 'closed' CHECK (state IN ('closed', 'open', 'half_open')),
+    trip_reason        TEXT NOT NULL DEFAULT '',
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, surface_key)
+);
+CREATE INDEX IF NOT EXISTS idx_surface_budgets_task_state ON surface_budgets(task_id, state);
+DROP TRIGGER IF EXISTS trg_surface_budgets_upd ON surface_budgets;
+CREATE TRIGGER trg_surface_budgets_upd BEFORE UPDATE ON surface_budgets
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- Cold task archives retain only compact metadata in PostgreSQL. The complete
 -- task payload lives in a versioned .tar.zst package under data/archives/tasks.
@@ -949,6 +1001,7 @@ CREATE TABLE IF NOT EXISTS skill_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_skill_usage_exp   ON skill_usage(exploration_id);
 
 -- 工具调用账本（见 db/tool_usage.go）。一次实际 CoreTool.Call 一行，只记归属维度，
 -- 不保存工具参数或返回内容。刻意不设外键，任务、会话或自定义工具删除后仍保留统计。
@@ -964,6 +1017,7 @@ CREATE TABLE IF NOT EXISTS tool_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool_key, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_tool_usage_task ON tool_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_tool_usage_exp  ON tool_usage(exploration_id);
 
 -- =====================================================================
 -- H. 内置工具目录
@@ -1103,6 +1157,8 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
 );
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_status ON intercept_pending(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_task   ON intercept_pending(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_conv   ON intercept_pending(conversation_id) WHERE conversation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_rule   ON intercept_pending(rule_id) WHERE rule_id IS NOT NULL;
 -- 补旧库:reason 列(已发版,加列要带 IF NOT EXISTS)。
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT '';
 -- Detail payloads are lazy-loaded; NULL preserves the meaning of legacy history.
@@ -1139,6 +1195,7 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pend
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_findings_node ON findings(node_id) WHERE node_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
 -- 「按资产」视图靠 asset_ids @> '[<id>]' 反查发现,没有这个 GIN 索引就是全表扫。
@@ -1432,12 +1489,16 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_due
     ON notification_deliveries(next_attempt_at) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_claim
+    ON notification_deliveries(channel_id, next_attempt_at, id) WHERE state IN ('pending', 'sending');
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_history
     ON notification_deliveries(id DESC);
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_event
+    ON notification_deliveries(event_id);
 
 -- A case collects repeated observations of one defect without rewriting findings.
 CREATE TABLE IF NOT EXISTS finding_cases (
@@ -1454,6 +1515,7 @@ CREATE TABLE IF NOT EXISTS finding_cases (
     active BOOLEAN NOT NULL DEFAULT true,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_finding_cases_task ON finding_cases(task_id);
 CREATE TABLE IF NOT EXISTS finding_case_members (
     finding_id BIGINT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
     case_id BIGINT NOT NULL REFERENCES finding_cases(id),
@@ -1469,6 +1531,7 @@ CREATE TABLE IF NOT EXISTS finding_case_events (
     finding_ids JSONB NOT NULL DEFAULT '[]',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_finding_case_events_case ON finding_case_events(case_id);
 CREATE TABLE IF NOT EXISTS finding_case_suggestions (
     id BIGSERIAL PRIMARY KEY,
     task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -1481,6 +1544,8 @@ CREATE TABLE IF NOT EXISTS finding_case_suggestions (
     UNIQUE(left_id,right_id),
     CHECK(left_id < right_id)
 );
+CREATE INDEX IF NOT EXISTS idx_finding_case_suggestions_task ON finding_case_suggestions(task_id);
+CREATE INDEX IF NOT EXISTS idx_finding_case_suggestions_right ON finding_case_suggestions(right_id);
 -- Rejected/detached pairs are a durable human veto, also checked on group unions.
 CREATE TABLE IF NOT EXISTS finding_case_blocks (
     left_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
@@ -1488,6 +1553,7 @@ CREATE TABLE IF NOT EXISTS finding_case_blocks (
     reason TEXT NOT NULL,
     PRIMARY KEY(left_id,right_id), CHECK(left_id < right_id)
 );
+CREATE INDEX IF NOT EXISTS idx_finding_case_blocks_right ON finding_case_blocks(right_id);
 CREATE OR REPLACE FUNCTION finding_case_changed() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE cid BIGINT; remaining INTEGER;
 BEGIN
@@ -1552,6 +1618,7 @@ CREATE TABLE IF NOT EXISTS task_schedule_tasks (
  task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
  PRIMARY KEY(schedule_id,task_id)
 );
+CREATE INDEX IF NOT EXISTS idx_task_schedule_tasks_task ON task_schedule_tasks(task_id);
 CREATE TABLE IF NOT EXISTS task_schedule_runs (
  id BIGSERIAL PRIMARY KEY,
  schedule_id BIGINT NOT NULL REFERENCES task_schedules(id) ON DELETE CASCADE,

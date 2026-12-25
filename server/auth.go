@@ -66,6 +66,16 @@ func loadOrCreateJWTKey(keyDir, dataDir string, legacyKeyDirs ...string) ([]byte
 		if err != nil {
 			return nil, err
 		}
+		// An existing key file (e.g. restored from backup) may be group- or
+		// world-readable; tighten it to 0600, while leaving owner-only modes
+		// (0600 or 0400 on read-only mounts) untouched to avoid EROFS.
+		if fi, statErr := os.Stat(path); statErr != nil {
+			return nil, fmt.Errorf("stat jwt key: %w", statErr)
+		} else if perm := fi.Mode().Perm(); perm&0o077 != 0 || perm&0o400 == 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return nil, fmt.Errorf("chmod jwt key: %w", err)
+			}
+		}
 		key := []byte(strings.TrimSpace(string(data)))
 		if len(key) < 32 {
 			return nil, fmt.Errorf("existing jwt.key is invalid; file preserved")

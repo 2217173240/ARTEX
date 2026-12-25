@@ -68,7 +68,7 @@ func (c *Compactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Mes
 	floor := c.overflow.armedFloor()
 	c.sess.setEmergencyFloor(floor)
 
-	after := estimateMessages(c.View(ctx, msgs))
+	after := compaction.EstimateTokens(c.View(ctx, msgs))
 
 	shrank := before == 0 || after < before
 	fits := floor == 0 || after <= floor
@@ -81,20 +81,4 @@ func (c *Compactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Mes
 		return msgs, false
 	}
 	return msgs, true
-}
-
-// estimateMessages sizes a rebuilt request.
-func estimateMessages(msgs []llm.Message) int {
-	total := 0
-	for _, m := range msgs {
-		for _, b := range m.Content {
-			total += len(b.Text) / 4
-			total += len(b.Thinking) / 4
-			total += len(b.Input) / 4
-			for _, inner := range b.Content {
-				total += len(inner.Text) / 4
-			}
-		}
-	}
-	return total
 }

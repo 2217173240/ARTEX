@@ -21,11 +21,11 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Tuple
 
-# Ratchet-only ceiling baselines locked after Magpie convergence refactor (only allowed to decrease).
-MAX_NOLINT = 37
-MAX_BIOME_IGNORE = 33
+# Ratchet-only ceiling baselines locked after Wave 3 suppression elimination (only allowed to decrease).
+MAX_NOLINT = 0
+MAX_BIOME_IGNORE = 13
 MAX_TS_SUPPRESS = 0
-MAX_GO_TSKIP = 44
+MAX_GO_TSKIP = 37
 MAX_PY_SKIP = 0
 MAX_AGENTS_MD_LINES = 79
 PG_FIXTURE = "internal/testpg/testpg.go"

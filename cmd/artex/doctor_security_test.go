@@ -78,3 +78,26 @@ func TestDoctorOptionalTemplateFileWarnsButCoreDirectoryFails(t *testing.T) {
 		t.Fatalf("core directory defect must fail: %+v", core)
 	}
 }
+
+func TestDoctorOptionalSkillsPathDefectWarnsWithoutFailing(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "skills-not-a-dir")
+	if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", filepath.Join(root, "absent.json"))
+	t.Setenv("ARTEX_PG_DSN", "invalid fixture")
+	t.Setenv("ARTEX_SKILL_DIR", file)
+	found := false
+	for _, check := range inspectDoctor(root).Checks {
+		if check.Name == "skills directory" {
+			found = true
+			if check.Status != "WARN" || check.Detail != "configured path is not a directory" {
+				t.Fatalf("optional skills directory defect must warn, got %+v", check)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing skills directory check")
+	}
+}

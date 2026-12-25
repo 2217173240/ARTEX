@@ -1,41 +1,72 @@
 name: Cleanup closed PR caches
 
 "on":
-  pull_request_target:
+  pull_request:
     types: [closed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
 
 permissions: {}
 
+concurrency:
+  group: cache-cleanup-${{ github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: false
+
 jobs:
   cleanup:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: write
       pull-requests: read
     steps:
-      - name: Delete only the closed PR merge-ref caches
+      - name: Delete caches belonging to closed PR merge refs
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
-          ref="refs/pull/$PR_NUMBER/merge"
-          state=$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" --jq .state)
-          if [ "$state" != closed ]; then
-            echo "PR is open; retaining its caches."
+          delete_pr_caches() {
+            local pr="$1"
+            [[ "$pr" =~ ^[1-9][0-9]*$ ]] || return 0
+            local ref="refs/pull/$pr/merge"
+            local state
+            state=$(gh api "repos/$GH_REPO/pulls/$pr" --jq .state)
+            if [ "$state" != closed ]; then
+              echo "PR #$pr is $state; retaining its caches."
+              return 0
+            fi
+            local ids
+            ids=$(gh api --method GET "repos/$GH_REPO/actions/caches" -f ref="$ref" -f per_page=100 --paginate --jq ".actions_caches[] | select(.ref == \"$ref\") | .id")
+            local deleted=0
+            for id in $ids; do
+              [[ "$id" =~ ^[0-9]+$ ]]
+              if ! output=$(gh api --method DELETE "repos/$GH_REPO/actions/caches/$id" 2>&1); then
+                if [[ "$output" != *"(HTTP 404)"* ]]; then
+                  printf '%s\n' "$output" >&2
+                  exit 1
+                fi
+              fi
+              deleted=$((deleted + 1))
+            done
+            echo "PR #$pr closed: deleted $deleted cache(s) for $ref."
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            delete_pr_caches "$PR_NUMBER"
             exit 0
           fi
-          ids=$(gh api --method GET "repos/$GH_REPO/actions/caches" -f ref="$ref" -f per_page=100 --paginate --jq ".actions_caches[] | select(.ref == \"$ref\") | .id")
-          for id in $ids; do
-            [[ "$id" =~ ^[0-9]+$ ]]
-            if ! output=$(gh api --method DELETE "repos/$GH_REPO/actions/caches/$id" 2>&1); then
-              if [[ "$output" != *"(HTTP 404)"* ]]; then
-                printf '%s\n' "$output" >&2
-                exit 1
-              fi
-            fi
+
+          pr_numbers=$(gh api --method GET "repos/$GH_REPO/actions/caches" -f per_page=100 --paginate --jq '.actions_caches[].ref' \
+            | sed -nE 's|^refs/pull/([1-9][0-9]*)/merge$|\1|p' \
+            | sort -un)
+          for pr in $pr_numbers; do
+            delete_pr_caches "$pr"
           done

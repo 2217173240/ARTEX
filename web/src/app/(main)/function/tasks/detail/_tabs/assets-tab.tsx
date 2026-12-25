@@ -41,6 +41,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useAssetListControls } from "@/hooks/use-asset-list-controls";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import { fmtBytesUnit, statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
@@ -105,20 +106,7 @@ function MethodBadge({ method }: { method: string }) {
   );
 }
 
-function statusTone(code: number) {
-  if (code >= 500) return "text-red-500";
-  if (code >= 400) return "text-amber-500";
-  if (code >= 300) return "text-blue-500";
-  if (code >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
-}
-
-function fmtBytes(value?: number | null) {
-  if (!value || !Number.isFinite(value) || value <= 0) return "—";
-  const units = ["B", "KB", "MB"];
-  const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
-  return `${index === 0 ? value : (value / 1024 ** index).toFixed(1)} ${units[index]}`;
-}
+const fmtBytes = (value?: number | null) => fmtBytesUnit(value, { empty: "—", maxUnit: "MB" });
 
 function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
   const clean = items.filter(Boolean);
@@ -359,7 +347,6 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const { tab, query, page, size, setPage, changeTab, changeQuery, changeSize } =
     useAssetListControls<NewAssetType>("root_domain");
   const [dslError, setDslError] = React.useState("");
-  const [refreshKey, setRefreshKey] = React.useState(0);
   const [addOpen, setAddOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
@@ -372,59 +359,69 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     setDslError("");
   }
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadAssets = React.useCallback(async () => {
+    const dsl = query.trim();
+    const request = ++assetsRequestRef.current;
+    setLoading(true);
+    try {
+      // The search always stays within this task's assets: taskAssets and
+      // searchTaskAssets both pin task_id server-side.
+      const [current, nextCounts] = await Promise.all([
+        dsl
+          ? api.searchTaskAssets(taskId, dsl, tab, size, page * size)
+          : api.taskAssets(taskId, tab, size, page * size),
+        api.assetCounts(taskId),
+      ]);
+      if (!mountedRef.current || assetsRequestRef.current !== request) return;
+      setRows(current.assets);
+      setTotal(current.total);
+      setCounts(nextCounts ?? {});
+      setDslError("");
+    } catch (reason) {
+      if (!mountedRef.current || assetsRequestRef.current !== request) return;
+      const message = String((reason as Error)?.message ?? reason);
+      if (dsl) {
+        setDslError(message);
+        setRows([]);
+        setTotal(0);
+      } else {
+        toast.error(uiText("加载任务资产失败：{v0}", { v0: message }));
+      }
+    } finally {
+      if (mountedRef.current && assetsRequestRef.current === request) {
+        setLoading(false);
+        setLoaded(true);
+      }
+    }
+  }, [page, query, size, tab, taskId, uiText]);
+
   React.useEffect(() => {
     let active = true;
     const dsl = query.trim();
-    const request = ++assetsRequestRef.current;
-    const load = async () => {
-      setLoading(true);
-      try {
-        // The search always stays within this task's assets: taskAssets and
-        // searchTaskAssets both pin task_id server-side.
-        const [current, nextCounts] = await Promise.all([
-          dsl
-            ? api.searchTaskAssets(taskId, dsl, tab, size, page * size)
-            : api.taskAssets(taskId, tab, size, page * size),
-          api.assetCounts(taskId),
-        ]);
-        if (!active || assetsRequestRef.current !== request) return;
-        setRows(current.assets);
-        setTotal(current.total);
-        setCounts(nextCounts ?? {});
-        setDslError("");
-      } catch (reason) {
-        if (!active || assetsRequestRef.current !== request) return;
-        const message = String((reason as Error)?.message ?? reason);
-        if (dsl) {
-          setDslError(message);
-          setRows([]);
-          setTotal(0);
-        } else {
-          toast.error(uiText("加载任务资产失败：{v0}", { v0: message }));
-        }
-      } finally {
-        if (active && assetsRequestRef.current === request) {
-          setLoading(false);
-          setLoaded(true);
-        }
-      }
-    };
     // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
     let stopPoll: (() => void) | null = null;
     const debounce = setTimeout(
       () => {
         if (!active) return;
-        stopPoll = startVisibilityPoll(load, 10_000);
+        stopPoll = startVisibilityPoll(loadAssets, 10_000);
       },
       dsl ? 400 : 0,
     );
     return () => {
       active = false;
       clearTimeout(debounce);
+      assetsRequestRef.current++;
       stopPoll?.();
     };
-  }, [page, query, refreshKey, size, tab, taskId]);
+  }, [query, loadAssets]);
 
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);
@@ -433,8 +430,8 @@ export function AssetsTab({ taskId }: { taskId: string }) {
 
   const refresh = React.useCallback(() => {
     setLoaded(false);
-    setRefreshKey((current) => current + 1);
-  }, []);
+    void loadAssets();
+  }, [loadAssets]);
 
   const remove = async () => {
     if (!removeTarget) return;
